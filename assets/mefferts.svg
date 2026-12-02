@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 222">
+  <path d="M 76.00 53.57 L 124.00 53.57 M 52.00 95.14 L 148.00 95.14 M 76.00 53.57 L 124.00 136.71 M 52.00 95.14 L 76.00 136.71 M 124.00 53.57 L 76.00 136.71 M 148.00 95.14 L 124.00 136.71" fill="none" stroke="#14161b" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 100.00 12.00 L 28.00 136.71 L 172.00 136.71 Z" fill="none" stroke="#14161b" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 21.16 36.69 L 100.00 88.07 L 178.84 36.69 L 120.74 164.77 L 138.30 79.34 L 100.00 102.41 L 61.70 79.34 L 79.26 164.77 Z" fill="#14161b"/>
+  <path d="M 20.5 206.5 L 20.5 186.5 L 31.8 199.8 L 41.5 184.0 L 43.2 207.5" fill="none" stroke="#14161b" stroke-width="6.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 62.5 189.8 L 52.5 189.8 L 53.0 205.5 L 63.5 205.5 M 52.8 197.6 L 61.0 197.6" fill="none" stroke="#14161b" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 82.8 186.5 L 71.5 186.5 L 71.0 207.8 M 71.3 196.8 L 80.5 196.8" fill="none" stroke="#14161b" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 99.5 189.0 L 88.5 189.0 L 88.2 208.2 M 88.4 198.4 L 97.2 198.4" fill="none" stroke="#14161b" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 119.5 187.5 L 106.5 187.5 L 107.2 206.0 L 120.2 206.0 M 106.9 196.8 L 117.2 196.8" fill="none" stroke="#14161b" stroke-width="5.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 128.0 207.8 L 128.5 187.5 L 137.0 187.5 C 143.6 187.5 143.8 197.8 137.0 198.2 L 128.3 198.2 M 135.2 198.5 L 142.8 208.0" fill="none" stroke="#14161b" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 146.5 186.8 L 163.0 185.5 M 155.0 186.4 L 155.5 209.2" fill="none" stroke="#14161b" stroke-width="5.9" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 178.2 195.8 C 176.2 192.6 167.2 192.6 166.4 196.8 C 165.6 201.0 177.8 200.8 177.2 206.2 C 176.4 210.5 166.8 211.0 164.4 208.2" fill="none" stroke="#14161b" stroke-width="5.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 168.4 182.8 C 171.2 182.5 171.8 186.0 167.4 189.8 L 165.6 188.4 C 167.6 186.0 167.2 183.0 168.4 182.8 Z" fill="#14161b"/>
+  <circle cx="178.8" cy="185.0" r="2.2" fill="#14161b"/>
+</svg>

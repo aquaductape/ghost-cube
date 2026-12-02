@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8">
+		<meta name="viewport"    content="width=device-width, initial-scale=1, maximum-scale=1">
+		<meta name="description" content="Hi. I am Meffert’s Ghost Cube — a shape‑shifting 3×3×3.">
+		<title>Ghost Cube Explorer</title>
+		<link rel="preconnect" href="https://fonts.googleapis.com">
+		<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+		<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;700&display=swap">
+		<link rel="stylesheet" href="styles/explorer.css">
+		<script charset="utf-8" src="scripts/ghost.js"></script>
+		<script charset="utf-8" src="scripts/explorer.js"></script>
+	</head>
+	<body>
+
+		<div id="container"></div>
+
+
+		<header id="masthead">
+			<h1>Ghost Cube <span>Explorer</span></h1>
+			<button id="infoToggle" title="About (i)">i</button>
+		</header>
+
+		<div id="ticker">
+			<div id="moveCount">0 moves</div>
+			<div id="moveList"></div>
+		</div>
+
+		<div id="caption"></div>
+		<div id="alerts"><p></p></div>
+		<div id="hint">Drag a piece to twist&ensp;·&ensp;drag the background to spin&ensp;·&ensp;keys <b>R L U D F B M E S</b> (shift = ′)</div>
+
+
+		<nav>
+			<div class="navGroup" id="styles">
+				<h3>Styles</h3>
+				<ul>
+					<li data-style="silver" class="selected">Silver</li>
+					<li data-style="gold">Gold</li>
+					<li data-style="colors">Colors</li>
+					<li data-style="glass">Glass</li>
+				</ul>
+			</div>
+			<div class="navGroup" id="highlights">
+				<h3>Cubelets</h3>
+				<ul>
+					<li data-type="center">Centers</li>
+					<li data-type="edge">Edges</li>
+					<li data-type="corner">Corners</li>
+				</ul>
+			</div>
+			<div class="navGroup" id="labels">
+				<h3>Labels</h3>
+				<ul>
+					<li data-label="numbers">Numbers</li>
+					<li data-label="axes">Axes</li>
+				</ul>
+			</div>
+			<div class="navGroup" id="shapes">
+				<h3>Shape</h3>
+				<ul>
+					<li data-preset="ghost" class="selected">Ghost</li>
+					<li data-preset="classic">3×3</li>
+					<li data-preset="mirror">Mirror</li>
+					<li data-preset="fisher">Fisher</li>
+					<li data-preset="axis">Axis</li>
+				</ul>
+				<label class="morph">
+					<span>Shapeshift</span>
+					<input id="morph" type="range" min="0" max="100" value="100">
+					<output id="morphValue">100%</output>
+				</label>
+			</div>
+			<div class="navGroup" id="actions">
+				<h3>Actions</h3>
+				<ul>
+					<li id="actionShuffle">Shuffle</li>
+					<li id="actionUndo">Undo</li>
+					<li id="actionSolve">Solve</li>
+					<li id="actionRealign">Realign</li>
+					<li id="actionDemo">Demo</li>
+				</ul>
+			</div>
+		</nav>
+
+
+		<div id="info">
+			<div class="slider">
+				<button class="closer" title="Close (esc)">×</button>
+				<h2>Ghost Cube Explorer</h2>
+				<p>
+					Meffert’s Ghost Cube, designed by Adam G. Cowan, looks like a plain silver cube —
+					until you turn it. Inside is an ordinary 3×3×3 mechanism, but the cube‑shaped shell
+					was carved around it at a skewed pose: the mechanism is twisted about one of the
+					cube’s body diagonals and shoved off‑center along it. So every cut runs at an angle,
+					no two of the 26 visible pieces share a shape, and the very first twist turns the
+					cube into a heap of shards. There are no colors to help you. You solve it by shape alone.
+				</p>
+				<h2>Things to try</h2>
+				<p>
+					Drag across any piece to twist the layer you grabbed — the drag follows your finger
+					and snaps to the nearest quarter turn. Drag the background to spin the cube, scroll to zoom.
+					Turn on <b>Axes</b> to see where the hidden mechanism really points
+					(R, U and F are the mechanism’s faces, not the shell’s). Turn on <b>Colors</b> to
+					see where each sticker came from, or <b>Glass</b> to look straight through at the cuts.
+					The <b>Shapeshift</b> slider morphs the shell between a regular 3×3 and the
+					current shape mod — even while scrambled.
+				</p>
+				<h2>Hackable by design</h2>
+				<p>
+					Just like the original, open your JavaScript console:<br>
+					<code>
+						cube.twist( "R U R' U'" )<br>
+						cube.twist( 'rdRD'.repeat( 6 ), { cuber: true })<br>
+						cube.shuffle()&ensp;cube.solve()&ensp;cube.undo()<br>
+						cube.setPreset( 'fisher' )&ensp;cube.morphTo( 0.5 )<br>
+						cube.setStyle( 'glass' )&ensp;cube.inspect()<br>
+						cube.isSolved()
+					</code>
+				</p>
+				<h2>Made with friends</h2>
+				<p>
+					This explorer is a rewrite of
+					<a target="_blank" href="https://iamthecu.be">Rubik’s Cube Explorer</a> by Stewart Smith,
+					which runs on Cuber, the framework he and Mark Lundin built at Google Creative Lab for the
+					Rubik’s Cube Google Doodle. The layout, choreography and console‑first spirit come from there.
+					Cuber’s square cubelets couldn’t describe a Ghost Cube, so the engine here is new: each piece
+					is a true convex polyhedron cut from the shell, every polygon is an HTML element shaped with
+					<code>clip-path</code> and placed with <code>matrix3d</code>, and the browser’s compositor
+					does all the depth sorting. No WebGL, no canvas, no libraries.
+				</p>
+			</div>
+		</div>
+
+	</body>
+</html>

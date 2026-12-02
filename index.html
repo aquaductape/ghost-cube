@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="An interactive Ghost Cube: a 3×3×3 shape mod you solve by shape alone.">
+  <title>Ghost Cube</title>
+  <link rel="stylesheet" href="styles/main.css">
+  <script type="module" src="src/main.js"></script>
+</head>
+<body>
+  <svg id="cube" role="img" aria-label="Ghost Cube. Drag a piece to twist a layer, drag the background to spin the puzzle.">
+    <defs>
+      <radialGradient id="shadow-fill">
+        <stop offset="0" stop-color="#000" stop-opacity=".34"/>
+        <stop offset="1" stop-color="#000" stop-opacity="0"/>
+      </radialGradient>
+    </defs>
+  </svg>
+
+  <header>
+    <h1>Ghost Cube</h1>
+    <p><span id="state"></span><span id="moves"></span></p>
+    <p id="hint"></p>
+  </header>
+
+  <button id="help" class="round" aria-label="About and controls">?</button>
+
+  <nav aria-label="Puzzle controls">
+    <div class="group">
+      <button id="shift" class="primary" title="Shortcut: G"></button>
+      <button id="shuffle">Shuffle</button>
+      <button id="undo" title="Shortcut: ⌘Z or Ctrl+Z">Undo</button>
+      <button id="rewind" title="Play every move backwards">Rewind</button>
+      <button id="reset">Reset</button>
+    </div>
+    <div class="group" role="group" aria-label="Turn the puzzle to face you">
+      <span class="label">Face</span>
+      <button data-view="cube" title="Square the cube's faces to the screen">Cube</button>
+      <button data-view="mechanism" title="Square the turning axes to the screen">Mechanism</button>
+    </div>
+    <div class="group" data-choice="theme" role="group" aria-label="Stickers">
+      <span class="label">Stickers</span>
+      <button value="silver" aria-pressed="true">Silver</button>
+      <button value="white" aria-pressed="false">White</button>
+      <button value="colors" aria-pressed="false">Colors</button>
+    </div>
+    <label class="group">
+      <span class="label">Explode</span>
+      <input id="explode" type="range" min="0" max="120" value="0">
+    </label>
+  </nav>
+
+  <div id="toast" role="status"></div>
+
+  <dialog id="about">
+    <form method="dialog">
+      <h2>The Ghost Cube</h2>
+      <p>
+        Adam G. Cowan’s Ghost Cube is an ordinary 3×3×3 mechanism hidden inside a cube that was
+        cut at an angle, while two of its layers were part-way through a turn. So it is only a cube when
+        those layers are <em>offset</em>, and in that position nothing else can move. Line the cuts up
+        and every layer turns, but the cube shape is gone. All 26 pieces are different, there are no
+        colors, and there is one solution.
+      </p>
+      <h3>Controls</h3>
+      <dl>
+        <dt>Drag a piece</dt><dd>Twist the layer you grabbed</dd>
+        <dt>Drag the background</dt><dd>Spin the puzzle; scroll to zoom</dd>
+        <dt><kbd>G</kbd></dt><dd>Shift the layers in or out of alignment</dd>
+        <dt><kbd>R</kbd> <kbd>L</kbd> <kbd>U</kbd> <kbd>D</kbd> <kbd>F</kbd> <kbd>B</kbd></dt><dd>Turn the face on that side, as you see it. <kbd>Shift</kbd> reverses</dd>
+        <dt><kbd>M</kbd> <kbd>E</kbd> <kbd>S</kbd></dt><dd>Turn a middle slice</dd>
+        <dt><kbd>x</kbd> <kbd>y</kbd> <kbd>z</kbd> or arrows</dt><dd>Turn the whole puzzle</dd>
+        <dt><kbd>⌘Z</kbd></dt><dd>Undo</dd>
+      </dl>
+      <p>
+        <strong>Face: Mechanism</strong> squares the turning axes to the screen, which makes the
+        keys easier to read; <strong>Face: Cube</strong> squares the cube's own faces. <strong>Colors</strong> shows which face each sticker belongs to, if shapes
+        alone are too cruel. From the console: <code>cube.twist("R U R' U'")</code>.
+      </p>
+      <p class="credit">
+        Built on the ideas of <a href="https://iamthecu.be" target="_blank" rel="noopener">Cuber</a>
+        by Stewart Smith and Mark Lundin (MIT). The geometry was measured from photographs of the
+        Meffert’s puzzle.
+      </p>
+      <button class="primary">Close</button>
+    </form>
+  </dialog>
+</body>
+</html>
