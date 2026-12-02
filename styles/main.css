@@ -1,12 +1,29 @@
+/* Light and dark. Every colour is a light-dark() pair, so the page follows the
+   system setting by default; the toggle pins one or the other by setting
+   data-scheme on <html>. */
 :root {
-  --ink: #16181d;
-  --muted: #5f6672;
-  --panel: rgb(255 255 255 / 0.72);
-  --line: rgb(20 24 32 / 0.12);
-  --accent: #2b59d9;
-  color-scheme: light;
+  color-scheme: light dark;
+  --ink: light-dark(#16181d, #eceef2);
+  --ink-inverse: light-dark(#fff, #16181d);
+  --muted: light-dark(#5f6672, #9ba2ae);
+  --surface: light-dark(#fff, #2b2e36);
+  --raised: light-dark(#fff, #23262d);
+  --well: light-dark(#f3f4f6, #191b20);
+  --panel: light-dark(rgb(255 255 255 / 0.72), rgb(30 33 39 / 0.72));
+  --line: light-dark(rgb(20 24 32 / 0.12), rgb(255 255 255 / 0.13));
+  --line-strong: light-dark(rgb(20 24 32 / 0.3), rgb(255 255 255 / 0.34));
+  --accent: light-dark(#2b59d9, #8fb0ff);
+  --accent-fill: light-dark(#2b59d9, #3d6be8);
+  --good: light-dark(#12804a, #4cc38a);
+  --stage: radial-gradient(120% 90% at 50% 38%,
+    light-dark(#fbfbfc, #3c404a) 0%,
+    light-dark(#e9ebef, #24272e) 55%,
+    light-dark(#cfd3da, #121418) 100%);
   font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
   color: var(--ink);
+
+  &[data-scheme="light"] { color-scheme: light; }
+  &[data-scheme="dark"] { color-scheme: dark; }
 }
 
 * { box-sizing: border-box; }
@@ -15,7 +32,7 @@ html, body { height: 100%; margin: 0; }
 
 body {
   overflow: hidden;
-  background: radial-gradient(120% 90% at 50% 38%, #fbfbfc 0%, #e9ebef 55%, #cfd3da 100%);
+  background: var(--stage);
 }
 
 /* ───── The puzzle ───── */
@@ -43,7 +60,7 @@ header {
   position: fixed;
   top: 20px;
   left: 24px;
-  max-width: min(30rem, calc(100vw - 96px));
+  max-width: min(30rem, calc(100vw - 140px));
   pointer-events: none;
 
   h1 { margin: 0; font-size: 1.5rem; font-weight: 650; letter-spacing: -0.02em; }
@@ -53,7 +70,7 @@ header {
 #state {
   font-weight: 600;
   color: var(--ink);
-  &[data-state="solved"] { color: #12804a; }
+  &[data-state="solved"] { color: var(--good); }
   &[data-state="aligned"] { color: var(--accent); }
   &::after { content: " · "; color: var(--muted); font-weight: 400; }
 }
@@ -66,16 +83,25 @@ button {
   padding: 6px 12px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: #fff;
+  background: var(--surface);
   cursor: pointer;
   transition: background 0.15s, border-color 0.15s;
 
-  &:hover:not(:disabled) { border-color: rgb(20 24 32 / 0.3); }
+  &:hover:not(:disabled) { border-color: var(--line-strong); }
   &:disabled { opacity: 0.45; cursor: default; }
   &:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  &[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: #fff; }
-  &.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
-  &.round { position: fixed; top: 20px; right: 24px; width: 36px; height: 36px; padding: 0; border-radius: 50%; font-weight: 600; }
+  &[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: var(--ink-inverse); }
+  &.primary { background: var(--accent-fill); border-color: var(--accent-fill); color: #fff; font-weight: 600; }
+  &.round { display: grid; place-items: center; width: 36px; height: 36px; padding: 0; border-radius: 50%; font-weight: 600; }
+  svg { width: 16px; height: 16px; }
+}
+
+.corner {
+  position: fixed;
+  top: 20px;
+  right: 24px;
+  display: flex;
+  gap: 8px;
 }
 
 nav {
@@ -94,7 +120,7 @@ nav {
   border-radius: 14px;
   background: var(--panel);
   backdrop-filter: blur(14px);
-  box-shadow: 0 10px 30px rgb(20 24 32 / 0.12);
+  box-shadow: 0 10px 30px rgb(0 0 0 / 0.14);
 
   .group { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px; }
   .label { font-size: 0.8rem; color: var(--muted); }
@@ -110,7 +136,7 @@ nav {
   padding: 8px 14px;
   border-radius: 999px;
   background: var(--ink);
-  color: #fff;
+  color: var(--ink-inverse);
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.25s, translate 0.25s;
@@ -125,16 +151,18 @@ dialog {
   padding: 24px 26px;
   border: 0;
   border-radius: 16px;
+  background: var(--raised);
+  color: var(--ink);
   box-shadow: 0 30px 80px rgb(0 0 0 / 0.3);
 
-  &::backdrop { background: rgb(20 24 32 / 0.35); backdrop-filter: blur(3px); }
+  &::backdrop { background: light-dark(rgb(20 24 32 / 0.35), rgb(0 0 0 / 0.55)); backdrop-filter: blur(3px); }
   h2 { margin: 0 0 8px; font-size: 1.3rem; }
   h3 { margin: 18px 0 6px; font-size: 1rem; }
   p { margin: 0 0 12px; }
   dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 0 0 14px; }
   dt { white-space: nowrap; }
   dd { margin: 0; color: var(--muted); }
-  kbd, code { padding: 1px 5px; border: 1px solid var(--line); border-radius: 5px; background: #f3f4f6; font: 0.85em ui-monospace, monospace; }
+  kbd, code { padding: 1px 5px; border: 1px solid var(--line); border-radius: 5px; background: var(--well); font: 0.85em ui-monospace, monospace; }
   .credit { font-size: 0.85rem; color: var(--muted); }
   a { color: var(--accent); }
 }

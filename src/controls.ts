@@ -5,13 +5,28 @@
 //   x y z, arrow keys   turn the whole puzzle
 //   G                   shift the layers in or out of alignment
 
+import type { GhostCube } from './cube';
+import type { Vec2, Vec3 } from './math';
+
 const DRAG_THRESHOLD = 6;        // pixels before a press becomes a drag
 const ORBIT_SPEED = 0.0075;      // radians per pixel
 
-export function attachControls(cube, svg) {
-  let press = null;
+// Arrow keys: the screen axis to roll about, and which way.
+const ROLLS: Record<string, Vec2> = {
+  ArrowLeft: [1, -1], ArrowRight: [1, 1], ArrowUp: [0, -1], ArrowDown: [0, 1],
+};
 
-  const local = (event) => {
+// A pointer that is down: what it grabbed and what its movement means.
+type Press = { id: number; start: Vec2; last: Vec2 } & (
+  | { mode: 'orbit' | 'twist' | 'idle' }
+  | { mode: 'pending'; piece: number; point: Vec3 }
+);
+
+export function attachControls(cube: GhostCube, svg: SVGSVGElement): void {
+  let press: Press | null = null;
+
+  // Pointer position relative to the middle of the drawing.
+  const local = (event: PointerEvent): Vec2 => {
     const box = svg.getBoundingClientRect();
     return [event.clientX - box.left - box.width / 2, event.clientY - box.top - box.height / 2];
   };
@@ -20,13 +35,12 @@ export function attachControls(cube, svg) {
     if (event.button || press) return;
     svg.setPointerCapture(event.pointerId);
     const at = local(event);
-    const target = event.target.closest('[data-p]');
+    const target = event.target instanceof Element ? event.target.closest<SVGElement>('[data-p]') : null;
     press = { id: event.pointerId, start: at, last: at, mode: 'orbit' };
     if (target && !cube.busy) {
-      const piece = +target.dataset.p;
-      press.mode = 'pending';
-      press.piece = piece;
-      press.point = cube.renderer.hitPoint(piece, +target.dataset.f, at[0], at[1]);
+      const piece = Number(target.dataset.p);
+      const point = cube.renderer.hitPoint(piece, Number(target.dataset.f), at[0], at[1]);
+      press = { ...press, mode: 'pending', piece, point };
     }
     svg.classList.add('grabbing');
   });
@@ -34,9 +48,12 @@ export function attachControls(cube, svg) {
   svg.addEventListener('pointermove', (event) => {
     if (!press || event.pointerId !== press.id) return;
     const at = local(event);
-    const travel = [at[0] - press.start[0], at[1] - press.start[1]];
-    if (press.mode === 'pending' && Math.hypot(...travel) > DRAG_THRESHOLD) {
-      press.mode = cube.beginDrag(press.piece, press.point, travel) ? 'twist' : 'idle';
+    const travel: Vec2 = [at[0] - press.start[0], at[1] - press.start[1]];
+    if (press.mode === 'pending') {
+      if (Math.hypot(...travel) > DRAG_THRESHOLD) {
+        const turning = cube.beginDrag(press.piece, press.point, travel);
+        press = { id: press.id, start: press.start, last: at, mode: turning ? 'twist' : 'idle' };
+      }
     } else if (press.mode === 'twist') {
       cube.moveDrag(travel);
     } else if (press.mode === 'orbit') {
@@ -45,7 +62,7 @@ export function attachControls(cube, svg) {
     press.last = at;
   });
 
-  const release = (event) => {
+  const release = (event: PointerEvent) => {
     if (!press || event.pointerId !== press.id) return;
     if (press.mode === 'twist') cube.endDrag();
     press = null;
@@ -60,7 +77,7 @@ export function attachControls(cube, svg) {
   }, { passive: false });
 
   window.addEventListener('keydown', (event) => {
-    if (event.target.closest?.('input, textarea, dialog')) return;
+    if (event.target instanceof Element && event.target.closest('input, textarea, dialog')) return;
     const { key } = event;
     if ((event.metaKey || event.ctrlKey) && key.toLowerCase() === 'z') {
       event.preventDefault();
@@ -73,10 +90,9 @@ export function attachControls(cube, svg) {
       cube.twist(key.toLowerCase() + (event.shiftKey ? "'" : ''));
     } else if (key.toLowerCase() === 'g') {
       cube.shift();
-    } else if (key.startsWith('Arrow')) {
+    } else if (key in ROLLS) {
       event.preventDefault();
-      const turn = { ArrowLeft: [1, -1], ArrowRight: [1, 1], ArrowUp: [0, -1], ArrowDown: [0, 1] }[key];
-      cube.roll(...turn);
+      cube.roll(...ROLLS[key]);
     }
   });
 }

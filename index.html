@@ -4,9 +4,17 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="An interactive Ghost Cube: a 3×3×3 shape mod you solve by shape alone.">
+  <meta name="color-scheme" content="light dark">
   <title>Ghost Cube</title>
+  <script>
+    // Apply a remembered light or dark choice before the page first paints.
+    try {
+      const scheme = localStorage.getItem('ghost-cube-scheme');
+      if (scheme === 'light' || scheme === 'dark') document.documentElement.dataset.scheme = scheme;
+    } catch { /* storage unavailable: follow the system setting */ }
+  </script>
   <link rel="stylesheet" href="styles/main.css">
-  <script type="module" src="src/main.js"></script>
+  <script type="module" src="src/main.ts"></script>
 </head>
 <body>
   <svg id="cube" role="img" aria-label="Ghost Cube. Drag a piece to twist a layer, drag the background to spin the puzzle.">
@@ -24,7 +32,15 @@
     <p id="hint"></p>
   </header>
 
-  <button id="help" class="round" aria-label="About and controls">?</button>
+  <div class="corner">
+    <button id="scheme" class="round">
+      <svg viewBox="0 0 16 16" aria-hidden="true">
+        <circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.5"/>
+        <path d="M8 1.75a6.25 6.25 0 0 1 0 12.5z" fill="currentColor"/>
+      </svg>
+    </button>
+    <button id="help" class="round" aria-label="About and controls">?</button>
+  </div>
 
   <nav aria-label="Puzzle controls">
     <div class="group">
@@ -41,9 +57,8 @@
     </div>
     <div class="group" data-choice="theme" role="group" aria-label="Stickers">
       <span class="label">Stickers</span>
-      <button value="silver" aria-pressed="true">Silver</button>
-      <button value="white" aria-pressed="false">White</button>
-      <button value="colors" aria-pressed="false">Colors</button>
+      <button value="white" aria-pressed="true">White</button>
+      <button value="silver" aria-pressed="false">Silver</button>
     </div>
     <label class="group">
       <span class="label">Explode</span>
@@ -75,8 +90,8 @@
       </dl>
       <p>
         <strong>Face: Mechanism</strong> squares the turning axes to the screen, which makes the
-        keys easier to read; <strong>Face: Cube</strong> squares the cube's own faces. <strong>Colors</strong> shows which face each sticker belongs to, if shapes
-        alone are too cruel. From the console: <code>cube.twist("R U R' U'")</code>.
+        keys easier to read; <strong>Face: Cube</strong> squares the cube's own faces.
+        From the console: <code>cube.twist("R U R' U'")</code>.
       </p>
       <p class="credit">
         Built on the ideas of <a href="https://iamthecu.be" target="_blank" rel="noopener">Cuber</a>
