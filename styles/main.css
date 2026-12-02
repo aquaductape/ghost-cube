@@ -51,9 +51,15 @@ body {
   .body { stroke-width: 1px; stroke-linejoin: round; }
   .bevel { stroke-width: 0.6px; stroke-linejoin: round; }
   .decal { pointer-events: none; fill: #14161b; }
-  /* On black stickers the printed marks turn white. */
+  .sticker-film .film-shadow { stroke: rgb(28 24 20 / 0.13); }
+  .sticker-film .film-highlight { stroke: rgb(255 255 255 / 0.52); }
+  .sticker-film .film-edge { stroke: rgb(64 58 52 / 0.08); }
+  /* On black stickers the printed marks turn white and the clear vinyl glint softens. */
   &[data-theme="black"] .decal { fill: #ebe9e4; }
   &[data-theme="black"] .decal image { filter: invert(1); }
+  &[data-theme="black"] .sticker-film .film-shadow { stroke: rgb(0 0 0 / 0.16); }
+  &[data-theme="black"] .sticker-film .film-highlight { stroke: rgb(255 255 255 / 0.055); }
+  &[data-theme="black"] .sticker-film .film-edge { stroke: rgb(255 255 255 / 0.018); }
   .decal .wordmark { font-family: "Arial Black", "Helvetica Neue", Arial, sans-serif; font-weight: 900; letter-spacing: 0.05em; }
   .decal .script { font-family: "Snell Roundhand", "Segoe Script", "Brush Script MT", cursive; font-weight: 700; }
 }

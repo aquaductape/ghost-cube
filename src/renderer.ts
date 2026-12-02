@@ -9,7 +9,7 @@
 import { AXES, DEG, add, sub, scale, dot, cross, normalize, clamp, mat3 } from './math';
 import type { Mat3, Vec2, Vec3 } from './math';
 import { GHOST } from './geometry';
-import type { Decal, Face, Tile } from './geometry';
+import type { Bevel, Decal, Face, Tile } from './geometry';
 import type { Piece, Puzzle } from './puzzle';
 
 const SVG = 'http://www.w3.org/2000/svg';
@@ -84,7 +84,7 @@ const TENT: readonly (readonly [number, Colour])[] = [
   [-52, [248, 248, 250]],
   [-30, [226, 227, 231]],
   [-13, [244, 244, 246]],
-  [-4, [104, 106, 113]],
+  [-4, [68, 62, 58]],
   [3, [254, 254, 253]],
   [24, [236, 229, 219]],
   [40, [205, 186, 165]],
@@ -143,14 +143,32 @@ interface TileNode {
   lean: Vec3;
 }
 
+// Clear die-cut vinyl film behind a mark.
+interface StickerFilm {
+  sheen: SVGLinearGradientElement;
+  highlight: SVGPathElement;
+  shadow: SVGPathElement;
+  radius: number;
+}
+
+interface DecalNode {
+  group: SVGGElement;
+  film: StickerFilm | null;
+}
+
+interface BevelNode {
+  polygon: SVGPolygonElement;
+  gradient: SVGLinearGradientElement | null;
+}
+
 interface FaceNode {
   body: SVGPolygonElement;    // the face itself: the floor of the grooves
   shown: boolean;
   fill: string;
   plate: TileNode | null;
   sticker: TileNode | null;
-  bevels: SVGPolygonElement[];   // the sloping sides of a plated face
-  decal: SVGGElement | null;
+  bevels: BevelNode[];           // the rounded fillets of a plated face
+  decal: DecalNode | null;
   decalShown: boolean | null;
 }
 
@@ -163,6 +181,7 @@ interface PieceNode {
 // edge-on (the cosine of the angle), after which the piece itself hides it.
 const RIM_LIMIT = 0.45;
 const MIRROR_LEAN = 0.07;   // how far a mirror-finished face leans off true, in radians
+const FILLET_STOPS = [0, 0.25, 0.5, 0.78, 1] as const;
 
 const path = (points: readonly Vec2[]): string =>
   points.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
@@ -197,11 +216,58 @@ function el<K extends keyof SVGElementTagNameMap>(
   return node;
 }
 
+// Smooth rounded closed SVG path through a polygon's vertices.
+function roundedPath(points: readonly Vec2[], radius: number): string {
+  const n = points.length;
+  const parts: string[] = [];
+  for (let i = 0; i < n; i++) {
+    const [x0, y0] = points[(i + n - 1) % n];
+    const [x1, y1] = points[i];
+    const [x2, y2] = points[(i + 1) % n];
+    const ax = x0 - x1, ay = y0 - y1, al = Math.hypot(ax, ay);
+    const bx = x2 - x1, by = y2 - y1, bl = Math.hypot(bx, by);
+    const d = Math.min(radius, al * 0.42, bl * 0.42);
+    const sx = x1 + (ax / al) * d, sy = y1 + (ay / al) * d;
+    const ex = x1 + (bx / bl) * d, ey = y1 + (by / bl) * d;
+    parts.push(`${i ? 'L' : 'M'} ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${x1.toFixed(1)} ${y1.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`);
+  }
+  return `${parts.join(' ')} Z`;
+}
+
 // A printed mark: text or a picture, drawn 1000 units to the cubie so that
 // font sizes and SVG images rasterize crisply, and laid onto its sticker by a transform.
 const DECAL_SCALE = 1000;
-function decalNode(decal: Decal): SVGGElement {
+function decalNode(decal: Decal, defs: SVGDefsElement): DecalNode {
   const group = el('g', { class: 'decal' });
+  let film: StickerFilm | null = null;
+  if (decal.cutout) {
+    const scaled: Vec2[] = decal.cutout.points.map(([x, y]) => [x * DECAL_SCALE, y * DECAL_SCALE]);
+    const d = roundedPath(scaled, decal.cutout.radius * DECAL_SCALE);
+    const radius = Math.max(...scaled.map(([x, y]) => Math.hypot(x, y)));
+    const id = defs.childElementCount;
+    const clipId = `sticker-clip-${id}`;
+    const sheenId = `sticker-sheen-${id}`;
+    const clip = el('clipPath', { id: clipId });
+    clip.append(el('path', { d }));
+    const sheen = el('linearGradient', { id: sheenId, gradientUnits: 'userSpaceOnUse' });
+    sheen.append(
+      el('stop', { offset: 0, 'stop-color': '#fff', 'stop-opacity': 0.06 }),
+      el('stop', { offset: 0.52, 'stop-color': '#fff', 'stop-opacity': 0.015 }),
+      el('stop', { offset: 1, 'stop-color': '#ebe6dc', 'stop-opacity': 0.025 }),
+    );
+    defs.append(clip, sheen);
+
+    const filmGroup = el('g', { class: 'sticker-film' });
+    const body = el('path', { class: 'film-body', d, fill: `url(#${sheenId})` });
+    const bevel = el('g', { 'clip-path': `url(#${clipId})` });
+    const shadow = el('path', { class: 'film-shadow', d, fill: 'none', 'stroke-width': 5.5, 'stroke-linejoin': 'round' });
+    const highlight = el('path', { class: 'film-highlight', d, fill: 'none', 'stroke-width': 5.5, 'stroke-linejoin': 'round' });
+    const edge = el('path', { class: 'film-edge', d, fill: 'none', 'stroke-width': 2.2, 'stroke-linejoin': 'round' });
+    bevel.append(shadow, highlight);
+    filmGroup.append(body, bevel, edge);
+    group.append(filmGroup);
+    film = { sheen, highlight, shadow, radius };
+  }
   if ('image' in decal) {
     const w = decal.width * DECAL_SCALE, h = decal.height * DECAL_SCALE;
     group.append(el('image', { href: decal.image, x: -w / 2, y: -h / 2, width: w, height: h }));
@@ -212,7 +278,7 @@ function decalNode(decal: Decal): SVGGElement {
     label.textContent = decal.text;
     group.append(label);
   }
-  return group;
+  return { group, film };
 }
 
 export class Renderer {
@@ -259,8 +325,8 @@ export class Renderer {
         fill: '',
         plate: face.plate && tile('plate', f),
         sticker: face.sticker && tile('sticker', f),
-        bevels: (face.bevelled?.bevels ?? []).map(() => part('bevel', f)),
-        decal: face.decal && decalNode(face.decal),
+        bevels: (face.bevelled?.bevels ?? []).map((): BevelNode => ({ polygon: part('bevel', f), gradient: null })),
+        decal: face.decal && decalNode(face.decal, this.#gradients),
         decalShown: null,
       }));
       const plates = faces.flatMap((node) => (node.plate ? [node.plate] : []));
@@ -269,10 +335,10 @@ export class Renderer {
         ...[...plates, ...stickers].map((node) => node.under),
         ...faces.map((node) => node.body),
         ...plates.map((node) => node.side),
-        ...faces.flatMap((node) => node.bevels),
+        ...faces.flatMap((node) => node.bevels.map((b) => b.polygon)),
         ...plates.map((node) => node.top),
         ...stickers.flatMap((node) => [node.side, node.top]),
-        ...faces.flatMap((node) => (node.decal ? [node.decal] : [])),
+        ...faces.flatMap((node) => (node.decal ? [node.decal.group] : [])),
       );
       this.#root.append(group);
       return { group, faces };
@@ -288,7 +354,7 @@ export class Renderer {
     this.#theme = name;
     this.#svg.dataset.theme = name;
     // Bevels belong to plated finishes, which show the ones they need.
-    for (const { faces } of this.#nodes) for (const node of faces) for (const bevel of node.bevels) show(bevel, false);
+    for (const { faces } of this.#nodes) for (const node of faces) for (const bevel of node.bevels) show(bevel.polygon, false);
   }
 
   resize(): void {
@@ -366,9 +432,9 @@ export class Renderer {
         if (node.decal && face.decal) {
           if (marked !== node.decalShown) {
             node.decalShown = marked;
-            node.decal.style.display = marked ? '' : 'none';
+            node.decal.group.style.display = marked ? '' : 'none';
           }
-          if (marked) this.#layDecal(node.decal, face.decal, screen);
+          if (marked) this.#layDecal(node.decal, face.decal, 'mirror' in theme, world, lit, screen);
         }
       });
     });
@@ -407,30 +473,31 @@ export class Renderer {
     return mode;
   }
 
-  #paintBody(node: FaceNode, fill: string): void {
+  #paintBody(node: FaceNode, fill: string, stroke = fill): void {
     node.fill = fill;
     node.body.setAttribute('fill', fill);
-    node.body.setAttribute('stroke', fill);
+    node.body.setAttribute('stroke', stroke);
   }
 
-  // A plated face: its flat top as a mirror, and each bevel that slopes
-  // towards you as a mirror of its own, tilted to catch a different view.
-  // Nothing is drawn dark: the face underneath takes the mirror's own tone,
-  // so no outline shows where the shapes meet.
+  // A plated face: its flat top as a mirror with rounded corners, and curved
+  // chrome fillets wrapping every edge and corner. Along a cut, the recessed
+  // face underneath shows darkly in the narrow seam and rounded corner crevices.
   #drawPlated(
     node: FaceNode, face: Face, world: Mat3, shift: Vec3, normal: Vec3, shown: boolean, look: Surroundings,
   ): void {
     const place = (v: Vec3) => add(mat3.apply(world, v), shift);
-    const sees = (corners: readonly Vec3[], facing: Vec3) =>
-      rgb(look(reflect(normalize(sub(scale(corners.reduce(add), 1 / corners.length), EYE)), facing)));
+    const colourAt = (corners: readonly Vec3[], facing: Vec3) =>
+      look(reflect(normalize(sub(scale(corners.reduce(add), 1 / corners.length), EYE)), facing));
     const plate = node.plate;
     const lean = plate ? mat3.apply(world, plate.lean) : NONE;
     const tilted = normalize(add(normal, lean));
-    if (shown) {
-      const tone = sees(face.verts.map(place), tilted);
-      if (tone !== node.fill) this.#paintBody(node, tone);
-    }
     const shape = face.bevelled;
+    const hasBevels = shape.bevels.length > 0;
+    if (shown) {
+      const raw = colourAt(face.verts.map(place), tilted);
+      const tone = rgb(hasBevels ? scale(raw, 0.16) : raw);
+      if (tone !== node.fill) this.#paintBody(node, tone, hasBevels ? 'none' : tone);
+    }
     if (!shape) return;
     if (plate) {
       plate.mode = '';   // these three are set here, not by #drawTile
@@ -448,17 +515,80 @@ export class Renderer {
       }
     }
     shape.bevels.forEach((bevel, k) => {
-      const polygon = node.bevels[k];
+      const bnode = node.bevels[k];
       const corners = bevel.quad.map(place);
       const slope = normalize(add(mat3.apply(world, bevel.normal), lean));
       const visible = dot(slope, sub(EYE, corners[0])) > 1e-6;
-      show(polygon, visible);
+      show(bnode.polygon, visible);
       if (!visible) return;
-      const fill = sees(corners, slope);
-      polygon.setAttribute('fill', fill);
-      polygon.setAttribute('stroke', fill);
-      polygon.setAttribute('points', path(corners.map((p) => this.project(p))));
+      const screenCorners = corners.map((p) => this.project(p));
+      const mid = scale(add(place(bevel.brow), place(bevel.foot)), 0.5);
+      const outward = mat3.apply(world, bevel.outward);
+      const fill = this.#fillet(bnode, screenCorners, mid, tilted, outward, bevel, look);
+      bnode.polygon.setAttribute('fill', fill);
+      bnode.polygon.setAttribute('stroke', fill);
+      bnode.polygon.setAttribute('points', path(screenCorners));
     });
+  }
+
+  // Curved chrome gradient across a rounded edge or corner fillet. Sweeps the
+  // reflected normal continuously from the flat face (0°) to 45° on a shell
+  // edge (where the neighbouring face continues seamlessly to 90°) or 82° on
+  // a cut edge plunging down into the narrow seam between pieces. The 2D
+  // gradient vector is taken perpendicular to the projected crown edge so its
+  // reflection bands run strictly parallel to the edge at any viewing angle.
+  #fillet(
+    node: BevelNode,
+    screenCorners: readonly Vec2[],
+    mid: Vec3,
+    normal: Vec3,
+    outward: Vec3,
+    bevel: Bevel,
+    look: Surroundings,
+  ): string {
+    // quad is [f0, f1, b1, b0] (4 verts) or [f0, b1, b0] (3 verts at sharp shell corners).
+    const n = screenCorners.length;
+    const b0 = screenCorners[n - 1], b1 = screenCorners[n - 2];
+    const f0 = screenCorners[0], f1 = n === 4 ? screenCorners[1] : f0;
+    const bMid: Vec2 = [(b0[0] + b1[0]) / 2, (b0[1] + b1[1]) / 2];
+    const fMid: Vec2 = [(f0[0] + f1[0]) / 2, (f0[1] + f1[1]) / 2];
+    const ex = b1[0] - b0[0], ey = b1[1] - b0[1], eLen = Math.hypot(ex, ey);
+    let gx: number, gy: number;
+    if (eLen > 0.2) {
+      const nx = -ey / eLen, ny = ex / eLen;
+      const span = (fMid[0] - bMid[0]) * nx + (fMid[1] - bMid[1]) * ny;
+      gx = nx * span;
+      gy = ny * span;
+    } else {
+      gx = fMid[0] - bMid[0];
+      gy = fMid[1] - bMid[1];
+    }
+    const ray = normalize(sub(mid, EYE));
+    if (Math.hypot(gx, gy) < 0.2) {
+      const slope = normalize(add(normal, outward));
+      return rgb(scale(look(reflect(ray, slope)), 1 - bevel.cut * 0.25));
+    }
+    if (!node.gradient) {
+      node.gradient = el('linearGradient', {
+        id: `fillet-${this.#gradients.childElementCount}`,
+        gradientUnits: 'userSpaceOnUse',
+      });
+      for (const offset of FILLET_STOPS) node.gradient.append(el('stop', { offset }));
+      this.#gradients.append(node.gradient);
+    }
+    node.gradient.setAttribute('x1', bMid[0].toFixed(1));
+    node.gradient.setAttribute('y1', bMid[1].toFixed(1));
+    node.gradient.setAttribute('x2', (bMid[0] + gx).toFixed(1));
+    node.gradient.setAttribute('y2', (bMid[1] + gy).toFixed(1));
+
+    const sweep = (45 + 37 * bevel.cut) * DEG;
+    FILLET_STOPS.forEach((t, i) => {
+      const angle = sweep * t;
+      const facing = normalize(add(scale(normal, Math.cos(angle)), scale(outward, Math.sin(angle))));
+      const ao = 1 - bevel.cut * 0.68 * smooth(0.50, 1, t);
+      node.gradient?.children[i].setAttribute('stop-color', rgb(scale(look(reflect(ray, facing)), ao)));
+    });
+    return `url(#${node.gradient.id})`;
   }
 
   #hideTile(node: TileNode): TileMode {
@@ -497,14 +627,33 @@ export class Renderer {
 
   // SVG transforms are flat, so approximate the perspective at the mark's
   // own spot: where its centre lands, and how a small step along and down
-  // the sticker moves on screen.
-  #layDecal(node: SVGGElement, { origin, across, down }: Decal, screen: Projector): void {
+  // the sticker moves on screen. Also orient the clear die-cut vinyl
+  // sticker's sheen and edge catch-light to the light direction.
+  #layDecal(node: DecalNode, decal: Decal, plated: boolean, world: Mat3, lit: number, screen: Projector): void {
+    const origin = plated ? decal.platedOrigin : decal.origin;
     const step = 0.1, k = step * DECAL_SCALE;
     const o = screen(origin);
-    const a = screen(add(origin, scale(across, step)));
-    const d = screen(add(origin, scale(down, step)));
+    const a = screen(add(origin, scale(decal.across, step)));
+    const d = screen(add(origin, scale(decal.down, step)));
     const matrix = [(a[0] - o[0]) / k, (a[1] - o[1]) / k, (d[0] - o[0]) / k, (d[1] - o[1]) / k, o[0], o[1]];
-    node.setAttribute('transform', `matrix(${matrix.map((n) => n.toFixed(4)).join(' ')})`);
+    node.group.setAttribute('transform', `matrix(${matrix.map((n) => n.toFixed(4)).join(' ')})`);
+    if (!node.film) return;
+    const lx = dot(mat3.apply(world, decal.across), LIGHT);
+    const ly = dot(mat3.apply(world, decal.down), LIGHT);
+    const len = Math.hypot(lx, ly);
+    const [dx, dy] = len > 1e-4 ? [lx / len, ly / len] : [-0.6, -0.8];
+    const bevel = 3.0;
+    node.film.highlight.setAttribute('transform', `translate(${(-dx * bevel).toFixed(2)} ${(-dy * bevel).toFixed(2)})`);
+    node.film.shadow.setAttribute('transform', `translate(${(dx * bevel).toFixed(2)} ${(dy * bevel).toFixed(2)})`);
+    const r = node.film.radius;
+    node.film.sheen.setAttribute('x1', (dx * r).toFixed(1));
+    node.film.sheen.setAttribute('y1', (dy * r).toFixed(1));
+    node.film.sheen.setAttribute('x2', (-dx * r).toFixed(1));
+    node.film.sheen.setAttribute('y2', (-dy * r).toFixed(1));
+    const dark = this.#theme === 'black';
+    node.film.sheen.children[0].setAttribute('stop-opacity', (dark ? 0.008 + 0.016 * lit : 0.03 + 0.05 * lit).toFixed(3));
+    node.film.sheen.children[1].setAttribute('stop-opacity', dark ? '0.004' : '0.015');
+    node.film.sheen.children[2].setAttribute('stop-opacity', dark ? '0.006' : '0.025');
   }
 
   // Rotation and translation taking a piece's own coordinates to view space.

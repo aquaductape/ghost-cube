@@ -13,6 +13,8 @@ import { Puzzle } from './puzzle';
 import type { Pair } from './puzzle';
 import { Renderer } from './renderer';
 import type { ThemeName } from './renderer';
+import { CubeletView, SliceView, inspectCube } from './console';
+import type { Facing, FacingFrame } from './console';
 
 export interface Twist {
   axis: number;       // the mechanism axis the layers turn about: 0, 1 or 2
@@ -52,12 +54,6 @@ interface ViewMotion {
   duration: number;
 }
 
-// A face of the mechanism as seen on screen: its axis and which end of it.
-interface Facing {
-  axis: number;
-  sign: number;
-}
-
 export type ViewName = 'cube' | 'mechanism';
 
 const rotX = (a: number): Mat3 => mat3.rotation(AXES[0], a);
@@ -67,7 +63,7 @@ const THREE_QUARTER = mat3.mul(rotX(31 * DEG), rotY(-34 * DEG));
 // turn so that it is the front face, with the marks reading the right way up.
 const MARKS_IN_FRONT = mat3.mul(THREE_QUARTER, rotX(90 * DEG));
 const PERMUTATIONS = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
-const MOVE = /([RLUDFBMESxyz])(2|'|’)?/g;
+const MOVE = /([RLUDFBMESrludfbmesXYZxyz])(2|'|’)?/g;
 
 // Events: 'change' (detail: { solved }), 'solved' and 'blocked'.
 export class GhostCube extends EventTarget {
@@ -79,6 +75,18 @@ export class GhostCube extends EventTarget {
   speed = 260;   // milliseconds per quarter turn
   // The player's own moves since the last shuffle. Undo works through these.
   readonly history: Twist[] = [];
+
+  // Cuber-style slice accessors for console inspection and scripting:
+  //   cube.inspect()   cube.front.inspect()   cube.front.northEast.inspect()
+  readonly front = new SliceView(this, 'front');
+  readonly up = new SliceView(this, 'up');
+  readonly right = new SliceView(this, 'right');
+  readonly down = new SliceView(this, 'down');
+  readonly left = new SliceView(this, 'left');
+  readonly back = new SliceView(this, 'back');
+  readonly standing = new SliceView(this, 'standing');
+  readonly middle = new SliceView(this, 'middle');
+  readonly equator = new SliceView(this, 'equator');
 
   // Everything played before that, shuffles included. Only rewinding goes back this far.
   readonly #earlier: Twist[] = [];
@@ -94,8 +102,8 @@ export class GhostCube extends EventTarget {
     super();
     this.renderer = new Renderer(svg, this.puzzle);
     this.views = {
-      cube: MARKS_IN_FRONT,                                                  // shell square to you
-      mechanism: mat3.mul(THREE_QUARTER, mat3.transpose(this.puzzle.frame)),  // turning axes square to you
+      cube: MARKS_IN_FRONT,                                                                      // shell square to you
+      mechanism: mat3.mul(THREE_QUARTER, mat3.mul(rotX(90 * DEG), mat3.transpose(this.puzzle.frame))),  // canonical Front (+Y) square to you
     };
     this.view = this.views.cube;
 
@@ -107,19 +115,44 @@ export class GhostCube extends EventTarget {
   get busy(): boolean { return !!(this.#active || this.#queue.length); }
   get moveCount(): number { return this.history.filter((twist) => twist.signs.some(Boolean)).length; }
   get canRewind(): boolean { return this.history.length + this.#earlier.length > 0; }
+  get cubelets(): CubeletView[] {
+    return this.puzzle.pieces.map((p) => new CubeletView(this, p)).sort((a, b) => a.id - b.id);
+  }
+  get corners(): CubeletView[] { return this.cubelets.filter((c) => c.type === 'corner'); }
+  get edges(): CubeletView[] { return this.cubelets.filter((c) => c.type === 'edge'); }
+  get centers(): CubeletView[] { return this.cubelets.filter((c) => c.type === 'center'); }
   #emit(type: string, detail?: unknown): void { this.dispatchEvent(new CustomEvent(type, { detail })); }
 
   // ───── Public API ─────
 
-  // cube.twist("R U R' U'")   Letters are relative to how the puzzle is
-  // facing you when each move starts; x y z turn the whole thing.
+  inspect(): void { inspectCube(this); }
+
+  // cube.twist("R U R' U'") or Cuber lowercase anticlockwise: cube.twist('rdRD'.multiply(6))
+  // Letters are relative to how the puzzle is facing you when each move starts;
+  // x y z turn the whole thing.
   twist(notation: string, { fast = false } = {}): this {
     return this.#enqueue(notation, fast, false);
   }
 
+  twistSlice(axis: number, layer: -1 | 0 | 1, turns = 1, { fast = false } = {}): this {
+    const twist: Twist = {
+      axis,
+      signs: layer ? [layer < 0 ? 1 : 0, layer > 0 ? 1 : 0] : [-1, -1],
+      viewSign: layer ? 0 : 1,
+      angle: turns * QUARTER,
+    };
+    this.#queue.push({ kind: 'twist', twist, fast, scramble: false });
+    return this;
+  }
+
   #enqueue(notation: string, fast: boolean, scramble: boolean): this {
-    for (const [, letter, suffix] of notation.matchAll(MOVE)) {
-      this.#queue.push({ kind: 'move', letter, turns: suffix === '2' ? 2 : suffix ? -1 : 1, fast, scramble });
+    for (const [, raw, suffix] of notation.matchAll(MOVE)) {
+      const whole = /^[xyz]$/i.test(raw);
+      const letter = whole ? raw.toLowerCase() : raw.toUpperCase();
+      const reverse = !whole && raw !== letter;
+      const base = suffix === '2' ? 2 : suffix ? -1 : 1;
+      const turns = base === 2 ? 2 : reverse ? -base : base;
+      this.#queue.push({ kind: 'move', letter, turns, fast, scramble });
     }
     return this;
   }
@@ -248,7 +281,7 @@ export class GhostCube extends EventTarget {
   // ───── Internals ─────
 
   // Which mechanism axes currently read as right, up and front on screen.
-  #facing(): { R: Facing; U: Facing; F: Facing } {
+  facing(): FacingFrame {
     const m = mat3.mul(this.view, this.puzzle.frame);   // columns: mechanism axes in view space
     const score = (p: number[]) => Math.abs(m[p[0]]) + Math.abs(m[3 + p[1]]) + Math.abs(m[6 + p[2]]);
     const best = PERMUTATIONS.reduce((a, b) => (score(b) > score(a) ? b : a));
@@ -258,7 +291,7 @@ export class GhostCube extends EventTarget {
 
   // Turn a notation letter into a twist, using the current view.
   #resolve(letter: string, turns: number): Twist {
-    const facing = this.#facing();
+    const facing = this.facing();
     const angle = turns * QUARTER;
     const outer = (face: Facing, side: number): Twist => {   // side: +1 for the named face, -1 for its opposite
       const sign = face.sign * side;

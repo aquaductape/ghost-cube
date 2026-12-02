@@ -22,6 +22,13 @@
 import { AXES, DEG, add, sub, scale, dot, cross, length, normalize, clamp, mat3 } from './math';
 import type { Mat3, Vec2, Vec3 } from './math';
 
+// A clear die-cut vinyl sticker outline around a mark, in cubies relative to
+// the mark's centre (+x across, +y down).
+export interface DecalCutout {
+  points: readonly Vec2[];
+  radius: number;
+}
+
 // A mark printed on a sticker: either a picture or a line of text.
 export type DecalArt =
   | { image: string; width: number; height: number }
@@ -30,10 +37,17 @@ export type DecalArt =
 export type DecalSpec = DecalArt & {
   at: Vec2;       // the spot on the shell's +Y face, looking straight at it: [x, -z]
   turn: number;   // the direction the mark reads, in degrees anticlockwise
+  cutout?: DecalCutout;
 };
 
 // A decal pinned to a sticker, in its piece's own coordinates.
-export type Decal = DecalArt & { origin: Vec3; across: Vec3; down: Vec3 };
+export type Decal = DecalArt & {
+  origin: Vec3;
+  platedOrigin: Vec3;
+  across: Vec3;
+  down: Vec3;
+  cutout?: DecalCutout;
+};
 
 export interface GhostConfig {
   half: number;     // the shell spans [-half, half]³, one unit per cubie
@@ -46,9 +60,10 @@ export interface GhostConfig {
   // The plastic itself: each outer face is a plate standing `raise` proud of
   // the grooves that run between pieces. `groove` is half a groove's width.
   plate: { raise: number; groove: number; radius: number };
-  // Plated all over instead: each face stands `raise` proud and slopes away
-  // at 45° to the piece's edges, where it meets its neighbour's bevel.
-  chrome: { raise: number };
+  // Plated all over instead: each face stands `raise` proud with rounded
+  // corners (`radius`) and curved edges sloping down into a narrow `groove`
+  // along cuts (and meeting the neighbouring face smoothly on shell edges).
+  chrome: { raise: number; groove: number; radius: number };
   decals: DecalSpec[];
   // Sticker margins: from a cut, from a shell edge, and corner rounding.
   // Faces with an inradius under `roomy` get tighter margins; stickers that
@@ -65,13 +80,39 @@ export const GHOST: GhostConfig = {
   offset: 28 * DEG,
   raise: 0.02,
   plate: { raise: 0.022, groove: 0.024, radius: 0.012 },
-  chrome: { raise: 0.05 },
+  chrome: { raise: 0.048, groove: 0.005, radius: 0.028 },
   // The marks on two stickers of the +Y face, which the default view shows
   // as the front. Sizes are in cubies; use
   // `text`, `style` and `size` instead of `image` for a plain-text mark.
   decals: [
-    { image: new URL('../assets/mefferts.svg', import.meta.url).href, at: [-0.40, 0.43], turn: 25, width: 0.58, height: 0.644 },
-    { image: new URL('../assets/adam.svg', import.meta.url).href, at: [-0.12, -0.62], turn: 25, width: 0.88, height: 0.335 },
+    {
+      image: new URL('../assets/mefferts.svg', import.meta.url).href,
+      at: [-0.40, 0.43],
+      turn: 25,
+      width: 0.58,
+      height: 0.644,
+      cutout: {
+        radius: 0.034,
+        points: [
+          [0, -0.392], [0.100, -0.236], [0.290, -0.266], [0.220, -0.055],
+          [0.298, 0.318], [-0.298, 0.318], [-0.220, -0.055], [-0.290, -0.266], [-0.100, -0.236],
+        ],
+      },
+    },
+    {
+      image: new URL('../assets/adam.svg', import.meta.url).href,
+      at: [-0.12, -0.62],
+      turn: 25,
+      width: 0.88,
+      height: 0.335,
+      cutout: {
+        radius: 0.045,
+        points: [
+          [-0.15, -0.237], [0.059, -0.155], [0.185, -0.035], [0.501, 0.009],
+          [0.513, 0.193], [-0.478, 0.205], [-0.497, 0.092],
+        ],
+      },
+    },
   ],
   inset: { cut: 0.12, edge: 0.085, radius: 0.035, roomy: 0.22, smallest: 0.004 },
 };
@@ -91,10 +132,14 @@ export interface Tile {
   top: Vec3[];
 }
 
-// One sloping side of a bevelled face.
+// One curved fillet strip around a plated face (straight edge or corner arc).
 export interface Bevel {
-  quad: Vec3[];   // along the piece's edge, then back along the top's edge
-  normal: Vec3;
+  quad: Vec3[];      // foot edge, then back along the crown's edge
+  brow: Vec3;        // midpoint on the crown edge (normal = face normal)
+  foot: Vec3;        // midpoint on the outer edge (normal turned outward)
+  normal: Vec3;      // 45° geometric slope normal, for visibility culling
+  outward: Vec3;     // unit outward direction in the face's plane
+  cut: number;       // 0 on a shell edge (meets neighbour at 45°), 1 along a cut groove
 }
 
 // A face as a plated piece wears it: a flat top standing proud of the piece,
@@ -256,18 +301,109 @@ function tileOutline(facet: Facet, margins: readonly number[], radius: number, s
 }
 
 // A face for a plated finish. An outer face gets a flat top standing proud
-// and a 45° bevel down to each of its edges: where two faces of the shell
-// meet, their bevels join into one, and along a cut, two pieces' bevels meet
-// in a V. A cut face, or one too small to bevel, stays flat.
-function bevelledFace(facet: Facet, { chrome }: GhostConfig): Bevelled {
+// with rounded corners and curved chrome fillets down to each edge: along a
+// shell edge two faces meet seamlessly at 45° (forming a 90° rounded cube
+// edge), while along a cut each piece rounds down into a tight dark groove.
+// A cut face, or one too small to bevel, stays flat.
+function bevelledFace(facet: Facet, onShellEdge: readonly boolean[], { chrome }: GhostConfig): Bevelled {
   const { verts, normal } = facet;
-  const feet = edgeLines(facet, verts.map(() => 0));
-  const base = verts;
-  const crown = facet.shell >= 0 ? within(facet, feet, chrome.raise) : [];   // as far in as it is high: 45°
-  if (!crown.length) return { top: base, bevels: [] };
+  if (facet.shell < 0) return { top: verts, bevels: [] };
 
+  const feet = edgeLines(facet, onShellEdge.map((edge) => (edge ? 0 : chrome.groove)));
   const lift = scale(normal, chrome.raise);
-  // The two ends of what is left of one edge in an outline, in order along it.
+
+  // Try concentric corner rounding from `chrome.radius` down until a core survives.
+  let core: Vec3[] = [];
+  let r = 0;
+  for (let tryR = chrome.radius; tryR > 0.004; tryR /= 2) {
+    const candidate = within(facet, feet, chrome.raise + tryR);
+    if (candidate.length >= 3) { core = candidate; r = tryR; break; }
+  }
+
+  if (core.length >= 3) {
+    const count = core.length;
+    const outward = core.map((a, i) => cross(normalize(sub(core[(i + 1) % count], a)), normal));
+    const shell = outward.map((u) => feet.some((line, j) => onShellEdge[j] && dot(u, line.inward) < -1 + 1e-5));
+    const top: Vec3[] = [];
+    const bevels: Bevel[] = [];
+
+    // Precompute each corner's outer fillet circle (centre + radius), tangent
+    // to both adjacent foot edges so acute corners never pull back into gaps.
+    const corners = core.map((corner, i) => {
+      const prev = (i + count - 1) % count;
+      const from = outward[prev], to = outward[i];
+      const side = cross(normal, from);
+      const sweep = Math.atan2(dot(to, side), dot(to, from));
+      const prevShell = shell[prev], nextShell = shell[i];
+      const rOut = prevShell && nextShell ? 0
+        : prevShell || nextShell ? Math.min(0.012, r + chrome.raise)
+        : Math.min(0.022, r + chrome.raise);
+      const bisector = normalize(add(from, to));
+      const cosHalf = Math.max(0.15, Math.cos(sweep / 2));
+      const outCenter = add(corner, scale(bisector, (r + chrome.raise - rOut) / cosHalf));
+      return { corner, prev, from, to, side, sweep, prevShell, nextShell, rOut, outCenter };
+    });
+
+    corners.forEach((c, i) => {
+      const { corner, from, side, sweep, prevShell, nextShell, rOut, outCenter } = c;
+      const steps = Math.max(2, Math.ceil(Math.abs(sweep) / (22 * DEG)));
+      const spokeAt = (t: number): Vec3 => {
+        const a = sweep * t;
+        return add(scale(from, Math.cos(a)), scale(side, Math.sin(a)));
+      };
+      const footAt = (u: Vec3): Vec3 => (rOut ? add(outCenter, scale(u, rOut)) : outCenter);
+
+      const prevCut = prevShell ? 0 : 1, nextCut = nextShell ? 0 : 1;
+      for (let step = 0; step <= steps; step++) {
+        const u = spokeAt(step / steps);
+        top.push(add(add(corner, scale(u, r)), lift));
+        if (step < steps) {
+          const uNext = spokeAt((step + 1) / steps);
+          const uMid = normalize(add(u, uNext));
+          const b0 = add(add(corner, scale(u, r)), lift);
+          const b1 = add(add(corner, scale(uNext, r)), lift);
+          const f0 = footAt(u), f1 = footAt(uNext);
+          const brow = scale(add(b0, b1), 0.5);
+          const footMid = scale(add(f0, f1), 0.5);
+          const span = Math.max(1e-4, dot(sub(footMid, brow), uMid));
+          const tMid = (step + 0.5) / steps;
+          bevels.push({
+            quad: rOut ? [f0, f1, b1, b0] : [f0, b1, b0],
+            brow,
+            foot: add(sub(brow, lift), scale(uMid, span)),
+            normal: normalize(add(normal, uMid)),
+            outward: uMid,
+            cut: prevCut * (1 - tMid) + nextCut * tMid,
+          });
+        }
+      }
+
+      // Straight fillet strip along edge `i`, joining corner `i` to corner `i+1`.
+      const next = corners[(i + 1) % count];
+      const u = outward[i];
+      const b0 = add(add(corner, scale(u, r)), lift);
+      const b1 = add(add(next.corner, scale(u, r)), lift);
+      const f0 = footAt(u);
+      const f1 = next.rOut ? add(next.outCenter, scale(u, next.rOut)) : next.outCenter;
+      const brow = scale(add(b0, b1), 0.5);
+      bevels.push({
+        quad: [f0, f1, b1, b0],
+        brow,
+        foot: add(sub(brow, lift), scale(u, chrome.raise)),
+        normal: normalize(add(normal, u)),
+        outward: u,
+        cut: nextCut,
+      });
+    });
+
+    return { top, bevels };
+  }
+
+  // Fallback for very tiny faces that cannot hold rounded corners.
+  const base = within(facet, feet, 0);
+  const crown = within(facet, feet, chrome.raise);
+  if (!base.length || !crown.length) return { top: verts, bevels: [] };
+
   const stretch = (outline: readonly Vec3[], line: EdgeLine, extra: number, along: Vec3): [Vec3, Vec3] | null => {
     const on = outline.filter((p) => Math.abs(dot(line.inward, p) - line.k - extra) < 1e-6)
       .sort((p, q) => dot(p, along) - dot(q, along));
@@ -276,13 +412,23 @@ function bevelledFace(facet: Facet, { chrome }: GhostConfig): Bevelled {
   const bevels: Bevel[] = [];
   verts.forEach((a, i) => {
     const along = normalize(sub(verts[(i + 1) % verts.length], a));
-    const foot = stretch(base, feet[i], 0, along);
-    if (!foot) return;
-    const brow = stretch(crown, feet[i], chrome.raise, along);
-    // Where the top has no edge left on this side, the bevel comes to a point.
+    const footSeg = stretch(base, feet[i], 0, along);
+    if (!footSeg) return;
+    const browSeg = stretch(crown, feet[i], chrome.raise, along);
     const peak = crown.reduce((p, q) => (dot(feet[i].inward, q) < dot(feet[i].inward, p) ? q : p));
-    const quad = brow ? [foot[0], foot[1], add(brow[1], lift), add(brow[0], lift)] : [foot[0], foot[1], add(peak, lift)];
-    bevels.push({ quad, normal: normalize(sub(normal, feet[i].inward)) });
+    const b0 = add(browSeg ? browSeg[0] : peak, lift);
+    const b1 = add(browSeg ? browSeg[1] : peak, lift);
+    const quad = browSeg ? [footSeg[0], footSeg[1], b1, b0] : [footSeg[0], footSeg[1], b0];
+    const u = scale(feet[i].inward, -1);
+    const brow = scale(add(b0, b1), 0.5);
+    bevels.push({
+      quad,
+      brow,
+      foot: add(sub(brow, lift), scale(u, chrome.raise)),
+      normal: normalize(add(normal, u)),
+      outward: u,
+      cut: onShellEdge[i] ? 0 : 1,
+    });
   });
   return { top: crown.map((v) => add(v, lift)), bevels };
 }
@@ -379,7 +525,7 @@ export function buildPieces(frame: Mat3, config: GhostConfig = GHOST): PieceShap
       const height = outer ? plate.raise : 0;
       const plastic = tile(plateOutline(facet, onShellEdge, config), 0, height);
       const sticker = outer && plastic ? tile(stickerOutline(facet, onShellEdge, config), height, height + raise) : null;
-      return { ...facet, plate: plastic, sticker, bevelled: bevelledFace(facet, config), decal: null };
+      return { ...facet, plate: plastic, sticker, bevelled: bevelledFace(facet, onShellEdge, config), decal: null };
     });
 
     // Pin each printed mark to whichever of this piece's stickers it lands
@@ -392,6 +538,7 @@ export function buildPieces(frame: Mat3, config: GhostConfig = GHOST): PieceShap
       face.decal = {
         ...art,
         origin: add(spot, scale(face.normal, plate.raise + raise + 0.002)),
+        platedOrigin: add(spot, scale(face.normal, config.chrome.raise + 0.002)),
         across: mat3.apply(toLocal, [Math.cos(angle), 0, -Math.sin(angle)]),
         down: mat3.apply(toLocal, [Math.sin(angle), 0, Math.cos(angle)]),
       };
