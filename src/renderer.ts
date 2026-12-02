@@ -6,10 +6,10 @@
 // by flat planes however far they are turned, so walking the grid away-from-
 // the-eye first (a tiny BSP traversal) always paints pieces back to front.
 
-import { AXES, add, sub, scale, dot, cross, normalize, clamp, mat3 } from './math';
+import { AXES, DEG, add, sub, scale, dot, cross, normalize, clamp, mat3 } from './math';
 import type { Mat3, Vec2, Vec3 } from './math';
 import { GHOST } from './geometry';
-import type { Decal, Tile } from './geometry';
+import type { Decal, Face, Tile } from './geometry';
 import type { Piece, Puzzle } from './puzzle';
 
 const SVG = 'http://www.w3.org/2000/svg';
@@ -18,16 +18,99 @@ const EYE: Vec3 = [0, 0, CAMERA];
 const LIGHT = normalize([-0.45, 0.8, 0.55]);
 const NONE: Vec3 = [0, 0, 0];
 
-// A sticker finish: its colour as a function of how brightly the face is lit,
-// and the lightness of the plastic it sits on.
-interface Theme {
-  sticker(light: number): string;
-  body: number;
+// A finish. Colours are functions of how brightly a face is lit, from 0 to 1.
+type Shade = (lit: number) => string;
+type Colour = readonly [number, number, number];
+// What a mirror finish sees in a given direction: x right, y up, z towards you.
+type Surroundings = (direction: Vec3) => Colour;
+
+// Plastic pieces with stickers on them...
+interface Painted {
+  stickers: { top: Shade; edge: Shade };
+  plastic: { top: Shade; edge: Shade };   // each face's raised plate
+  groove: Shade;                          // down between the plates
+}
+// ...or pieces plated all over, mirroring whatever is around them.
+interface Plated {
+  mirror: Surroundings;
+}
+type Theme = Painted | Plated;
+
+const shade = (hue: number, saturation: number, lightness: number): string =>
+  `hsl(${hue} ${saturation}% ${clamp(lightness, 0, 100).toFixed(1)}%)`;
+const mix = (a: Colour, b: Colour, t: number): Colour =>
+  [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const smooth = (from: number, to: number, x: number): number => {
+  const t = clamp((x - from) / (to - from), 0, 1);
+  return t * t * (3 - 2 * t);
+};
+const reflect = (ray: Vec3, normal: Vec3): Vec3 => sub(ray, scale(normal, 2 * dot(ray, normal)));
+const rgb = ([r, g, b]: Colour): string => `rgb(${r.toFixed(0)} ${g.toFixed(0)} ${b.toFixed(0)})`;
+
+// A pale sticker: brightest facing the light, with a darker raised edge.
+function paleStickers(hue: number, saturation: number, darkest: number, range: number): Painted['stickers'] {
+  const glow = (lit: number) => 0.18 + 0.82 * lit;
+  return {
+    top: (lit) => shade(hue, saturation, darkest + range * glow(lit)),
+    edge: (lit) => shade(hue, saturation, darkest + range * glow(lit) * 0.62),
+  };
 }
 
+// Black plastic: its edges catch the light and its grooves fall into shadow.
+function blackPlastic(darkest: number): Pick<Painted, 'plastic' | 'groove'> {
+  return {
+    plastic: {
+      top: (lit) => shade(220, 9, darkest + 11 * lit),
+      edge: (lit) => shade(220, 9, darkest + 11 * lit + 13),
+    },
+    groove: (lit) => shade(220, 9, (darkest + 11 * lit) * 0.35),
+  };
+}
+
+// A colour that changes with x through a list of [x, colour] stops.
+function ramp(stops: readonly (readonly [number, Colour])[], x: number): Colour {
+  const next = stops.findIndex(([at]) => at >= x);
+  if (next <= 0) return stops[next < 0 ? stops.length - 1 : 0][1];
+  const [from, a] = stops[next - 1], [to, b] = stops[next];
+  return mix(a, b, (x - from) / (to - from));
+}
+
+// A photographer's light tent as chrome would see it, by angle above the
+// horizon: a pale table underneath, the dark line where it ends, a bright
+// wall, and a warm ceiling. It is lit from the left, and the room behind the
+// camera is dimmer.
+const TENT: readonly (readonly [number, Colour])[] = [
+  [-90, [188, 189, 195]],
+  [-52, [248, 248, 250]],
+  [-30, [226, 227, 231]],
+  [-13, [244, 244, 246]],
+  [-4, [104, 106, 113]],
+  [3, [254, 254, 253]],
+  [24, [236, 229, 219]],
+  [40, [205, 186, 165]],
+  [52, [226, 211, 193]],
+  [64, [186, 164, 141]],
+  [78, [208, 190, 170]],
+  [90, [160, 140, 120]],
+];
+const studio: Surroundings = ([right, up, back]) => {
+  const tone = ramp(TENT, Math.asin(clamp(up, -1, 1)) / DEG);
+  return scale(tone, (1 - 0.17 * smooth(-0.2, 0.9, right)) * (1 - 0.3 * smooth(0.3, 1, back)));
+};
+
 export const THEMES = {
-  white: { sticker: (l) => `hsl(40 12% ${(66 + 32 * l).toFixed(1)}%)`, body: 6 },
-  silver: { sticker: (l) => `hsl(214 10% ${(34 + 56 * l).toFixed(1)}%)`, body: 7 },
+  // Black stickers on white plastic. The stylesheet turns the printed marks
+  // white to match.
+  black: {
+    stickers: { top: (lit) => shade(220, 8, 8 + 11 * lit), edge: (lit) => shade(220, 8, 20 + 11 * lit) },
+    // Bright white even in shade, with only soft seams between the pieces.
+    plastic: { top: (lit) => shade(40, 8, 91 + 8 * lit), edge: (lit) => shade(40, 6, 86 + 8 * lit) },
+    groove: (lit) => shade(40, 5, 80 + 8 * lit),
+  },
+  white: { stickers: paleStickers(40, 12, 66, 32), ...blackPlastic(6) },
+  // Chrome plated all over, with no stickers. Every face and every bevel is
+  // a mirror; nothing is outlined, so pieces are told apart by their bevels.
+  silver: { mirror: studio },
 } satisfies Record<string, Theme>;
 
 export type ThemeName = keyof typeof THEMES;
@@ -53,6 +136,11 @@ interface TileNode {
   top: SVGPolygonElement;
   mode: TileMode | '';
   fill: string;
+  rim: string;
+  gradient: SVGLinearGradientElement | null;   // made the first time it is a mirror
+  // No plated piece is perfectly flat or perfectly seated, so as a mirror each
+  // one leans a little its own way, and reflects a slightly different view.
+  lean: Vec3;
 }
 
 interface FaceNode {
@@ -61,6 +149,7 @@ interface FaceNode {
   fill: string;
   plate: TileNode | null;
   sticker: TileNode | null;
+  bevels: SVGPolygonElement[];   // the sloping sides of a plated face
   decal: SVGGElement | null;
   decalShown: boolean | null;
 }
@@ -73,9 +162,7 @@ interface PieceNode {
 // A tile's edge stays in view until its face has turned this far past
 // edge-on (the cosine of the angle), after which the piece itself hides it.
 const RIM_LIMIT = 0.45;
-const RIM_SHADE = 0.62;      // the edge of a sticker is drawn this much darker
-const PLATE_EDGE = 13;       // the edge of a plastic plate catches the light: points of lightness added
-const GROOVE_SHADE = 0.35;   // the plastic down in a groove is this much darker
+const MIRROR_LEAN = 0.07;   // how far a mirror-finished face leans off true, in radians
 
 const path = (points: readonly Vec2[]): string =>
   points.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
@@ -94,6 +181,11 @@ function hull(points: readonly Vec2[]): Vec2[] {
     return out;
   };
   return [...chain(sorted), ...chain(sorted.reverse())];
+}
+
+function show(node: SVGElement, visible: boolean): void {
+  const display = visible ? '' : 'none';
+  if (node.style.display !== display) node.style.display = display;
 }
 
 function el<K extends keyof SVGElementTagNameMap>(
@@ -124,15 +216,16 @@ function decalNode(decal: Decal): SVGGElement {
 }
 
 export class Renderer {
-  theme: ThemeName = 'white';
   zoom = 1;
   focal = 0;   // pixels per unit of slope from the eye; 0 until the page has a size
 
   readonly #svg: SVGSVGElement;
   readonly #puzzle: Puzzle;
   readonly #shadow = el('ellipse', { class: 'shadow' });
+  readonly #gradients = el('defs');
   readonly #root = el('g', { class: 'pieces' });
   readonly #nodes: PieceNode[];
+  #theme: ThemeName = 'white';
   #order: number[] = [];
   #size = 0;
   // The transforms of the scene drawn last, for hit testing.
@@ -143,7 +236,7 @@ export class Renderer {
     this.#puzzle = puzzle;
     const identity = mat3.identity();
     this.#last = { toView: identity, layerView: [identity, identity, identity], axis: 1, explode: 0 };
-    svg.append(this.#shadow, this.#root);
+    svg.append(this.#gradients, this.#shadow, this.#root);
 
     // Paint order inside a piece: tile edges seen from behind, then the faces
     // themselves, then the plastic plates (every edge before any top, so
@@ -153,14 +246,20 @@ export class Renderer {
     this.#nodes = puzzle.pieces.map((piece, p) => {
       const group = el('g', { class: `piece ${piece.type}` });
       const part = (name: string, f: number) => el('polygon', { class: name, 'data-p': p, 'data-f': f });
-      const tile = (name: string, f: number): TileNode =>
-        ({ under: part('rim', f), side: part('rim', f), top: part(name, f), mode: '', fill: '' });
+      const tile = (name: string, f: number): TileNode => {
+        const { verts, normal } = piece.faces[f];
+        const along = normalize(sub(verts[1], verts[0])), across = cross(normal, along);
+        const turn = ((p * 7 + f * 13) % 17) / 17 * Math.PI * 2;
+        const lean = scale(add(scale(along, Math.cos(turn)), scale(across, Math.sin(turn))), MIRROR_LEAN);
+        return { under: part('rim', f), side: part('rim', f), top: part(name, f), mode: '', fill: '', rim: '', gradient: null, lean };
+      };
       const faces = piece.faces.map((face, f): FaceNode => ({
         body: part('body', f),
         shown: true,
         fill: '',
         plate: face.plate && tile('plate', f),
         sticker: face.sticker && tile('sticker', f),
+        bevels: (face.bevelled?.bevels ?? []).map(() => part('bevel', f)),
         decal: face.decal && decalNode(face.decal),
         decalShown: null,
       }));
@@ -170,6 +269,7 @@ export class Renderer {
         ...[...plates, ...stickers].map((node) => node.under),
         ...faces.map((node) => node.body),
         ...plates.map((node) => node.side),
+        ...faces.flatMap((node) => node.bevels),
         ...plates.map((node) => node.top),
         ...stickers.flatMap((node) => [node.side, node.top]),
         ...faces.flatMap((node) => (node.decal ? [node.decal] : [])),
@@ -177,7 +277,18 @@ export class Renderer {
       this.#root.append(group);
       return { group, faces };
     });
+    this.setTheme(this.#theme);
     this.resize();
+  }
+
+  get theme(): ThemeName { return this.#theme; }
+
+  // The finish is also written on the <svg>, for the stylesheet to key off.
+  setTheme(name: ThemeName): void {
+    this.#theme = name;
+    this.#svg.dataset.theme = name;
+    // Bevels belong to plated finishes, which show the ones they need.
+    for (const { faces } of this.#nodes) for (const node of faces) for (const bevel of node.bevels) show(bevel, false);
   }
 
   resize(): void {
@@ -216,7 +327,7 @@ export class Renderer {
 
     this.#reorder(this.#paintOrder(axis, layerRot, mat3.apply(mat3.transpose(toView), EYE), explode));
 
-    const theme = THEMES[this.theme];
+    const theme: Theme = THEMES[this.#theme];
     pieces.forEach((piece, p) => {
       const { world, shift } = this.#placement(piece);
       const screen: Projector = (v) => this.project(add(mat3.apply(world, v), shift));
@@ -232,35 +343,32 @@ export class Renderer {
           node.shown = shown;
           node.body.style.display = shown ? '' : 'none';
         }
-        // The face itself only shows down in the grooves around its plate.
-        const lightness = theme.body + 11 * lit;
-        if (shown) {
-          const fill = `hsl(220 9% ${(lightness * GROOVE_SHADE).toFixed(1)}%)`;
-          if (fill !== node.fill) {
-            node.fill = fill;
-            node.body.setAttribute('fill', fill);
-            node.body.setAttribute('stroke', fill);
+        if (shown) node.body.setAttribute('points', path(face.verts.map(screen)));
+
+        // Is the surface that carries any printed mark in view?
+        let marked = false;
+        if ('mirror' in theme) {
+          this.#drawPlated(node, face, world, shift, normal, shown, theme.mirror);
+          if (node.sticker) this.#hideTile(node.sticker);
+          marked = shown;
+        } else {
+          // The face itself only shows down in the grooves around its plate.
+          const groove = theme.groove(lit);
+          if (shown && groove !== node.fill) this.#paintBody(node, groove);
+          if (node.plate && face.plate) {
+            this.#drawTile(node.plate, face.plate, face.shell < 0, facing, theme.plastic.top(lit), theme.plastic.edge(lit), screen);
           }
-          node.body.setAttribute('points', path(face.verts.map(screen)));
-        }
-        if (node.plate && face.plate) {
-          const plastic = `hsl(220 9% ${lightness.toFixed(1)}%)`;
-          const edge = `hsl(220 9% ${(lightness + PLATE_EDGE).toFixed(1)}%)`;
-          this.#drawTile(node.plate, face.plate, face.shell < 0, facing, plastic, edge, screen);
-        }
-        let stickerMode: TileMode = 'hidden';
-        if (node.sticker && face.sticker) {
-          const light = 0.18 + 0.82 * lit;
-          stickerMode = this.#drawTile(node.sticker, face.sticker, false, facing,
-            theme.sticker(light), theme.sticker(light * RIM_SHADE), screen);
+          if (node.sticker && face.sticker) {
+            marked = this.#drawTile(node.sticker, face.sticker, false, facing,
+              theme.stickers.top(lit), theme.stickers.edge(lit), screen) === 'front';
+          }
         }
         if (node.decal && face.decal) {
-          const decalShown = stickerMode === 'front';
-          if (decalShown !== node.decalShown) {
-            node.decalShown = decalShown;
-            node.decal.style.display = decalShown ? '' : 'none';
+          if (marked !== node.decalShown) {
+            node.decalShown = marked;
+            node.decal.style.display = marked ? '' : 'none';
           }
-          if (decalShown) this.#layDecal(node.decal, face.decal, screen);
+          if (marked) this.#layDecal(node.decal, face.decal, screen);
         }
       });
     });
@@ -281,9 +389,12 @@ export class Renderer {
     }
     if (mode === 'hidden') return mode;
 
-    if (fill !== node.fill) {
+    if (mode === 'front' && fill !== node.fill) {
       node.fill = fill;
       node.top.setAttribute('fill', fill);
+    }
+    if (rim !== node.rim) {
+      node.rim = rim;
       node.side.setAttribute('fill', rim);
       node.under.setAttribute('fill', rim);
     }
@@ -294,6 +405,94 @@ export class Renderer {
     const outline = path(hull([...top, ...tile.base.map(screen)]));
     (mode === 'front' ? node.side : node.under).setAttribute('points', outline);
     return mode;
+  }
+
+  #paintBody(node: FaceNode, fill: string): void {
+    node.fill = fill;
+    node.body.setAttribute('fill', fill);
+    node.body.setAttribute('stroke', fill);
+  }
+
+  // A plated face: its flat top as a mirror, and each bevel that slopes
+  // towards you as a mirror of its own, tilted to catch a different view.
+  // Nothing is drawn dark: the face underneath takes the mirror's own tone,
+  // so no outline shows where the shapes meet.
+  #drawPlated(
+    node: FaceNode, face: Face, world: Mat3, shift: Vec3, normal: Vec3, shown: boolean, look: Surroundings,
+  ): void {
+    const place = (v: Vec3) => add(mat3.apply(world, v), shift);
+    const sees = (corners: readonly Vec3[], facing: Vec3) =>
+      rgb(look(reflect(normalize(sub(scale(corners.reduce(add), 1 / corners.length), EYE)), facing)));
+    const plate = node.plate;
+    const lean = plate ? mat3.apply(world, plate.lean) : NONE;
+    const tilted = normalize(add(normal, lean));
+    if (shown) {
+      const tone = sees(face.verts.map(place), tilted);
+      if (tone !== node.fill) this.#paintBody(node, tone);
+    }
+    const shape = face.bevelled;
+    if (!shape) return;
+    if (plate) {
+      plate.mode = '';   // these three are set here, not by #drawTile
+      show(plate.side, false);
+      show(plate.under, false);
+      show(plate.top, shown);
+      if (shown) {
+        const corners = shape.top.map(place);
+        const fill = this.#mirror(plate, corners, tilted, look);
+        if (fill !== plate.fill) {
+          plate.fill = fill;
+          plate.top.setAttribute('fill', fill);
+        }
+        plate.top.setAttribute('points', path(corners.map((p) => this.project(p))));
+      }
+    }
+    shape.bevels.forEach((bevel, k) => {
+      const polygon = node.bevels[k];
+      const corners = bevel.quad.map(place);
+      const slope = normalize(add(mat3.apply(world, bevel.normal), lean));
+      const visible = dot(slope, sub(EYE, corners[0])) > 1e-6;
+      show(polygon, visible);
+      if (!visible) return;
+      const fill = sees(corners, slope);
+      polygon.setAttribute('fill', fill);
+      polygon.setAttribute('stroke', fill);
+      polygon.setAttribute('points', path(corners.map((p) => this.project(p))));
+    });
+  }
+
+  #hideTile(node: TileNode): TileMode {
+    if (node.mode !== 'hidden') {
+      node.mode = 'hidden';
+      node.top.style.display = node.side.style.display = node.under.style.display = 'none';
+    }
+    return 'hidden';
+  }
+
+  // The fill for a mirror-finished face, given its corners and normal in view
+  // space. A flat mirror shows a slightly different direction at each point,
+  // so find the corners that see highest and lowest and run a gradient between
+  // them, through what the middle sees.
+  #mirror(node: TileNode, corners: readonly Vec3[], normal: Vec3, look: Surroundings): string {
+    if (!node.gradient) {
+      node.gradient = el('linearGradient', { id: `mirror-${this.#gradients.childElementCount}`, gradientUnits: 'userSpaceOnUse' });
+      node.gradient.append(el('stop', { offset: 0 }), el('stop', { offset: 0.5 }), el('stop', { offset: 1 }));
+      this.#gradients.append(node.gradient);
+    }
+    const sees = (point: Vec3) => reflect(normalize(sub(point, EYE)), normal);
+    const seen = corners.map(sees);
+    let low = 0, high = 0;
+    seen.forEach((direction, i) => {
+      if (direction[1] < seen[low][1]) low = i;
+      if (direction[1] > seen[high][1]) high = i;
+    });
+    const middle = scale(add(corners[low], corners[high]), 0.5);
+    const [x1, y1] = this.project(corners[low]), [x2, y2] = this.project(corners[high]);
+    for (const [key, value] of Object.entries({ x1, y1, x2, y2 })) node.gradient.setAttribute(key, value.toFixed(1));
+    [seen[low], sees(middle), seen[high]].forEach((direction, i) => {
+      node.gradient?.children[i].setAttribute('stop-color', rgb(look(direction)));
+    });
+    return `url(#${node.gradient.id})`;
   }
 
   // SVG transforms are flat, so approximate the perspective at the mark's

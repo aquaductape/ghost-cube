@@ -28,7 +28,7 @@ export type DecalArt =
   | { text: string; style: string; size: number };
 
 export type DecalSpec = DecalArt & {
-  at: Vec2;       // the spot on the solved cube's top face, seen from above: [x, -z]
+  at: Vec2;       // the spot on the shell's +Y face, looking straight at it: [x, -z]
   turn: number;   // the direction the mark reads, in degrees anticlockwise
 };
 
@@ -46,6 +46,9 @@ export interface GhostConfig {
   // The plastic itself: each outer face is a plate standing `raise` proud of
   // the grooves that run between pieces. `groove` is half a groove's width.
   plate: { raise: number; groove: number; radius: number };
+  // Plated all over instead: each face stands `raise` proud and slopes away
+  // at 45° to the piece's edges, where it meets its neighbour's bevel.
+  chrome: { raise: number };
   decals: DecalSpec[];
   // Sticker margins: from a cut, from a shell edge, and corner rounding.
   // Faces with an inradius under `roomy` get tighter margins; stickers that
@@ -62,7 +65,9 @@ export const GHOST: GhostConfig = {
   offset: 28 * DEG,
   raise: 0.02,
   plate: { raise: 0.022, groove: 0.024, radius: 0.012 },
-  // The marks on two stickers of the top face. Sizes are in cubies; use
+  chrome: { raise: 0.05 },
+  // The marks on two stickers of the +Y face, which the default view shows
+  // as the front. Sizes are in cubies; use
   // `text`, `style` and `size` instead of `image` for a plain-text mark.
   decals: [
     { image: new URL('../assets/mefferts.svg', import.meta.url).href, at: [-0.40, 0.43], turn: 25, width: 0.58, height: 0.644 },
@@ -86,9 +91,23 @@ export interface Tile {
   top: Vec3[];
 }
 
+// One sloping side of a bevelled face.
+export interface Bevel {
+  quad: Vec3[];   // along the piece's edge, then back along the top's edge
+  normal: Vec3;
+}
+
+// A face as a plated piece wears it: a flat top standing proud of the piece,
+// with a bevel sloping away from each of its edges.
+export interface Bevelled {
+  top: Vec3[];
+  bevels: Bevel[];
+}
+
 export interface Face extends Facet {
-  plate: Tile | null;     // the plastic surface, set in from the grooves around it
-  sticker: Tile | null;   // sits on the plate
+  plate: Tile | null;          // the plastic surface, set in from the grooves around it
+  sticker: Tile | null;        // sits on the plate
+  bevelled: Bevelled;          // the same face for a finish that is plated, not stickered
   decal: Decal | null;
 }
 
@@ -195,33 +214,77 @@ function shellEdges(facet: Facet, shellNormals: readonly Vec3[], half: number): 
   });
 }
 
+// A straight edge of a face moved inward by a margin (outward, if negative):
+// the direction across it into the face, and how far along that it sits.
+interface EdgeLine {
+  inward: Vec3;
+  k: number;
+}
+
+function edgeLines({ verts, normal }: Facet, margins: readonly number[]): EdgeLine[] {
+  return verts.map((a, i) => {
+    const inward = cross(normal, normalize(sub(verts[(i + 1) % verts.length], a)));
+    return { inward, k: dot(inward, a) + margins[i] };
+  });
+}
+
+// The part of a face's plane inside every edge line, each moved in by `extra`.
+function within({ verts, normal }: Facet, lines: readonly EdgeLine[], extra: number): Vec3[] {
+  // Start from a square of the plane big enough to contain any outline, and
+  // cut it down to the half-plane inside each line.
+  const u = normalize(sub(verts[1], verts[0])), v = cross(normal, u);
+  const corner = (i: number, j: number) => add(verts[0], add(scale(u, 10 * i), scale(v, 10 * j)));
+  const plane = [corner(-1, -1), corner(1, -1), corner(1, 1), corner(-1, 1)];
+  return lines.reduce<Vec3[]>((poly, { inward, k }) =>
+    (poly.length ? clipPolygon(poly, scale(inward, -1), -(k + extra)) : poly), plane);
+}
+
 // The outline left when every edge of a convex face is moved inward by its
 // own margin (outward, if negative), with the corners rounded. Null if what
 // is left has an area under `smallest`.
 function tileOutline(facet: Facet, margins: readonly number[], radius: number, smallest: number): Vec3[] | null {
-  const { verts, normal } = facet;
-  const count = verts.length;
-  const edges = verts.map((a, i) => {
-    const inward = cross(normal, normalize(sub(verts[(i + 1) % count], a)));
-    return { inward, k: dot(inward, a) + margins[i] };
-  });
-  // Start from a square of the face's plane big enough to contain any
-  // outline, and cut it down to the half-plane inside each moved edge.
-  const u = normalize(sub(verts[1], verts[0])), v = cross(normal, u);
-  const corner = (i: number, j: number) => add(verts[0], add(scale(u, 10 * i), scale(v, 10 * j)));
-  const plane = [corner(-1, -1), corner(1, -1), corner(1, 1), corner(-1, 1)];
-  const pulledIn = (extra: number) => edges.reduce<Vec3[]>((poly, { inward, k }) =>
-    (poly.length ? clipPolygon(poly, scale(inward, -1), -(k + extra)) : poly), plane);
-
-  const outline = pulledIn(0);
+  const lines = edgeLines(facet, margins);
+  const outline = within(facet, lines, 0);
   if (!outline.length || length(newell(outline)) / 2 < smallest) return null;
   // Round the corners: pull the outline in by the corner radius, then grow
   // it back out with arcs. Halve the radius until the outline survives.
   for (let r = radius; r > 0.004; r /= 2) {
-    const core = pulledIn(r);
-    if (core.length) return roundCorners(core, normal, r);
+    const core = within(facet, lines, r);
+    if (core.length) return roundCorners(core, facet.normal, r);
   }
   return outline;
+}
+
+// A face for a plated finish. An outer face gets a flat top standing proud
+// and a 45° bevel down to each of its edges: where two faces of the shell
+// meet, their bevels join into one, and along a cut, two pieces' bevels meet
+// in a V. A cut face, or one too small to bevel, stays flat.
+function bevelledFace(facet: Facet, { chrome }: GhostConfig): Bevelled {
+  const { verts, normal } = facet;
+  const feet = edgeLines(facet, verts.map(() => 0));
+  const base = verts;
+  const crown = facet.shell >= 0 ? within(facet, feet, chrome.raise) : [];   // as far in as it is high: 45°
+  if (!crown.length) return { top: base, bevels: [] };
+
+  const lift = scale(normal, chrome.raise);
+  // The two ends of what is left of one edge in an outline, in order along it.
+  const stretch = (outline: readonly Vec3[], line: EdgeLine, extra: number, along: Vec3): [Vec3, Vec3] | null => {
+    const on = outline.filter((p) => Math.abs(dot(line.inward, p) - line.k - extra) < 1e-6)
+      .sort((p, q) => dot(p, along) - dot(q, along));
+    return on.length >= 2 ? [on[0], on[on.length - 1]] : null;
+  };
+  const bevels: Bevel[] = [];
+  verts.forEach((a, i) => {
+    const along = normalize(sub(verts[(i + 1) % verts.length], a));
+    const foot = stretch(base, feet[i], 0, along);
+    if (!foot) return;
+    const brow = stretch(crown, feet[i], chrome.raise, along);
+    // Where the top has no edge left on this side, the bevel comes to a point.
+    const peak = crown.reduce((p, q) => (dot(feet[i].inward, q) < dot(feet[i].inward, p) ? q : p));
+    const quad = brow ? [foot[0], foot[1], add(brow[1], lift), add(brow[0], lift)] : [foot[0], foot[1], add(peak, lift)];
+    bevels.push({ quad, normal: normalize(sub(normal, feet[i].inward)) });
+  });
+  return { top: crown.map((v) => add(v, lift)), bevels };
 }
 
 // The plastic plate on a face. Along cuts it stops short, leaving a groove
@@ -316,7 +379,7 @@ export function buildPieces(frame: Mat3, config: GhostConfig = GHOST): PieceShap
       const height = outer ? plate.raise : 0;
       const plastic = tile(plateOutline(facet, onShellEdge, config), 0, height);
       const sticker = outer && plastic ? tile(stickerOutline(facet, onShellEdge, config), height, height + raise) : null;
-      return { ...facet, plate: plastic, sticker, decal: null };
+      return { ...facet, plate: plastic, sticker, bevelled: bevelledFace(facet, config), decal: null };
     });
 
     // Pin each printed mark to whichever of this piece's stickers it lands

@@ -63,6 +63,9 @@ export type ViewName = 'cube' | 'mechanism';
 const rotX = (a: number): Mat3 => mat3.rotation(AXES[0], a);
 const rotY = (a: number): Mat3 => mat3.rotation(AXES[1], a);
 const THREE_QUARTER = mat3.mul(rotX(31 * DEG), rotY(-34 * DEG));
+// The shell's +Y face carries the printed marks. Tip it forward a quarter
+// turn so that it is the front face, with the marks reading the right way up.
+const MARKS_IN_FRONT = mat3.mul(THREE_QUARTER, rotX(90 * DEG));
 const PERMUTATIONS = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
 const MOVE = /([RLUDFBMESxyz])(2|'|’)?/g;
 
@@ -91,7 +94,7 @@ export class GhostCube extends EventTarget {
     super();
     this.renderer = new Renderer(svg, this.puzzle);
     this.views = {
-      cube: THREE_QUARTER,                                                   // shell square to you
+      cube: MARKS_IN_FRONT,                                                  // shell square to you
       mechanism: mat3.mul(THREE_QUARTER, mat3.transpose(this.puzzle.frame)),  // turning axes square to you
     };
     this.view = this.views.cube;
@@ -184,7 +187,7 @@ export class GhostCube extends EventTarget {
     this.#viewMotion = { from, axis: AXES[axis], angle: quarters * QUARTER, start: performance.now(), duration: 350 };
   }
 
-  setTheme(name: ThemeName): void { this.renderer.theme = name; this.#dirty = true; }
+  setTheme(name: ThemeName): void { this.renderer.setTheme(name); this.#dirty = true; }
   setExplode(amount: number): void { this.explode = clamp(amount, 0, 1.5); this.#dirty = true; }
   zoomBy(factor: number): void { this.renderer.setZoom(this.renderer.zoom * factor); this.#dirty = true; }
 
