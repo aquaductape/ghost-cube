@@ -27,7 +27,7 @@ attachControls(cube, svg);
 // Hackable from the console, as on iamthecu.be:
 //   cube.twist("R U R' U'")   cube.shuffle()   cube.shift()   cube.rewind()
 window.cube = cube;
-welcome(cube);
+welcome();
 
 // ───── Status ─────
 

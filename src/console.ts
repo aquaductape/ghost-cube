@@ -515,156 +515,11 @@ function drawnFace(theme: ThemeName, places: readonly { id: string; stickers: re
   });
 }
 
-// ───── Welcome 3D cube banner ─────
+// ───── Welcome banner ─────
 
-// Balanced isometric view with the marked face forward-left so all three visible
-// sides of the Ghost Cube read equally clearly inside a compact console frame.
-const WELCOME_VIEW: Mat3 = mat3.mul(
-  mat3.mul(mat3.rotation(AXES[0], 35.264 * DEG), mat3.rotation(AXES[1], -45 * DEG)),
-  mat3.rotation(AXES[0], 90 * DEG),
-);
-
-// 3D face lightnesses per finish: sunlit top, mid front-left, shadowed right,
-// plus recessed diagonal seams and crisp outer cube ridges.
-const WELCOME_TONES: Record<ThemeName, {
-  top: number; left: number; right: number; seam: number; ridge: number; cut: number;
-}> = {
-  white: { top: 0.92, left: 0.75, right: 0.50, seam: 0.20, ridge: 0.14, cut: 0.12 },
-  black: { top: 0.40, left: 0.28, right: 0.17, seam: 0.78, ridge: 0.88, cut: 0.58 },
-  silver: { top: 0.94, left: 0.72, right: 0.44, seam: 0.24, ridge: 0.16, cut: 0.18 },
-};
-
-function inside2D(outline: readonly Vec2[], x: number, y: number): boolean {
-  for (let i = 0; i < outline.length; i++) {
-    const [ax, ay] = outline[i], [bx, by] = outline[(i + 1) % outline.length];
-    if ((bx - ax) * (y - ay) - (by - ay) * (x - ax) < -1e-9) return false;
-  }
-  return true;
-}
-
-function distToSegment(x: number, y: number, ax: number, ay: number, bx: number, by: number): number {
-  const vx = bx - ax, vy = by - ay;
-  const len2 = vx * vx + vy * vy;
-  const t = len2 > 1e-12 ? clamp(((x - ax) * vx + (y - ay) * vy) / len2, 0, 1) : 0;
-  return Math.hypot(x - (ax + t * vx), y - (ay + t * vy));
-}
-
-// Pick the ASCII stroke matching a cut edge's 2D slope in view space (y up).
-function edgeStroke(dx: number, dy: number): string {
-  const deg = (((Math.atan2(dy, dx) * 180) / Math.PI) % 180 + 180) % 180;
-  if (deg < 18 || deg >= 162) return '-';
-  if (deg < 72) return '/';
-  if (deg < 108) return '|';
-  return '\\';
-}
-
-// Render the entire 3D Ghost Cube from live geometry: a balanced hexagonal
-// cube silhouette carved by the real diagonal cuts, lit across all three faces
-// with a floating shadow beneath.
-function welcomeCube(cube: InspectableCube): { lines: Line[]; width: number } {
-  const { puzzle } = cube;
-  const toView = mat3.mul(WELCOME_VIEW, puzzle.frame);
-  const flats: { piece: Piece; face: Face; normal: Vec3; outline: Vec2[]; offset: number }[] = [];
-  let left = Infinity, right = -Infinity, bottom = Infinity, top = -Infinity;
-  for (const piece of puzzle.pieces) {
-    const world = mat3.mul(toView, pieceMechRot(puzzle, piece));
-    for (const face of piece.faces) {
-      const normal = mat3.apply(world, face.normal);
-      if (normal[2] <= 1e-4) continue;
-      const verts = face.verts.map((v) => mat3.apply(world, v));
-      for (const [x, y] of verts) {
-        left = Math.min(left, x); right = Math.max(right, x);
-        bottom = Math.min(bottom, y); top = Math.max(top, y);
-      }
-      flats.push({
-        piece, face, normal,
-        outline: verts.map(([x, y]): Vec2 => [x, y]),
-        offset: dot(normal, verts[0]),
-      });
-    }
-  }
-  if (!flats.length) return { lines: [], width: 0 };
-
-  const hitAt = (x: number, y: number) => {
-    let nearest: (typeof flats)[number] | null = null, depth = -Infinity;
-    for (const flat of flats) {
-      if (!inside2D(flat.outline, x, y)) continue;
-      const z = (flat.offset - flat.normal[0] * x - flat.normal[1] * y) / flat.normal[2];
-      if (z > depth) { depth = z; nearest = flat; }
-    }
-    return nearest;
-  };
-
-  const cubeScale = 3.45;
-  const stepX = 1 / (cubeScale * 2), stepY = 1 / cubeScale;
-  const cols = Math.ceil((right - left) * cubeScale * 2) + 2;
-  const rows = Math.ceil((top - bottom) * cubeScale) + 2;
-  const tones = WELCOME_TONES[cube.renderer.theme];
-
-  const grid = Array.from({ length: rows }, (_, r) =>
-    Array.from({ length: cols }, (_, c): Glyph | null => {
-      const x = left + (c - 0.5) * stepX;
-      const y = top - (r - 0.5) * stepY;
-      const hit = hitAt(x, y);
-      if (!hit) return null;
-
-      // Measure distance to the nearest internal piece seam or 3D shell ridge.
-      let minSeam = Infinity, minRidge = Infinity;
-      let seamDx = 1, seamDy = 0, ridgeDx = 1, ridgeDy = 0;
-      const o = hit.outline;
-      for (let i = 0; i < o.length; i++) {
-        const [ax, ay] = o[i], [bx, by] = o[(i + 1) % o.length];
-        const d = distToSegment(x, y, ax, ay, bx, by);
-        const dx = bx - ax, dy = by - ay;
-        const len = Math.hypot(dx, dy) || 1;
-        const other = hitAt((ax + bx) / 2 + (dy / len) * 0.03, (ay + by) / 2 - (dx / len) * 0.03);
-        if (!other) continue;
-        if (other.face.shell !== hit.face.shell) {
-          if (d < minRidge) { minRidge = d; ridgeDx = dx; ridgeDy = dy; }
-        } else if (other.piece !== hit.piece) {
-          if (d < minSeam) { minSeam = d; seamDx = dx; seamDy = dy; }
-        }
-      }
-
-      if (minRidge < 0.062) return { char: edgeStroke(ridgeDx, ridgeDy), style: toned(tones.ridge, false) };
-      if (minSeam < 0.055) return { char: edgeStroke(seamDx, seamDy), style: toned(tones.seam, false) };
-      if (hit.face.shell < 0) return { char: CUT, style: toned(tones.cut, false) };
-
-      // Subtle per-piece tone variation so irregular tiles separate naturally.
-      const shift = (levelOf(hit.piece) - 0.5) * 0.08;
-      const isTop = hit.normal[1] > 0.45;
-      const isLeft = !isTop && hit.normal[0] < 0;
-      const char = isTop ? '=' : isLeft ? '#' : '%';
-      const base = isTop ? tones.top : isLeft ? tones.left : tones.right;
-      return { char, style: toned(clamp(base + shift, 0.08, 0.97), false) };
-    }),
-  );
-
-  const usedRows = grid.flatMap((row, r) => (row.some(Boolean) ? [r] : []));
-  const usedCols = grid.flatMap((row) => row.flatMap((cell, c) => (cell ? [c] : [])));
-  const r0 = Math.min(...usedRows), r1 = Math.max(...usedRows);
-  const c0 = Math.min(...usedCols), c1 = Math.max(...usedCols);
-  const width = c1 - c0 + 1;
-
-  const lines: Line[] = grid.slice(r0, r1 + 1).map((row) =>
-    row.slice(c0, c1 + 1).map((cell): Glyph => cell ?? { char: ' ', style: '' }),
-  );
-  // Subtle floating shadow anchored below the bottom vertex of the cube.
-  const shadow = '· . - ═══ - . ·';
-  const leftPad = Math.max(0, Math.floor((width - shadow.length) / 2));
-  lines.push([
-    ...plain(' '.repeat(leftPad)),
-    ...plain(shadow, 'opacity:0.45;'),
-    ...plain(' '.repeat(Math.max(0, width - leftPad - shadow.length))),
-  ]);
-  return { lines, width };
-}
-
-// What to print once, when the page loads: the whole 3D Ghost Cube in ASCII
-// beside the commands and credit.
-export function welcome(cube: InspectableCube): void {
-  const { lines: art, width } = welcomeCube(cube);
-  const info: Line[] = [
+// What to print once, when the page loads: the commands and the credit.
+export function welcome(): void {
+  print(['', ...indented([
     plain('GHOST CUBE', 'font-weight:700;letter-spacing:0.14em;'),
     plain('Solved by shape alone — scriptable here:', 'opacity:0.75;'),
     plain(''),
@@ -678,18 +533,7 @@ export function welcome(cube: InspectableCube): void {
     plain('────────────────────────────────────────', 'opacity:0.35;'),
     plain('Inspired by Cuber · https://iamthecu.be/', 'opacity:0.8;'),
     plain('by Stewart Smith and Mark Lundin', 'opacity:0.8;'),
-  ];
-
-  const total = Math.max(art.length, info.length);
-  const offset = Math.floor((total - info.length) / 2);
-  const blankArt = plain(' '.repeat(width));
-  const gap = plain('   ');
-  const rows: Line[] = Array.from({ length: total }, (_, r) => [
-    ...plain('  '),
-    ...(art[r] ?? blankArt),
-    ...(info[r - offset] ? [...gap, ...info[r - offset]] : []),
-  ]);
-  print(['', ...rows, '']);
+  ]), '']);
 }
 
 // ───── Public inspector objects (CubeletView & SliceView) ─────
