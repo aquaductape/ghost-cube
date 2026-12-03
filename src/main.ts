@@ -3,6 +3,7 @@ import type { ViewName } from './cube';
 import { welcome } from './console';
 import { attachControls } from './controls';
 import { setFavicon } from './favicon';
+import { Story } from './story';
 import { THEMES } from './renderer';
 import type { ThemeName } from './renderer';
 
@@ -58,9 +59,60 @@ function refresh(): void {
 }
 
 cube.addEventListener('change', refresh);
-cube.addEventListener('solved', () => say('Solved — a cube again.'));
+cube.addEventListener('solved', () => { if (!story.playing) say('Solved — a cube again.'); });
 cube.addEventListener('blocked', () => say('That layer is blocked. Align the layers first (G).'));
 refresh();
+
+// ───── The opening ─────
+
+// The puzzle makes an entrance and then tells its story, and the page's text
+// and controls wait both out (index.html holds them back before the first
+// paint). They come in when the story has been told, or at once if either is
+// cut short: any key or press does that.
+const page = document.documentElement;
+const controls = [$('nav'), $('.tools')];
+page.dataset.ready = '';
+function hold(held: boolean): void {
+  if (held) page.dataset.opening = '';
+  else delete page.dataset.opening;
+  // What cannot be seen should not be pressed either, by pointer or by keyboard.
+  for (const node of controls) node.inert = held;
+}
+
+const story = new Story(cube, { root: $('#story'), left: $('#story .left'), right: $('#story .right') });
+// Which telling is the latest. One that ends after another opening has begun
+// must not let the page in while that opening is still playing.
+let latest = 0;
+async function tell(): Promise<void> {
+  const telling = ++latest;
+  page.dataset.story = '';
+  await story.play();
+  if (telling !== latest) return;
+  delete page.dataset.story;
+  hold(false);
+}
+
+cube.addEventListener('opening', () => {
+  latest++;
+  story.stop();
+  delete page.dataset.story;
+  hold(true);
+});
+cube.addEventListener('opened', (event) => {
+  // An entrance played to the end leads into the story; one cut short goes straight to the puzzle.
+  if (event instanceof CustomEvent && event.detail?.finished) void tell();
+  else hold(false);
+});
+// Ahead of every other handler, so that the key or press that ends the story does nothing else.
+for (const type of ['pointerdown', 'keydown'] as const) {
+  window.addEventListener(type, (event) => {
+    if (event instanceof KeyboardEvent && (event.metaKey || event.ctrlKey || event.altKey || ['Shift', 'Tab'].includes(event.key))) return;
+    if (!story.stop()) return;
+    event.stopImmediatePropagation();
+    event.preventDefault();
+  }, { capture: true });
+}
+hold(cube.opening);
 
 // ───── Buttons ─────
 
@@ -123,4 +175,5 @@ describeScheme();
 
 const about = $<HTMLDialogElement>('#about');
 $('#help').addEventListener('click', () => about.showModal());
+$('#replay').addEventListener('click', () => { about.close(); cube.playOpening(); });
 about.addEventListener('click', (event) => { if (event.target === about) about.close(); });

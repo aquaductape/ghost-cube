@@ -115,14 +115,30 @@ export const THEMES = {
 
 export type ThemeName = keyof typeof THEMES;
 
+// One piece's part in a choreographed scene: how far out it stands along its
+// own direction from the middle of the puzzle, a turn about its own middle,
+// and how solid it is, from 0 to 1.
+export interface Staged {
+  spread: number;
+  tumble: Mat3 | null;
+  opacity: number;
+}
+
 // What to draw: the view, the axis whose layers are (or may be) turned, how
 // far each of its [bottom, middle, top] layers is turned, and how far apart
 // the pieces are spread.
+//
+// The rest is for choreography, and left out otherwise: a part for each piece,
+// in the puzzle's own order of pieces, which takes the place of `explode`; a
+// move of the whole puzzle in view space; and how strong its shadow is.
 export interface Scene {
   view: Mat3;
   axis: number;
   angles: readonly number[];
   explode: number;
+  staged?: readonly Staged[];
+  offset?: Vec3;
+  shadow?: number;
 }
 
 type Projector = (v: Vec3) => Vec2;
@@ -294,14 +310,27 @@ export class Renderer {
   #theme: ThemeName = 'white';
   #order: number[] = [];
   #size = 0;
+  // The middle of each piece, in its own coordinates, to tumble it about.
+  readonly #middles: Vec3[];
+  // How solid each piece and the shadow were drawn last, so as to write only what changes.
+  readonly #solid: number[];
+  #shade = 1;
   // The transforms of the scene drawn last, for hit testing.
-  #last: { toView: Mat3; layerView: Mat3[]; axis: number; explode: number };
+  #last: {
+    toView: Mat3; layerView: Mat3[]; axis: number; explode: number;
+    staged: readonly Staged[] | null; offset: Vec3 | null;
+  };
 
   constructor(svg: SVGSVGElement, puzzle: Puzzle) {
     this.#svg = svg;
     this.#puzzle = puzzle;
     const identity = mat3.identity();
-    this.#last = { toView: identity, layerView: [identity, identity, identity], axis: 1, explode: 0 };
+    this.#last = { toView: identity, layerView: [identity, identity, identity], axis: 1, explode: 0, staged: null, offset: null };
+    this.#middles = puzzle.pieces.map((piece) => {
+      const corners = piece.faces.flatMap((face) => face.verts);
+      return scale(corners.reduce(add), 1 / corners.length);
+    });
+    this.#solid = puzzle.pieces.map(() => 1);
     svg.append(this.#gradients, this.#shadow, this.#root);
 
     // Paint order inside a piece: tile edges seen from behind, then the faces
@@ -348,6 +377,8 @@ export class Renderer {
   }
 
   get theme(): ThemeName { return this.#theme; }
+  // How many pixels a cubie is across, at the middle of the picture.
+  get unit(): number { return this.focal / CAMERA; }
 
   // The finish is also written on the <svg>, for the stylesheet to key off.
   setTheme(name: ThemeName): void {
@@ -384,18 +415,32 @@ export class Renderer {
     return [p[0] * s, -p[1] * s];
   }
 
-  render({ view, axis, angles, explode }: Scene): void {
+  render({ view, axis, angles, explode, staged = undefined, offset = undefined, shadow = 1 }: Scene): void {
     const pieces = this.#puzzle.pieces;
     const toView = mat3.mul(view, this.#puzzle.frame);
     const layerRot = angles.map((a) => mat3.rotation(AXES[axis], a));
     const layerView = layerRot.map((r) => mat3.mul(toView, r));
-    this.#last = { toView, layerView, axis, explode };
+    this.#last = { toView, layerView, axis, explode, staged: staged ?? null, offset: offset ?? null };
 
-    this.#reorder(this.#paintOrder(axis, layerRot, mat3.apply(mat3.transpose(toView), EYE), explode));
+    // Staged pieces are each spread their own distance; order them as for the average of it.
+    const apart = staged ? staged.reduce((sum, part) => sum + part.spread, 0) / staged.length : explode;
+    this.#reorder(this.#paintOrder(axis, layerRot, mat3.apply(mat3.transpose(toView), EYE), apart));
+    if (shadow !== this.#shade) {
+      this.#shade = shadow;
+      this.#shadow.style.opacity = shadow === 1 ? '' : shadow.toFixed(3);
+    }
 
     const theme: Theme = THEMES[this.#theme];
     pieces.forEach((piece, p) => {
-      const { world, shift } = this.#placement(piece);
+      const { world, shift } = this.#placement(piece, p);
+      // A piece is as solid as it is staged to be, and not drawn at all once
+      // it comes so near the eye that it would be drawn inside out.
+      const near = add(mat3.apply(world, this.#middles[p]), shift)[2] > CAMERA - 3;
+      const solid = near ? 0 : staged?.[p]?.opacity ?? 1;
+      if (solid !== this.#solid[p]) {
+        this.#solid[p] = solid;
+        this.#nodes[p].group.style.opacity = solid === 1 ? '' : solid.toFixed(3);
+      }
       const screen: Projector = (v) => this.project(add(mat3.apply(world, v), shift));
       piece.faces.forEach((face, f) => {
         const node = this.#nodes[p].faces[f];
@@ -471,6 +516,26 @@ export class Renderer {
     const outline = path(hull([...top, ...tile.base.map(screen)]));
     (mode === 'front' ? node.side : node.under).setAttribute('points', outline);
     return mode;
+  }
+
+  // Send ghosts of the pieces outwards: the outline of every piece as it was
+  // last drawn, three times over, each growing from the middle of the puzzle
+  // and fading as it goes. They are outline and nothing else; the stylesheet
+  // sets their one colour and how they move.
+  ghosts(): void {
+    const outline = this.#puzzle.pieces.flatMap((piece, p) => {
+      if (this.#solid[p] === 0) return [];
+      const { world, shift } = this.#placement(piece, p);
+      // A piece is convex, so its outline is the hull of its corners as they are drawn.
+      const corners = hull(piece.faces.flatMap((face) => face.verts.map((v) => this.project(add(mat3.apply(world, v), shift)))));
+      return [`M${corners.map(([x, y]) => `${x.toFixed(1)} ${y.toFixed(1)}`).join('L')}Z`];
+    }).join('');
+    for (let wave = 0; wave < 3; wave++) {
+      const ghost = el('path', { class: 'ghost', d: outline });
+      ghost.style.setProperty('--wave', String(wave));
+      ghost.addEventListener('animationend', () => ghost.remove(), { once: true });
+      this.#svg.append(ghost);
+    }
   }
 
   #paintBody(node: FaceNode, fill: string, stroke = fill): void {
@@ -657,13 +722,21 @@ export class Renderer {
   }
 
   // Rotation and translation taking a piece's own coordinates to view space.
-  #placement(piece: Piece): { world: Mat3; shift: Vec3 } {
-    const { layerView, axis, explode } = this.#last;
+  #placement(piece: Piece, p: number): { world: Mat3; shift: Vec3 } {
+    const { layerView, axis, explode, staged, offset } = this.#last;
     const layer = layerView[piece.pos[axis] + 1];
-    return {
-      world: mat3.mul(layer, piece.rot),
-      shift: explode ? mat3.apply(layer, scale(piece.pos, explode)) : NONE,
-    };
+    const part = staged?.[p];
+    const spread = part ? part.spread : explode;
+    let world = mat3.mul(layer, piece.rot);
+    let shift = spread ? mat3.apply(layer, scale(piece.pos, spread)) : NONE;
+    if (part?.tumble) {
+      // Turned about its own middle: turn it about the puzzle's, then carry
+      // it back to where its middle was.
+      const middle = mat3.apply(piece.rot, this.#middles[p]);
+      world = mat3.mul(layer, mat3.mul(part.tumble, piece.rot));
+      shift = add(shift, mat3.apply(layer, sub(middle, mat3.apply(part.tumble, middle))));
+    }
+    return { world, shift: offset ? add(shift, offset) : shift };
   }
 
   // Back-to-front list of piece indices for an eye at `eye` (grid coordinates).
@@ -695,7 +768,7 @@ export class Renderer {
   // Where a screen point lands on a given face, in grid coordinates as drawn.
   hitPoint(p: number, f: number, x: number, y: number): Vec3 {
     const piece = this.#puzzle.pieces[p], face = piece.faces[f];
-    const { world, shift } = this.#placement(piece);
+    const { world, shift } = this.#placement(piece, p);
     const normal = mat3.apply(world, face.normal);
     const anchor = add(mat3.apply(world, face.verts[0]), shift);
     const ray: Vec3 = [x / this.focal, -y / this.focal, -1];

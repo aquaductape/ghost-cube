@@ -33,6 +33,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement): void {
 
   svg.addEventListener('pointerdown', (event) => {
     if (event.button || press) return;
+    if (cube.skipOpening()) return;   // a press during the opening only ends it
     svg.setPointerCapture(event.pointerId);
     const at = local(event);
     const target = event.target instanceof Element ? event.target.closest<SVGElement>('[data-p]') : null;
@@ -73,6 +74,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement): void {
 
   svg.addEventListener('wheel', (event) => {
     event.preventDefault();
+    if (cube.skipOpening()) return;
     cube.zoomBy(Math.exp(-event.deltaY * 0.0012));
   }, { passive: false });
 
@@ -82,9 +84,16 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement): void {
     if ((event.metaKey || event.ctrlKey) && key.toLowerCase() === 'z') {
       event.preventDefault();
       cube.undo();
-    } else if (event.metaKey || event.ctrlKey || event.altKey) {
       return;
-    } else if (/^[rludfbmes]$/i.test(key)) {
+    }
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    // A key during the opening only ends it.
+    const typed = key.length === 1 || key in ROLLS || key === 'Escape' || key === 'Enter';
+    if (typed && cube.skipOpening()) {
+      event.preventDefault();
+      return;
+    }
+    if (/^[rludfbmes]$/i.test(key)) {
       cube.twist(key.toUpperCase() + (event.shiftKey ? "'" : ''));
     } else if (/^[xyz]$/i.test(key)) {
       cube.twist(key.toLowerCase() + (event.shiftKey ? "'" : ''));

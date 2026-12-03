@@ -1002,6 +1002,7 @@ export function welcome(cube: InspectableCube): void {
     '    cube.front.inspect()',
     '    cube.front.northEast.inspect()',
     '    cube.shuffle()   cube.shift()   cube.rewind()',
+    '    cube.playOpening()',
     '',
     "  Every inspect() prints in ASCII. Pass 'svg' for drawings instead:",
     '',

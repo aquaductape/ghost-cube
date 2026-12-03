@@ -26,6 +26,12 @@ export type Easing = (t: number) => number;
 export const ease = {
   inOut: (t) => (t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2),
   out: (t) => 1 - (1 - t) ** 3,
+  // Drawn back a little before it goes, and carried a little past before it
+  // settles: a whip, where `inOut` is a glide.
+  whip: (t) => {
+    const past = 1.9, u = t * 2;
+    return u < 1 ? (u * u * ((past + 1) * u - past)) / 2 : ((u - 2) ** 2 * ((past + 1) * (u - 2) + past) + 2) / 2;
+  },
 } satisfies Record<string, Easing>;
 
 export const mat3 = {

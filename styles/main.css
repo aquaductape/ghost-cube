@@ -48,6 +48,19 @@ body {
 
   &.grabbing { cursor: grabbing; }
   .shadow { fill: url(#shadow-fill); pointer-events: none; }
+  /* The pulse: ghosts of the pieces, outline only and in the one colour,
+     growing out from the middle of the puzzle and fading, one after another.
+     (The middle of the puzzle is the origin of the drawing.) */
+  .ghost {
+    fill: none;
+    stroke: var(--ink);
+    stroke-width: 1.1px;
+    stroke-linejoin: round;
+    vector-effect: non-scaling-stroke;
+    pointer-events: none;
+    transform-origin: 0 0;
+    animation: ghost-out 1.05s cubic-bezier(0.16, 0.72, 0.24, 1) calc(var(--wave) * 120ms) both;
+  }
   .body { stroke-width: 1px; stroke-linejoin: round; }
   .bevel { stroke-width: 0.6px; stroke-linejoin: round; }
   .decal { pointer-events: none; fill: #14161b; }
@@ -62,6 +75,96 @@ body {
   &[data-theme="black"] .sticker-film .film-edge { stroke: rgb(255 255 255 / 0.018); }
   .decal .wordmark { font-family: "Arial Black", "Helvetica Neue", Arial, sans-serif; font-weight: 900; letter-spacing: 0.05em; }
   .decal .script { font-family: "Snell Roundhand", "Segoe Script", "Brush Script MT", cursive; font-weight: 700; }
+}
+
+/* ───── The opening ───── */
+
+/* While the puzzle makes its entrance the page's text and controls are held
+   back. They come in as it lands, one after another, the title drawing
+   itself together out of a blur. */
+header, .tools, nav { transition: opacity 0.7s ease, translate 0.8s cubic-bezier(0.2, 0.8, 0.2, 1); }
+header h1 { transition: letter-spacing 1.1s cubic-bezier(0.2, 0.8, 0.2, 1), filter 0.9s ease; }
+.tools { transition-delay: 0.12s; }
+nav { transition-delay: 0.22s; }
+
+:root[data-opening] {
+  header, .tools, nav { opacity: 0; transition: none; }
+  header, .tools { translate: 0 -10px; }
+  header h1 { letter-spacing: 0.42em; filter: blur(7px); transition: none; }
+  nav { translate: -50% 26px; }
+  #cube { cursor: default; }
+}
+
+@keyframes ghost-out {
+  0% { opacity: 0; transform: scale(1); }
+  9% { opacity: 0.62; }
+  100% { opacity: 0; transform: scale(calc(1.4 + var(--wave) * 0.28)); }
+}
+
+/* The story the puzzle tells once it has landed: a few words at a time, on a
+   board either side of it. Each character comes into focus out of a blur, one
+   after the next, and goes the same way.
+
+   The script sets --reach, how far the puzzle reaches from the middle of the
+   page, and data-layout: boards beside the puzzle where there is room, and
+   above and below it where there is not. */
+#story {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  --reach: min(33vw, 29vh);
+  --halo: light-dark(rgb(238 240 243), rgb(34 37 44));
+
+  .board {
+    position: absolute;
+    margin: 0;
+    font-size: clamp(1.45rem, 4.2vmin, 3.2rem);
+    font-weight: 700;
+    line-height: 1.1;
+    letter-spacing: -0.025em;
+    white-space: pre;
+    color: var(--ink);
+    /* The page's own colour behind the words, should a piece pass under them. */
+    text-shadow: 0 0 18px var(--halo), 0 0 7px var(--halo);
+  }
+  &[data-layout="beside"] {
+    .board { top: 50%; translate: 0 -50%; }
+    .left { right: calc(50% + var(--reach) + 16px); text-align: right; }
+    .right { left: calc(50% + var(--reach) + 16px); }
+  }
+  &[data-layout="stack"] {
+    .board { left: 50%; width: max-content; max-width: calc(100vw - 32px); translate: -50% 0; text-align: center; }
+    .left { bottom: calc(50% + var(--reach) + 6px); }
+    .right { top: calc(50% + var(--reach) + 6px); }
+  }
+  .line { display: block; }
+  .ch {
+    display: inline-block;
+    white-space: pre;
+    animation: ch-in 0.5s cubic-bezier(0.2, 0.7, 0.2, 1) var(--after, 0ms) both;
+  }
+  .leaving .ch { animation: ch-out 0.26s ease-in var(--after, 0ms) both; }
+
+  .skip {
+    position: absolute;
+    left: 50%;
+    bottom: 22px;
+    margin: 0;
+    translate: -50% 0;
+    font-size: 0.82rem;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    opacity: 0;
+    transition: opacity 0.4s ease;
+  }
+}
+:root[data-story] #story .skip { opacity: 0.75; transition: opacity 1.2s ease 1.5s; }
+
+@keyframes ch-in {
+  from { opacity: 0; filter: blur(9px); translate: 0 0.22em; }
+}
+@keyframes ch-out {
+  to { opacity: 0; filter: blur(7px); translate: 0 -0.16em; }
 }
 
 /* ───── Text ───── */
@@ -106,7 +209,9 @@ button {
   svg { width: 16px; height: 16px; }
 }
 
-.corner {
+/* The buttons at the top right. (Not `corner`: the puzzle's corner pieces
+   carry that class, and a rule meant for these would reach them too.) */
+.tools {
   position: fixed;
   top: 20px;
   right: 24px;
