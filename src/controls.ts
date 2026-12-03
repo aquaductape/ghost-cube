@@ -34,6 +34,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement): void {
   svg.addEventListener('pointerdown', (event) => {
     if (event.button || press) return;
     if (cube.skipOpening()) return;   // a press during the opening only ends it
+    if (cube.celebrating) return;     // celebration plays uninterrupted
     svg.setPointerCapture(event.pointerId);
     const at = local(event);
     const target = event.target instanceof Element ? event.target.closest<SVGElement>('[data-p]') : null;
@@ -83,16 +84,17 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement): void {
     const { key } = event;
     if ((event.metaKey || event.ctrlKey) && key.toLowerCase() === 'z') {
       event.preventDefault();
-      cube.undo();
+      if (cube.busy || !cube.puzzle.isSolved()) cube.undo();
       return;
     }
     if (event.metaKey || event.ctrlKey || event.altKey) return;
-    // A key during the opening only ends it.
+    // A key during the opening only ends it; celebration plays uninterrupted.
     const typed = key.length === 1 || key in ROLLS || key === 'Escape' || key === 'Enter';
     if (typed && cube.skipOpening()) {
       event.preventDefault();
       return;
     }
+    if (cube.celebrating) return;
     if (/^[rludfbmes]$/i.test(key)) {
       cube.twist(key.toUpperCase() + (event.shiftKey ? "'" : ''));
     } else if (/^[xyz]$/i.test(key)) {

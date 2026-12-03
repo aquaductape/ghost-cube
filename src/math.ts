@@ -25,11 +25,13 @@ export const clamp = (x: number, lo: number, hi: number): number => Math.min(hi,
 export type Easing = (t: number) => number;
 export const ease = {
   inOut: (t) => (t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2),
+  // Quintic in-out: zero velocity and zero acceleration at both ends.
+  smooth: (t) => t * t * t * (t * (6 * t - 15) + 10),
   out: (t) => 1 - (1 - t) ** 3,
-  // Drawn back a little before it goes, and carried a little past before it
-  // settles: a whip, where `inOut` is a glide.
+  // Drawn back subtly before it goes, and carried just past before it settles:
+  // a crisp, tactile turn without feeling jerky.
   whip: (t) => {
-    const past = 1.9, u = t * 2;
+    const past = 0.85, u = t * 2;
     return u < 1 ? (u * u * ((past + 1) * u - past)) / 2 : ((u - 2) ** 2 * ((past + 1) * (u - 2) + past) + 2) / 2;
   },
 } satisfies Record<string, Easing>;

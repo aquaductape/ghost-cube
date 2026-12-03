@@ -1,8 +1,8 @@
 import { GhostCube } from './cube';
-import type { ViewName } from './cube';
 import { welcome } from './console';
 import { attachControls } from './controls';
 import { setFavicon } from './favicon';
+import type { Piece } from './puzzle';
 import { Story } from './story';
 import { THEMES } from './renderer';
 import type { ThemeName } from './renderer';
@@ -40,35 +40,121 @@ function say(text: string): void {
   toastTimer = window.setTimeout(() => toast.classList.remove('show'), 2600);
 }
 
-const state = $('#state');
+const actionsGroup = $('.actions');
+const shiftButton = $<HTMLButtonElement>('#shift');
 const undoButton = $<HTMLButtonElement>('#undo');
 const rewindButton = $<HTMLButtonElement>('#rewind');
+const resetButton = $<HTMLButtonElement>('#reset');
+const secondaryButtons = [undoButton, rewindButton, resetButton];
+
+let engaged = false;
+function setEngaged(next: boolean, force = false): void {
+  if (!force && engaged === next) return;
+  engaged = next;
+  if (next) actionsGroup.dataset.engaged = 'true';
+  else delete actionsGroup.dataset.engaged;
+  for (const button of secondaryButtons) {
+    button.inert = !next;
+    button.setAttribute('aria-hidden', String(!next));
+  }
+}
+setEngaged(false, true);
+
+let shiftHighlightTimer: number | undefined;
+function highlightShift(mode: 'on' | 'linger' | 'off'): void {
+  clearTimeout(shiftHighlightTimer);
+  shiftHighlightTimer = undefined;
+  if (mode === 'off') {
+    delete shiftButton.dataset.highlight;
+    return;
+  }
+  shiftButton.dataset.highlight = 'true';
+  if (mode === 'linger') {
+    shiftHighlightTimer = window.setTimeout(() => delete shiftButton.dataset.highlight, 2200);
+  }
+}
 
 function refresh(): void {
   const { puzzle } = cube;
   const solved = puzzle.isSolved();
-  state.textContent = solved ? 'Solved' : puzzle.aligned ? 'Layers aligned' : 'Layers offset';
-  state.dataset.state = solved ? 'solved' : puzzle.aligned ? 'aligned' : 'offset';
-  $('#hint').textContent = puzzle.aligned
-    ? 'Every layer turns. Shift the layers back to see if it makes a cube.'
-    : 'Only the offset axis turns. Shift the layers to line up the cuts.';
-  $('#shift').textContent = puzzle.aligned ? 'Offset layers' : 'Align layers';
-  $('#moves').textContent = `${cube.moveCount} ${cube.moveCount === 1 ? 'move' : 'moves'}`;
-  undoButton.disabled = !cube.history.length;
-  rewindButton.disabled = !cube.canRewind;
+  const shiftLabel = puzzle.aligned ? 'Offset layers' : 'Align layers';
+  shiftButton.dataset.aligned = String(puzzle.aligned);
+  shiftButton.setAttribute('aria-label', shiftLabel);
+  shiftButton.title = `${shiftLabel} (G)`;
+  if (puzzle.aligned) highlightShift('off');
+  undoButton.disabled = solved || !cube.history.length;
+  rewindButton.disabled = solved || !cube.canRewind;
 }
 
-cube.addEventListener('change', refresh);
+cube.addEventListener('change', () => {
+  refresh();
+  if (!cube.opening && !story.playing && (!cube.puzzle.isSolved() || cube.history.length > 0)) setEngaged(true);
+});
 cube.addEventListener('solved', () => { if (!story.playing) say('Solved — a cube again.'); });
 cube.addEventListener('blocked', () => say('That layer is blocked. Align the layers first (G).'));
+cube.addEventListener('strain', (event) => {
+  const active = event instanceof CustomEvent && Boolean(event.detail?.active);
+  highlightShift(active ? 'on' : 'linger');
+});
 refresh();
+
+// Reveal the compact 5-icon action bar as soon as the user interacts with the
+// cube (drags/orbits, twists, scrolls, or uses keyboard shortcuts). If they
+// pull against a blocked layer first, keep "Align" labelled while highlighting it.
+let dragOrigin: [number, number] | null = null;
+svg.addEventListener('pointerdown', (event) => {
+  if (engaged || event.button || cube.opening || story.playing) return;
+  dragOrigin = [event.clientX, event.clientY];
+});
+svg.addEventListener('pointermove', (event) => {
+  if (!dragOrigin || engaged) return;
+  if (Math.hypot(event.clientX - dragOrigin[0], event.clientY - dragOrigin[1]) > 8) {
+    dragOrigin = null;
+    if (!cube.straining) setEngaged(true);
+  }
+});
+const clearDragOrigin = () => { dragOrigin = null; };
+svg.addEventListener('pointerup', clearDragOrigin);
+svg.addEventListener('pointercancel', clearDragOrigin);
+svg.addEventListener('wheel', () => { if (!cube.opening && !story.playing) setEngaged(true); }, { passive: true });
+window.addEventListener('keydown', (event) => {
+  if (engaged || cube.opening || story.playing) return;
+  if (event.metaKey || event.ctrlKey || event.altKey) return;
+  if (event.target instanceof Element && event.target.closest('input, textarea, dialog')) return;
+  if (/^([rludfbmesxyzg]|Arrow(Left|Right|Up|Down))$/i.test(event.key)) setEngaged(true);
+});
+
+// ───── Cubelets highlight ─────
+
+const CUBELET_FAINT = 0.10;
+const cubelets = $('[data-choice="cubelets"]');
+type PieceKind = Piece['type'];
+let activeCubelet: PieceKind | null = null;
+const isPieceKind = (name: string): name is PieceKind =>
+  name === 'center' || name === 'edge' || name === 'corner';
+
+function setCubelet(type: PieceKind | null, animate = true): void {
+  activeCubelet = type;
+  for (const button of cubelets.querySelectorAll<HTMLButtonElement>('button')) {
+    button.setAttribute('aria-pressed', String(button.value === type));
+  }
+  if (!animate) return;
+  if (type) cube.stage((piece) => ({ opacity: piece.type === type ? 1 : CUBELET_FAINT }), 400);
+  else cube.stage(() => ({}), 400);
+}
+
+cubelets.addEventListener('click', (event) => {
+  const button = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('button') : null;
+  if (!button || !isPieceKind(button.value)) return;
+  setCubelet(activeCubelet === button.value ? null : button.value);
+});
 
 // ───── The opening ─────
 
-// The puzzle makes an entrance and then tells its story, and the page's text
-// and controls wait both out (index.html holds them back before the first
-// paint). They come in when the story has been told, or at once if either is
-// cut short: any key or press does that.
+// The puzzle makes an entrance and then tells its story, and the page's
+// controls wait both out (index.html holds them back before the first paint).
+// They come in when the story has been told, or at once if either is cut
+// short: any key or press does that.
 const page = document.documentElement;
 const controls = [$('nav'), $('.tools')];
 page.dataset.ready = '';
@@ -95,6 +181,9 @@ async function tell(): Promise<void> {
 cube.addEventListener('opening', () => {
   latest++;
   story.stop();
+  setCubelet(null, false);
+  setEngaged(false);
+  highlightShift('off');
   delete page.dataset.story;
   hold(true);
 });
@@ -116,20 +205,28 @@ hold(cube.opening);
 
 // ───── Buttons ─────
 
-$('#shuffle').addEventListener('click', () => cube.shuffle());
+$('#shuffle').addEventListener('click', () => {
+  if (cube.celebrating) return;
+  setEngaged(true);
+  cube.shuffle();
+});
 undoButton.addEventListener('click', () => cube.undo());
 rewindButton.addEventListener('click', () => cube.rewind());
-$('#reset').addEventListener('click', () => cube.reset());
-$('#shift').addEventListener('click', () => cube.shift());
+resetButton.addEventListener('click', () => {
+  if (cube.celebrating) return;
+  if (activeCubelet) setCubelet(null);
+  highlightShift('off');
+  cube.reset();
+});
+shiftButton.addEventListener('click', () => {
+  if (cube.celebrating) return;
+  highlightShift('off');
+  setEngaged(true);
+  cube.shift();
+});
 
 const explode = $<HTMLInputElement>('#explode');
 explode.addEventListener('input', () => cube.setExplode(explode.valueAsNumber / 100));
-
-const isView = (name: string | undefined): name is ViewName => name === 'cube' || name === 'mechanism';
-for (const button of document.querySelectorAll<HTMLButtonElement>('[data-view]')) {
-  const { view } = button.dataset;
-  if (isView(view)) button.addEventListener('click', () => cube.setView(view));
-}
 
 const isTheme = (name: string): name is ThemeName => name in THEMES;
 const themes = $('[data-choice="theme"]');

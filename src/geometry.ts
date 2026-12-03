@@ -21,6 +21,8 @@
 
 import { AXES, DEG, add, sub, scale, dot, cross, length, normalize, clamp, mat3 } from './math';
 import type { Mat3, Vec2, Vec3 } from './math';
+import meffertsSvg from '../assets/mefferts.svg?raw';
+import adamSvg from '../assets/adam.svg?raw';
 
 // A clear die-cut vinyl sticker outline around a mark, in cubies relative to
 // the mark's centre (+x across, +y down).
@@ -29,9 +31,9 @@ export interface DecalCutout {
   radius: number;
 }
 
-// A mark printed on a sticker: either a picture or a line of text.
+// A mark printed on a sticker: either inline SVG markup or a line of text.
 export type DecalArt =
-  | { image: string; width: number; height: number }
+  | { svg: string; width: number; height: number }
   | { text: string; style: string; size: number };
 
 export type DecalSpec = DecalArt & {
@@ -84,11 +86,11 @@ export const GHOST: GhostConfig = {
   plate: { raise: 0.022, groove: 0.024, radius: 0.012 },
   chrome: { raise: 0.048, groove: 0.005, radius: 0.028 },
   // The marks on two stickers of the +Y face, which the default view shows
-  // as the front. Sizes are in cubies; use
-  // `text`, `style` and `size` instead of `image` for a plain-text mark.
+  // as the front. Sizes are in cubies; SVGs are inlined so they render on the
+  // very first frame with the cube.
   decals: [
     {
-      image: new URL('../assets/mefferts.svg', import.meta.url).href,
+      svg: meffertsSvg,
       name: 'Meffert’s',
       at: [-0.40, 0.43],
       turn: 25,
@@ -103,7 +105,7 @@ export const GHOST: GhostConfig = {
       },
     },
     {
-      image: new URL('../assets/adam.svg', import.meta.url).href,
+      svg: adamSvg,
       name: 'Adam',
       at: [-0.12, -0.62],
       turn: 25,

@@ -15,14 +15,14 @@ import type { GhostCube } from './cube';
 const TURN = Math.PI * 2;
 const TYPING = 24;      // milliseconds a character, writing
 const ERASING = 9;      // ...and rubbing out
-const APART = 0.6;      // how far apart the pieces stand while they are counted
-const FAINT = 0.07;     // how solid a piece is when it is not the one being talked about
+const APART = 0.56;     // how far apart the pieces stand while they are counted
+const FAINT = 0.10;     // how solid a piece is when it is not the one being talked about
 
 // Room for the words. The puzzle, with its pieces apart, reaches about REACH
 // cubies from the middle of the page, and a board needs this many pixels
 // beside it or, failing that, above and below it.
 const REACH = 3.7;
-const ROOM = { beside: 260, stacked: 180 };
+const ROOM = { beside: 260, stacked: 235 };
 
 // Thrown through the story to end it early.
 class Stopped extends Error {}
@@ -41,8 +41,8 @@ export class Story {
   readonly #boards: Boards;
   #pace = 0;      // how fast the puzzle turned before the story changed it
   #zoom = 1;      // ...and how large it was
-  #cancel: (() => void) | null = null;   // ends the wait the story is in, and with it the story
-  readonly #fit = (): void => { this.#cube.zoomTo(this.#arrange(), 300); };
+  readonly #cancels = new Set<() => void>();   // ends every pending wait if the story is cut short
+  readonly #fit = (): void => { this.#cube.zoomTo(this.#arrange(), 350); };
 
   constructor(cube: GhostCube, boards: Boards) {
     this.#cube = cube;
@@ -58,8 +58,8 @@ export class Story {
     // Told with some life in it: see the flags on the cube.
     this.#cube.flair = true;
     this.#cube.lively = true;
-    // Make room for the words, and keep it if the window changes shape.
-    this.#cube.zoomTo(this.#arrange(), 900);
+    // Make room for the words smoothly, and keep it if the window changes shape.
+    this.#cube.zoomTo(this.#arrange(), 1050);
     window.addEventListener('resize', this.#fit);
     try {
       await this.#tell();
@@ -75,10 +75,10 @@ export class Story {
   stop(): boolean {
     if (!this.playing) return false;
     this.#finish();
-    this.#cancel?.();
+    for (const cancel of [...this.#cancels]) cancel();
     this.#wipe(this.#boards.left);
     this.#wipe(this.#boards.right);
-    this.#cube.stage(() => ({}), 250);
+    this.#cube.stage(() => ({}), 300);
     this.#cube.reset();
     return true;
   }
@@ -90,7 +90,7 @@ export class Story {
     this.#cube.flair = false;
     this.#cube.lively = false;
     this.#cube.speed = this.#pace;
-    this.#cube.zoomTo(this.#zoom, 700);
+    this.#cube.zoomTo(this.#zoom, 900);
   }
 
   // Decide where the boards go, and how large the puzzle can be drawn beside
@@ -117,82 +117,113 @@ export class Story {
     const { left, right } = this.#boards;
     // Every pause in the story is one of these, so stopping it takes effect at once.
     const sleep = (ms: number) => new Promise<void>((done, fail) => {
-      const timer = setTimeout(() => { this.#cancel = null; done(); }, ms);
-      this.#cancel = () => { this.#cancel = null; clearTimeout(timer); fail(new Stopped()); };
+      const cancel = () => {
+        this.#cancels.delete(cancel);
+        clearTimeout(timer);
+        fail(new Stopped());
+      };
+      const timer = setTimeout(() => {
+        this.#cancels.delete(cancel);
+        done();
+      }, ms);
+      this.#cancels.add(cancel);
     });
-    const say = async (board: HTMLElement, text: string, hold: number) => {
-      await sleep(this.#write(board, text));
-      await sleep(hold);
-    };
     const clear = async (board: HTMLElement) => {
+      if (!board.childElementCount) return;
       await sleep(this.#erase(board));
       this.#wipe(board);
+    };
+    // Clear a board in the background while the opposite board begins writing,
+    // without leaving an unhandled rejection if the story is skipped mid-fade.
+    const fade = (board: HTMLElement): void => {
+      void clear(board).catch((error) => { if (!(error instanceof Stopped)) throw error; });
+    };
+    const say = async (board: HTMLElement, text: string, hold: number) => {
+      if (board.childElementCount) await clear(board);
+      await sleep(this.#write(board, text));
+      await sleep(hold);
     };
     // Wait for the puzzle to finish whatever turns it has been given.
     const still = async () => { do await sleep(60); while (cube.busy); };
 
-    await sleep(350);
-    await say(right, 'Hi.', 1000);
+    await sleep(280);
+    await say(left, 'Hi.', 750);
+    // Cross-fade into the introduction, with the story's one signature pulse.
+    fade(left);
+    await sleep(160);
     cube.burst();
-    await say(right, 'I am\nthe Ghost\nCube.', 1700);
+    await say(right, 'I am\nthe Ghost\nCube.', 1750);
     await clear(right);
 
-    // All the way round in one whip, to be looked at.
-    cube.spin(AXES[1], TURN, 1500, ease.whip);
-    await say(left, 'I look\nlike\na cube.', 1300);
+    // One unhurried turn all the way round, to be looked at.
+    cube.spin(AXES[1], TURN, 2400, ease.smooth);
+    await say(left, 'I look\nlike\na cube.', 1350);
     await clear(left);
 
-    // Apart, so that the pieces can be seen for what they are, and all the way round.
-    cube.stage(() => ({ spread: APART }), 1200);
-    cube.spin(AXES[1], TURN, 6200);
-    await say(right, 'Inside\nI am\na 3×3×3.', 1600);
-    await clear(right);
-    await say(left, '26 pieces.\nNo two\nalike.', 1700);
+    // Apart, so that the pieces can be seen for what they are, turning
+    // continuously through the count and smoothly back into a cube.
+    cube.stage(() => ({ spread: APART }), 1300);
+    cube.spin(AXES[1], TURN * 2, 14400, ease.smooth);
+    await say(right, 'Inside\nI am\na 3×3×3.', 1500);
+    fade(right);
+    await sleep(200);
+    await say(left, '26 pieces.\nNo two\nalike.', 1600);
     await clear(left);
 
-    // Kind by kind, the rest faded back.
-    const only = (type: string) => cube.stage((piece) => ({ spread: APART, opacity: piece.type === type ? 1 : FAINT }), 450);
+    // Kind by kind, the rest faded back, each line clearing cleanly before the next.
+    const only = (type: string) => cube.stage((piece) => ({ spread: APART, opacity: piece.type === type ? 1 : FAINT }), 600);
     only('center');
-    await say(right, '6 centers.', 1000);
-    only('edge');
-    await say(right, '12 edges.', 1000);
-    only('corner');
-    await say(right, '8 corners.', 1000);
+    await say(right, '6 centers.', 950);
     await clear(right);
-    cube.stage(() => ({}), 900);
-    await say(left, 'No colors.\nOnly\nshape.', 1500);
+    only('edge');
+    await say(right, '12 edges.', 950);
+    await clear(right);
+    only('corner');
+    await say(right, '8 corners.', 950);
+    await clear(right);
+    cube.stage(() => ({}), 1050);
+    await say(left, 'No colors.\nOnly\nshape.', 1400);
     await clear(left);
 
     // The cut: line the layers up, and everything turns.
-    await say(right, 'I was cut\nat an angle,\nmid-turn.', 1300);
-    await clear(right);
-    cube.speed = 520;
+    await say(right, 'I was cut\nat an angle,\nmid-turn.', 1250);
+    fade(right);
+    await sleep(180);
+    cube.speed = 700;
     cube.shift();
-    await say(left, 'Line up\nmy cuts\nand every\nlayer turns.', 300);
+    await say(left, 'Line up\nmy cuts\nand every\nlayer turns.', 250);
     await still();
+    await sleep(220);
     cube.speed = 400;
     cube.twistSlice(0, 1, 1).twistSlice(2, 1, 1).twistSlice(0, -1, -1).twistSlice(1, 1, 1);
     await still();
-    await sleep(400);
-    await clear(left);
-    await say(right, 'But then\nI am not\na cube.', 1500);
+    await sleep(420);
+    fade(left);
+    await sleep(180);
+    await say(right, 'But then\nI am not\na cube.', 1450);
     await clear(right);
 
-    // Further from home, and then all the way back.
-    await say(left, 'Scramble me\nand there is\none way back.', 200);
-    cube.speed = 190;
-    cube.twistSlice(2, -1, 1).twistSlice(0, 1, -1).twistSlice(1, -1, 1).twistSlice(2, 1, -1).twistSlice(0, -1, 1).twistSlice(1, 1, 1);
+    // Further from home, and then smoothly all the way back to a cube.
+    await say(left, 'Scramble me\nand there is\none way back.', 250);
+    cube.speed = 480;
+    cube
+      .twistSlice(2, -1, 1, { fast: true })
+      .twistSlice(0, 1, -1, { fast: true })
+      .twistSlice(1, -1, 1, { fast: true })
+      .twistSlice(2, 1, -1, { fast: true })
+      .twistSlice(0, -1, 1, { fast: true })
+      .twistSlice(1, 1, 1, { fast: true });
     await still();
-    await sleep(650);
-    cube.speed = 300;
+    await sleep(580);
+    cube.speed = 540;
     cube.rewind();
     await still();
-    // A cube again.
-    cube.burst(0.5);
-    await sleep(1300);
-    await clear(left);
+    // Restored cleanly to a cube, with a quiet beat before handing over.
+    await sleep(750);
+    fade(left);
+    await sleep(180);
 
-    await say(right, 'Your\nturn.', 1300);
+    await say(right, 'Your\nturn.', 1200);
     await clear(right);
   }
 
@@ -216,7 +247,7 @@ export class Story {
       }
       board.append(line);
     }
-    return count * TYPING + 350;
+    return count * TYPING + 420;
   }
 
   // Rub a board out, a character at a time from the front. Returns how long it takes.
@@ -224,7 +255,7 @@ export class Story {
     const characters = [...board.querySelectorAll<HTMLElement>('.ch')];
     characters.forEach((span, i) => span.style.setProperty('--after', `${i * ERASING}ms`));
     board.classList.add('leaving');
-    return characters.length * ERASING + 260;
+    return characters.length * ERASING + 360;
   }
 
   #wipe(board: HTMLElement): void {

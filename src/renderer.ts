@@ -16,6 +16,9 @@ const SVG = 'http://www.w3.org/2000/svg';
 const CAMERA = 13;                          // eye distance from the centre, in cubies
 const EYE: Vec3 = [0, 0, CAMERA];
 const LIGHT = normalize([-0.45, 0.8, 0.55]);
+const FLOOR_Y = -2.85;                      // horizontal shadow plane under the puzzle, in cubies
+const SHADOW_SLANT_X = (-LIGHT[0] / LIGHT[1]) * 0.05;
+const SHADOW_SLANT_Z = (-LIGHT[2] / LIGHT[1]) * 0.05;
 const NONE: Vec3 = [0, 0, 0];
 
 // A finish. Colours are functions of how brightly a face is lit, from 0 to 1.
@@ -117,11 +120,14 @@ export type ThemeName = keyof typeof THEMES;
 
 // One piece's part in a choreographed scene: how far out it stands along its
 // own direction from the middle of the puzzle, a turn about its own middle,
-// and how solid it is, from 0 to 1.
+// how solid it is (0 to 1), and optional subtle tension rotation/shift about
+// the puzzle centre (mechanism space) when a misaligned layer resists a drag.
 export interface Staged {
   spread: number;
   tumble: Mat3 | null;
   opacity: number;
+  turn?: Mat3 | null;
+  nudge?: Vec3 | null;
 }
 
 // What to draw: the view, the axis whose layers are (or may be) turned, how
@@ -235,6 +241,7 @@ function el<K extends keyof SVGElementTagNameMap>(
 // Smooth rounded closed SVG path through a polygon's vertices.
 function roundedPath(points: readonly Vec2[], radius: number): string {
   const n = points.length;
+  if (n < 3) return '';
   const parts: string[] = [];
   for (let i = 0; i < n; i++) {
     const [x0, y0] = points[(i + n - 1) % n];
@@ -242,12 +249,13 @@ function roundedPath(points: readonly Vec2[], radius: number): string {
     const [x2, y2] = points[(i + 1) % n];
     const ax = x0 - x1, ay = y0 - y1, al = Math.hypot(ax, ay);
     const bx = x2 - x1, by = y2 - y1, bl = Math.hypot(bx, by);
+    if (al < 1e-3 || bl < 1e-3) continue;
     const d = Math.min(radius, al * 0.42, bl * 0.42);
     const sx = x1 + (ax / al) * d, sy = y1 + (ay / al) * d;
     const ex = x1 + (bx / bl) * d, ey = y1 + (by / bl) * d;
-    parts.push(`${i ? 'L' : 'M'} ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${x1.toFixed(1)} ${y1.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`);
+    parts.push(`${parts.length ? 'L' : 'M'} ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${x1.toFixed(1)} ${y1.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`);
   }
-  return `${parts.join(' ')} Z`;
+  return parts.length >= 3 ? `${parts.join(' ')} Z` : '';
 }
 
 // A printed mark: text or a picture, drawn 1000 units to the cubie so that
@@ -284,9 +292,17 @@ function decalNode(decal: Decal, defs: SVGDefsElement): DecalNode {
     group.append(filmGroup);
     film = { sheen, highlight, shadow, radius };
   }
-  if ('image' in decal) {
+  if ('svg' in decal) {
     const w = decal.width * DECAL_SCALE, h = decal.height * DECAL_SCALE;
-    group.append(el('image', { href: decal.image, x: -w / 2, y: -h / 2, width: w, height: h }));
+    const doc = new DOMParser().parseFromString(decal.svg.replaceAll('#14161b', 'currentColor'), 'image/svg+xml');
+    const root = doc.documentElement;
+    const [vx = 0, vy = 0, vw = w, vh = h] = (root.getAttribute('viewBox') ?? '').trim().split(/[\s,]+/).map(Number);
+    const sx = w / (vw || 1), sy = h / (vh || 1);
+    const art = el('g', {
+      transform: `translate(${(-w / 2 - vx * sx).toFixed(2)} ${(-h / 2 - vy * sy).toFixed(2)}) scale(${sx.toFixed(4)} ${sy.toFixed(4)})`,
+    });
+    for (const child of [...root.children]) art.append(document.importNode(child, true));
+    group.append(art);
   } else {
     const label = el('text', {
       class: decal.style, 'font-size': decal.size * DECAL_SCALE, 'text-anchor': 'middle', 'dominant-baseline': 'central',
@@ -300,21 +316,27 @@ function decalNode(decal: Decal, defs: SVGDefsElement): DecalNode {
 export class Renderer {
   zoom = 1;
   focal = 0;   // pixels per unit of slope from the eye; 0 until the page has a size
+  showLogos = true;
 
   readonly #svg: SVGSVGElement;
   readonly #puzzle: Puzzle;
-  readonly #shadow = el('ellipse', { class: 'shadow' });
+  readonly #shadow = el('g', { class: 'shadow' });
+  readonly #ambient = el('ellipse', { class: 'ambient' });
+  readonly #contact = el('ellipse', { class: 'contact' });
   readonly #gradients = el('defs');
   readonly #root = el('g', { class: 'pieces' });
   readonly #nodes: PieceNode[];
   #theme: ThemeName = 'white';
   #order: number[] = [];
   #size = 0;
+  // Deduplicated vertices of each piece, for fast shadow and silhouette bounds.
+  readonly #corners: Vec3[][];
   // The middle of each piece, in its own coordinates, to tumble it about.
   readonly #middles: Vec3[];
   // How solid each piece and the shadow were drawn last, so as to write only what changes.
   readonly #solid: number[];
-  #shade = 1;
+  #shade = -1;
+  #contactShade = -1;
   // The transforms of the scene drawn last, for hit testing.
   #last: {
     toView: Mat3; layerView: Mat3[]; axis: number; explode: number;
@@ -326,11 +348,26 @@ export class Renderer {
     this.#puzzle = puzzle;
     const identity = mat3.identity();
     this.#last = { toView: identity, layerView: [identity, identity, identity], axis: 1, explode: 0, staged: null, offset: null };
-    this.#middles = puzzle.pieces.map((piece) => {
-      const corners = piece.faces.flatMap((face) => face.verts);
-      return scale(corners.reduce(add), 1 / corners.length);
+    this.#corners = puzzle.pieces.map((piece) => {
+      const unique: Vec3[] = [];
+      for (const face of piece.faces) {
+        for (const v of face.verts) {
+          if (!unique.some((u) => Math.abs(u[0] - v[0]) < 1e-4 && Math.abs(u[1] - v[1]) < 1e-4 && Math.abs(u[2] - v[2]) < 1e-4)) {
+            unique.push(v);
+          }
+        }
+      }
+      return unique;
     });
+    this.#middles = this.#corners.map((corners) => scale(corners.reduce(add), 1 / corners.length));
     this.#solid = puzzle.pieces.map(() => 1);
+    // Smooth Gaussian-like radial falloff shared by both shadow layers: zero blur filter cost.
+    const shadowGrad = el('radialGradient', { id: 'shadow-fill' });
+    for (const [offset, opacity] of [[0, 1], [0.25, 0.78], [0.5, 0.42], [0.75, 0.13], [1, 0]]) {
+      shadowGrad.append(el('stop', { offset, 'stop-color': '#000', 'stop-opacity': opacity }));
+    }
+    this.#gradients.append(shadowGrad);
+    this.#shadow.append(this.#ambient, this.#contact);
     svg.append(this.#gradients, this.#shadow, this.#root);
 
     // Paint order inside a piece: tile edges seen from behind, then the faces
@@ -403,10 +440,6 @@ export class Renderer {
 
   #setFocal(): void {
     this.focal = this.#size * 1.52 * this.zoom;
-    const unit = this.focal / CAMERA;   // pixels per cubie at the centre
-    for (const [key, value] of Object.entries({ cx: 0, cy: unit * 2.75, rx: unit * 2.5, ry: unit * 0.42 })) {
-      this.#shadow.setAttribute(key, value.toFixed(1));
-    }
   }
 
   // View space (x right, y up, z towards the eye) → screen, relative to centre.
@@ -425,10 +458,15 @@ export class Renderer {
     // Staged pieces are each spread their own distance; order them as for the average of it.
     const apart = staged ? staged.reduce((sum, part) => sum + part.spread, 0) / staged.length : explode;
     this.#reorder(this.#paintOrder(axis, layerRot, mat3.apply(mat3.transpose(toView), EYE), apart));
-    if (shadow !== this.#shade) {
-      this.#shade = shadow;
-      this.#shadow.style.opacity = shadow === 1 ? '' : shadow.toFixed(3);
-    }
+
+    // Project visible piece corners onto a horizontal floor plane so two clean
+    // radial-gradient ellipses (wide ambient + proximity-weighted contact core)
+    // track the puzzle's true footprint, tilt, and lowest mass with zero blur cost.
+    const floorY = FLOOR_Y - apart * 0.7;
+    const cx = offset?.[0] ?? 0, cz = offset?.[2] ?? 0;
+    const shadowSamples: { x: number; y: number; h: number; w: number }[] = [];
+    let solidSum = 0;
+    let minH = Infinity;
 
     const theme: Theme = THEMES[this.#theme];
     pieces.forEach((piece, p) => {
@@ -440,6 +478,18 @@ export class Renderer {
       if (solid !== this.#solid[p]) {
         this.#solid[p] = solid;
         this.#nodes[p].group.style.opacity = solid === 1 ? '' : solid.toFixed(3);
+      }
+      if (solid > 0 && shadow > 1e-3) {
+        solidSum += solid;
+        for (const v of this.#corners[p]) {
+          const q = add(mat3.apply(world, v), shift);
+          const h = Math.max(0, q[1] - floorY);
+          if (h < minH) minH = h;
+          const sx = cx + (q[0] + SHADOW_SLANT_X * h - cx) * solid;
+          const sz = Math.min(cz + (q[2] + SHADOW_SLANT_Z * h - cz) * solid, CAMERA - 3);
+          const [px, py] = this.project([sx, floorY, sz]);
+          shadowSamples.push({ x: px, y: py, h, w: solid });
+        }
       }
       const screen: Projector = (v) => this.project(add(mat3.apply(world, v), shift));
       piece.faces.forEach((face, f) => {
@@ -475,14 +525,104 @@ export class Renderer {
           }
         }
         if (node.decal && face.decal) {
-          if (marked !== node.decalShown) {
-            node.decalShown = marked;
-            node.decal.group.style.display = marked ? '' : 'none';
+          const showDecal = marked && this.showLogos;
+          if (showDecal !== node.decalShown) {
+            node.decalShown = showDecal;
+            node.decal.group.style.display = showDecal ? '' : 'none';
           }
-          if (marked) this.#layDecal(node.decal, face.decal, 'mirror' in theme, world, lit, screen);
+          if (showDecal) this.#layDecal(node.decal, face.decal, 'mirror' in theme, world, lit, screen);
         }
       });
     });
+
+    const meanSolid = solidSum / pieces.length;
+    const shade = clamp(shadow * (0.45 + 0.55 * meanSolid) / (1 + apart * 0.65), 0, 1);
+    const visible = shade > 1e-3 && shadowSamples.length >= 3;
+    show(this.#shadow, visible);
+    if (visible) {
+      this.#updateShadow(shadowSamples, minH, apart, shade);
+    }
+  }
+
+  #updateShadow(
+    samples: readonly { x: number; y: number; h: number; w: number }[],
+    minH: number,
+    apart: number,
+    shade: number,
+  ): void {
+    // 1. Ambient ellipse: oriented along the footprint's principal axes, sized
+    //    to the true projected span so it stretches, shifts, and tilts cleanly.
+    let wSum = 0, mx = 0, my = 0;
+    for (const s of samples) { wSum += s.w; mx += s.w * s.x; my += s.w * s.y; }
+    mx /= wSum; my /= wSum;
+
+    let cxx = 0, cyy = 0, cxy = 0;
+    for (const s of samples) {
+      const dx = s.x - mx, dy = s.y - my;
+      cxx += s.w * dx * dx;
+      cyy += s.w * dy * dy;
+      cxy += s.w * dx * dy;
+    }
+    const angle = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
+    const cos = Math.cos(angle), sin = Math.sin(angle);
+
+    let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+    // 2. Contact core: weighted exponentially toward vertices nearest the floor,
+    //    tracking whichever corner or wedge dips lowest beneath the puzzle.
+    let nwSum = 0, nx = 0, ny = 0;
+    for (const s of samples) {
+      const dx = s.x - mx, dy = s.y - my;
+      const u = dx * cos + dy * sin;
+      const v = -dx * sin + dy * cos;
+      if (u < minU) minU = u;
+      if (u > maxU) maxU = u;
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+      const nw = s.w * Math.exp(-2.1 * (s.h - minH));
+      nwSum += nw; nx += nw * s.x; ny += nw * s.y;
+    }
+    nx /= nwSum; ny /= nwSum;
+
+    let nVarU = 0, nVarV = 0;
+    for (const s of samples) {
+      const nw = s.w * Math.exp(-2.1 * (s.h - minH));
+      const dx = s.x - nx, dy = s.y - ny;
+      const u = dx * cos + dy * sin;
+      const v = -dx * sin + dy * cos;
+      nVarU += nw * u * u;
+      nVarV += nw * v * v;
+    }
+
+    const unit = this.unit;
+    const midU = (minU + maxU) / 2, midV = (minV + maxV) / 2;
+    const acx = mx + midU * cos - midV * sin;
+    const acy = my + midU * sin + midV * cos;
+    // The 5-stop Gaussian gradient reaches ~13% at 75% radius, so sizing just
+    // outside the geometric footprint matches a soft overhead studio light tent.
+    const arx = Math.max(unit * 0.7, (maxU - minU) * 0.62);
+    const ary = Math.max(unit * 0.2, (maxV - minV) * 0.58);
+    const deg = (angle / DEG).toFixed(2);
+
+    this.#ambient.setAttribute('transform', `translate(${acx.toFixed(1)} ${acy.toFixed(1)}) rotate(${deg})`);
+    this.#ambient.setAttribute('rx', arx.toFixed(1));
+    this.#ambient.setAttribute('ry', ary.toFixed(1));
+
+    const nrx = clamp(Math.sqrt(nVarU / nwSum) * 2.2, unit * 0.9, arx * 0.85);
+    const nry = clamp(Math.sqrt(nVarV / nwSum) * 2.0, unit * 0.24, ary * 0.82);
+    this.#contact.setAttribute('transform', `translate(${nx.toFixed(1)} ${ny.toFixed(1)}) rotate(${deg})`);
+    this.#contact.setAttribute('rx', nrx.toFixed(1));
+    this.#contact.setAttribute('ry', nry.toFixed(1));
+
+    // Closer mass deepens the contact core subtly; exploding softens it away.
+    const nearFactor = clamp(Math.exp(-0.45 * minH) / (1 + apart * 1.4), 0, 1);
+    if (Math.abs(nearFactor - this.#contactShade) > 1e-3) {
+      this.#contactShade = nearFactor;
+      this.#contact.style.opacity = (0.22 * nearFactor).toFixed(3);
+    }
+    if (Math.abs(shade - this.#shade) > 1e-3) {
+      this.#shade = shade;
+      this.#shadow.style.opacity = shade >= 0.999 ? '' : shade.toFixed(3);
+    }
   }
 
   // A tile is a thin raised slab. Facing you, it is its top plus whatever
@@ -518,24 +658,26 @@ export class Renderer {
     return mode;
   }
 
-  // Send ghosts of the pieces outwards: the outline of every piece as it was
-  // last drawn, three times over, each growing from the middle of the puzzle
-  // and fading as it goes. They are outline and nothing else; the stylesheet
-  // sets their one colour and how they move.
+  // Send a subtle silhouette echo outwards from behind the puzzle: two faint,
+  // clean outer contours expanding and dissolving as the pieces pulse.
   ghosts(): void {
-    const outline = this.#puzzle.pieces.flatMap((piece, p) => {
+    const corners = this.#puzzle.pieces.flatMap((piece, p) => {
       if (this.#solid[p] === 0) return [];
       const { world, shift } = this.#placement(piece, p);
-      // A piece is convex, so its outline is the hull of its corners as they are drawn.
-      const corners = hull(piece.faces.flatMap((face) => face.verts.map((v) => this.project(add(mat3.apply(world, v), shift)))));
-      return [`M${corners.map(([x, y]) => `${x.toFixed(1)} ${y.toFixed(1)}`).join('L')}Z`];
-    }).join('');
-    for (let wave = 0; wave < 3; wave++) {
+      return this.#corners[p].map((v) => this.project(add(mat3.apply(world, v), shift)));
+    });
+    if (corners.length < 3) return;
+    const outline = roundedPath(hull(corners), 3.5);
+    for (let wave = 0; wave < 2; wave++) {
       const ghost = el('path', { class: 'ghost', d: outline });
       ghost.style.setProperty('--wave', String(wave));
       ghost.addEventListener('animationend', () => ghost.remove(), { once: true });
-      this.#svg.append(ghost);
+      this.#root.before(ghost);
     }
+  }
+
+  clearGhosts(): void {
+    for (const node of this.#svg.querySelectorAll('.ghost')) node.remove();
   }
 
   #paintBody(node: FaceNode, fill: string, stroke = fill): void {
@@ -723,7 +865,7 @@ export class Renderer {
 
   // Rotation and translation taking a piece's own coordinates to view space.
   #placement(piece: Piece, p: number): { world: Mat3; shift: Vec3 } {
-    const { layerView, axis, explode, staged, offset } = this.#last;
+    const { toView, layerView, axis, explode, staged, offset } = this.#last;
     const layer = layerView[piece.pos[axis] + 1];
     const part = staged?.[p];
     const spread = part ? part.spread : explode;
@@ -735,6 +877,15 @@ export class Renderer {
       const middle = mat3.apply(piece.rot, this.#middles[p]);
       world = mat3.mul(layer, mat3.mul(part.tumble, piece.rot));
       shift = add(shift, mat3.apply(layer, sub(middle, mat3.apply(part.tumble, middle))));
+    }
+    if (part?.turn) {
+      // Small rotation about the puzzle's centre in mechanism space (e.g. blocked-layer tension).
+      const turnView = mat3.mul(mat3.mul(toView, part.turn), mat3.transpose(toView));
+      world = mat3.mul(turnView, world);
+      shift = mat3.apply(turnView, shift);
+    }
+    if (part?.nudge) {
+      shift = add(shift, mat3.apply(toView, part.nudge));
     }
     return { world, shift: offset ? add(shift, offset) : shift };
   }

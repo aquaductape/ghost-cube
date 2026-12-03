@@ -14,12 +14,18 @@ const FRONT = 2;   // the shell's +Y face, which the default view shows as the f
 const LOOKS: Record<ThemeName, { shapes: string; between: string }> = {
   white: { shapes: '#ecebe6', between: '#16181d' },
   black: { shapes: '#1b1d22', between: '#f3f2ee' },
-  silver: { shapes: 'url(#shine)', between: '#878a92' },
+  silver: { shapes: 'url(#shine)', between: '#14161b' },
 };
 
-// Plating, as far as sixteen pixels can show it: every shape with a sheen of its own.
-const SHINE = '<defs><linearGradient id="shine" x1="0" y1="0" x2="1" y2="1">'
-  + '<stop offset="0" stop-color="#fcfcfd"/><stop offset=".55" stop-color="#cfd2d8"/><stop offset="1" stop-color="#a3a7b0"/>'
+// Chrome plating at icon size: a crisp studio metallic sweep across the whole
+// face, framed by black outlines and seams so every shape reads at 16px.
+const SHINE = '<defs><linearGradient id="shine" gradientUnits="userSpaceOnUse" x1="-1.5" y1="-1.5" x2="1.5" y2="1.5">'
+  + '<stop offset="0" stop-color="#ffffff"/>'
+  + '<stop offset=".24" stop-color="#dfe3ea"/>'
+  + '<stop offset=".48" stop-color="#8b919d"/>'
+  + '<stop offset=".58" stop-color="#6d737e"/>'
+  + '<stop offset=".75" stop-color="#eee8df"/>'
+  + '<stop offset="1" stop-color="#b4aba0"/>'
   + '</linearGradient></defs>';
 
 export function faviconSvg(puzzle: Puzzle, theme: ThemeName): string {
@@ -29,7 +35,8 @@ export function faviconSvg(puzzle: Puzzle, theme: ThemeName): string {
     // Where the piece sits when solved: at home, its outer layers offset.
     const solved = mat3.mul(puzzle.frame, mat3.rotation([0, 1, 0], piece.home[1] ? puzzle.ghost : 0));
     return piece.faces.filter((face) => face.shell === FRONT).flatMap((face) => {
-      const outline = plated ? face.bevelled.top : face.sticker?.top;   // plated pieces have no stickers
+      // At favicon scale, sticker outlines keep the black seams crisp and legible.
+      const outline = face.sticker?.top ?? face.bevelled.top;
       if (!outline) return [];
       // Looking straight at the face, x runs right and z runs down the page.
       const points = outline.map((v) => mat3.apply(solved, v)).map(([x, , z]) => `${x.toFixed(3)},${z.toFixed(3)}`);

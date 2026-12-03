@@ -13,9 +13,8 @@
       const scheme = localStorage.getItem('ghost-cube-scheme');
       if (scheme === 'light' || scheme === 'dark') document.documentElement.dataset.scheme = scheme;
     } catch { /* storage unavailable: follow the system setting */ }
-    // Hold the page's text and controls back while the puzzle makes its
-    // entrance. The page's script lets them in; should it never run, so does
-    // this timer.
+    // Hold the page's controls back while the puzzle makes its entrance.
+    // The page's script lets them in; should it never run, so does this timer.
     if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
       const page = document.documentElement;
       page.dataset.opening = '';
@@ -26,20 +25,7 @@
   <script type="module" src="src/main.ts"></script>
 </head>
 <body>
-  <svg id="cube" role="img" aria-label="Ghost Cube. Drag a piece to twist a layer, drag the background to spin the puzzle.">
-    <defs>
-      <radialGradient id="shadow-fill">
-        <stop offset="0" stop-color="#000" stop-opacity=".34"/>
-        <stop offset="1" stop-color="#000" stop-opacity="0"/>
-      </radialGradient>
-    </defs>
-  </svg>
-
-  <header>
-    <h1>Ghost Cube</h1>
-    <p><span id="state"></span><span id="moves"></span></p>
-    <p id="hint"></p>
-  </header>
+  <svg id="cube" role="img" aria-label="Ghost Cube. Drag a piece to twist a layer, drag the background to spin the puzzle."></svg>
 
   <div class="tools">
     <button id="scheme" class="round">
@@ -52,24 +38,102 @@
   </div>
 
   <nav aria-label="Puzzle controls">
-    <div class="group">
-      <button id="shift" class="primary" title="Shortcut: G"></button>
-      <button id="shuffle">Shuffle</button>
-      <button id="undo" title="Shortcut: ⌘Z or Ctrl+Z">Undo</button>
-      <button id="rewind" title="Play every move backwards">Rewind</button>
-      <button id="reset">Reset</button>
+    <div class="group actions">
+      <button id="shift" class="icon" aria-label="Align layers" title="Align layers (G)">
+        <svg viewBox="0 0 20 20" aria-hidden="true">
+          <g class="outer-layers" fill="currentColor">
+            <rect x="3" y="2.7" width="4.6" height="3.6" rx="1"/>
+            <rect x="9.4" y="2.7" width="7.6" height="3.6" rx="1"/>
+            <rect x="3" y="13.7" width="4.6" height="3.6" rx="1"/>
+            <rect x="9.4" y="13.7" width="7.6" height="3.6" rx="1"/>
+          </g>
+          <g class="mid-layer" fill="currentColor">
+            <rect x="3" y="8.2" width="7.4" height="3.6" rx="1"/>
+            <rect x="12.2" y="8.2" width="4.8" height="3.6" rx="1"/>
+          </g>
+        </svg>
+        <span class="btn-text">Align</span>
+      </button>
+      <button id="shuffle" class="icon" aria-label="Shuffle" title="Shuffle">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 17.5h4.2L15.8 6.5h4.7"/>
+          <path d="M17.5 3.5l3.5 3-3.5 3"/>
+          <path d="M3 6.5h4.2L9.5 9.5"/>
+          <path d="M13.5 14.5L15.8 17.5h4.7"/>
+          <path d="M17.5 14.5l3.5 3-3.5 3"/>
+        </svg>
+        <span class="btn-text">Shuffle</span>
+      </button>
+      <button id="undo" class="icon secondary" aria-label="Undo" title="Undo (⌘Z or Ctrl+Z)">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M7.2 4.5L3.8 7.8l3.4 3.3"/>
+          <path d="M4.2 7.8H12a4 4 0 0 1 0 8H8.8"/>
+        </svg>
+      </button>
+      <button id="rewind" class="icon secondary" aria-label="Rewind" title="Rewind all moves">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M9.5 6l-5 4 5 4V6z"/>
+          <path d="M15.5 6l-5 4 5 4V6z"/>
+        </svg>
+      </button>
+      <button id="reset" class="icon secondary" aria-label="Reset" title="Reset">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3.5 10a6.5 6.5 0 1 0 1.9-4.6L3.5 7.3"/>
+          <path d="M3.5 3.8v3.5H7"/>
+        </svg>
+      </button>
     </div>
-    <div class="group" role="group" aria-label="Turn the puzzle to face you">
-      <span class="label">Face</span>
-      <button data-view="cube" title="Square the cube's faces to the screen">Cube</button>
-      <button data-view="mechanism" title="Square the turning axes to the screen">Mechanism</button>
+
+    <div class="group" data-choice="theme" role="group" aria-label="Colors">
+      <span class="label">Colors</span>
+      <button class="swatch" value="black" aria-pressed="false" aria-label="Black" title="Black"></button>
+      <button class="swatch" value="white" aria-pressed="true" aria-label="White" title="White"></button>
+      <button class="swatch" value="silver" aria-pressed="false" aria-label="Silver" title="Silver"></button>
     </div>
-    <div class="group" data-choice="theme" role="group" aria-label="Stickers">
-      <span class="label">Stickers</span>
-      <button value="black" aria-pressed="false">Black</button>
-      <button value="white" aria-pressed="true">White</button>
-      <button value="silver" aria-pressed="false">Silver</button>
+
+    <div class="group" data-choice="cubelets" role="group" aria-label="Cubelets">
+      <span class="label">Cubelets</span>
+      <button class="icon cubelet" value="center" aria-pressed="false" aria-label="Centers" title="Centers">
+        <svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true">
+          <rect class="dim" x="1.5" y="1.5" width="4.2" height="4.2" rx="1"/>
+          <rect class="dim" x="6.9" y="1.5" width="4.2" height="4.2" rx="1"/>
+          <rect class="dim" x="12.3" y="1.5" width="4.2" height="4.2" rx="1"/>
+          <rect class="dim" x="1.5" y="6.9" width="4.2" height="4.2" rx="1"/>
+          <rect class="lit" x="6.9" y="6.9" width="4.2" height="4.2" rx="1"/>
+          <rect class="dim" x="12.3" y="6.9" width="4.2" height="4.2" rx="1"/>
+          <rect class="dim" x="1.5" y="12.3" width="4.2" height="4.2" rx="1"/>
+          <rect class="dim" x="6.9" y="12.3" width="4.2" height="4.2" rx="1"/>
+          <rect class="dim" x="12.3" y="12.3" width="4.2" height="4.2" rx="1"/>
+        </svg>
+      </button>
+      <button class="icon cubelet" value="edge" aria-pressed="false" aria-label="Edges" title="Edges">
+        <svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true">
+          <rect class="dim" x="1.5" y="1.5" width="4.2" height="4.2" rx="1"/>
+          <rect class="lit" x="6.9" y="1.5" width="4.2" height="4.2" rx="1"/>
+          <rect class="dim" x="12.3" y="1.5" width="4.2" height="4.2" rx="1"/>
+          <rect class="lit" x="1.5" y="6.9" width="4.2" height="4.2" rx="1"/>
+          <rect class="dim" x="6.9" y="6.9" width="4.2" height="4.2" rx="1"/>
+          <rect class="lit" x="12.3" y="6.9" width="4.2" height="4.2" rx="1"/>
+          <rect class="dim" x="1.5" y="12.3" width="4.2" height="4.2" rx="1"/>
+          <rect class="lit" x="6.9" y="12.3" width="4.2" height="4.2" rx="1"/>
+          <rect class="dim" x="12.3" y="12.3" width="4.2" height="4.2" rx="1"/>
+        </svg>
+      </button>
+      <button class="icon cubelet" value="corner" aria-pressed="false" aria-label="Corners" title="Corners">
+        <svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true">
+          <rect class="lit" x="1.5" y="1.5" width="4.2" height="4.2" rx="1"/>
+          <rect class="dim" x="6.9" y="1.5" width="4.2" height="4.2" rx="1"/>
+          <rect class="lit" x="12.3" y="1.5" width="4.2" height="4.2" rx="1"/>
+          <rect class="dim" x="1.5" y="6.9" width="4.2" height="4.2" rx="1"/>
+          <rect class="dim" x="6.9" y="6.9" width="4.2" height="4.2" rx="1"/>
+          <rect class="dim" x="12.3" y="6.9" width="4.2" height="4.2" rx="1"/>
+          <rect class="lit" x="1.5" y="12.3" width="4.2" height="4.2" rx="1"/>
+          <rect class="dim" x="6.9" y="12.3" width="4.2" height="4.2" rx="1"/>
+          <rect class="lit" x="12.3" y="12.3" width="4.2" height="4.2" rx="1"/>
+        </svg>
+      </button>
     </div>
+
     <label class="group">
       <span class="label">Explode</span>
       <input id="explode" type="range" min="0" max="120" value="0">
@@ -106,8 +170,6 @@
         <dt><kbd>⌘Z</kbd></dt><dd>Undo</dd>
       </dl>
       <p>
-        <strong>Face: Mechanism</strong> squares the turning axes to the screen, which makes the
-        keys easier to read; <strong>Face: Cube</strong> squares the cube's own faces.
         From the console: <code>cube.twist("R U R' U'")</code>, <code>cube.inspect()</code>, <code>cube.front.inspect()</code>.
       </p>
       <p class="credit">
