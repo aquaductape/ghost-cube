@@ -37,6 +37,7 @@ export type DecalArt =
 export type DecalSpec = DecalArt & {
   at: Vec2;       // the spot on the shell's +Y face, looking straight at it: [x, -z]
   turn: number;   // the direction the mark reads, in degrees anticlockwise
+  name?: string;  // what to call it when describing the piece it is on
   cutout?: DecalCutout;
 };
 
@@ -46,6 +47,7 @@ export type Decal = DecalArt & {
   platedOrigin: Vec3;
   across: Vec3;
   down: Vec3;
+  name?: string;
   cutout?: DecalCutout;
 };
 
@@ -87,6 +89,7 @@ export const GHOST: GhostConfig = {
   decals: [
     {
       image: new URL('../assets/mefferts.svg', import.meta.url).href,
+      name: 'Meffert’s',
       at: [-0.40, 0.43],
       turn: 25,
       width: 0.58,
@@ -101,6 +104,7 @@ export const GHOST: GhostConfig = {
     },
     {
       image: new URL('../assets/adam.svg', import.meta.url).href,
+      name: 'Adam',
       at: [-0.12, -0.62],
       turn: 25,
       width: 0.88,

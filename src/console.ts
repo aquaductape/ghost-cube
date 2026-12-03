@@ -1,14 +1,26 @@
 // DevTools console inspector, modelled on Cuber (https://iamthecu.be/).
 // Because the Ghost Cube has no face colours — every piece is solved by shape
 // alone — `cube.inspect()`, `cube.front.inspect()`, and
-// `cube.front.northEast.inspect()` render the actual 3D & 2D piece shapes
-// directly inside Chrome DevTools via inline SVG data URLs.
+// `cube.front.northEast.inspect()` show the actual piece shapes.
+//
+// By default they print text: tables, and pictures of the shapes made of
+// characters, shaded in the greys of the finish that is showing. The one
+// exception is the overview, `cube.inspect()`, which shows each face too
+// small for characters to make shapes of: there the stickers are drawn behind
+// the text, and the text is the piece IDs. Pass 'svg' — `cube.front.inspect('svg')` —
+// for the drawn cards instead, which Chrome DevTools shows via inline SVG
+// data URLs.
 
-import { AXES, DEG, sub, scale, dot, cross, length, normalize, clamp, mat3 } from './math';
+import { AXES, DEG, add, sub, scale, dot, cross, length, normalize, clamp, mat3 } from './math';
 import type { Mat3, Vec2, Vec3 } from './math';
 import type { Face } from './geometry';
 import type { Piece, Puzzle } from './puzzle';
 import type { ThemeName } from './renderer';
+import { approach, centred, indented, pathOf, plain, pointed, print, rasterise, roomFor, ruled, stamp } from './ascii';
+import type { Glyph, Hit, Line, Note, Pointer } from './ascii';
+
+// How an inspect() call reports: as text, or as drawn cards.
+export type InspectMode = 'ascii' | 'svg';
 
 declare global {
   interface String {
@@ -127,6 +139,8 @@ function faceArea(verts: readonly Vec3[]): number {
 
 function decalTag(face: Face): string | null {
   if (!face.decal) return null;
+  // A bundler may inline or rename the picture, so prefer the mark's own name.
+  if (face.decal.name) return face.decal.name;
   if ('image' in face.decal) {
     if (face.decal.image.includes('mefferts')) return 'Meffert’s';
     if (face.decal.image.includes('adam')) return 'Adam';
@@ -673,6 +687,329 @@ export function buildCompactFaceSvg(
   return { svg, width, height };
 }
 
+// ───── ASCII pictures ─────
+
+// A sticker's character in a picture, by the side it faces: Front, Up, Right,
+// Down, Left, Back. Different inks on different faces are what give a flat
+// grid of characters its depth.
+const SIDE_INKS = ['#', '=', '%', '~', '+', 'x'] as const;
+const PLASTIC = '.', CUT = ':';
+const LEGEND = `${SIDE_INKS.slice(0, 5).join(' ')} stickers, by the way they face   ${PLASTIC} plastic   ${CUT} cut face`;
+
+// What reads as a face's sticker: the sticker, or its plated top where a finish has none.
+function stickerOf(cube: InspectableCube): (face: Face) => readonly Vec3[] | null {
+  const plated = cube.renderer.theme === 'silver';
+  return (face) => (face.shell < 0 ? null : plated ? face.bevelled.top : face.sticker?.top ?? null);
+}
+
+// What each character cell sees of some pieces, looking straight down
+// `toView`'s z axis.
+function castPieces(cube: InspectableCube, pieces: readonly Piece[], toView: Mat3, scale: number): (Hit | null)[][] {
+  const { puzzle } = cube;
+  return rasterise(pieces, (piece) => mat3.mul(toView, pieceMechRot(puzzle, piece)), scale, stickerOf(cube));
+}
+
+// The stickers a piece shows when seen straight down `toView`'s z axis: the
+// outline of each, flat, in the puzzle's own units with y up.
+//
+// The piece is taken as it sits in the mechanism, without the turn that an
+// offset layer has. That turn changes nothing about which piece is where or
+// which way round it is, so a face drawn from these is the same face whether
+// the layers are offset or aligned.
+function stickersShowing(cube: InspectableCube, piece: Piece, toView: Mat3): Vec2[][] {
+  const world = mat3.mul(toView, piece.rot);
+  const top = stickerOf(cube);
+  return piece.faces.flatMap((face) => {
+    const outline = top(face);
+    if (!outline || mat3.apply(world, face.normal)[2] <= 1e-4) return [];   // no sticker, or facing away
+    return [outline.map((v): Vec2 => { const [x, y] = mat3.apply(world, v); return [x, y]; })];
+  });
+}
+
+// A view of one piece from outside the puzzle, turned so that every one of
+// its stickered faces shows: looking back along the sum of their normals,
+// nudged towards the usual front-up-right corner so that a piece with a
+// single sticker is not seen dead flat.
+function showingView(cube: InspectableCube, piece: Piece): Mat3 {
+  const frame = shellFrontMat(cube.puzzle);
+  const turned = mat3.mul(frame, pieceMechRot(cube.puzzle, piece));
+  const usual = normalize([0.43, 0.41, 0.81]);
+  const towards = normalize(piece.faces
+    .filter((face) => face.shell >= 0 && face.sticker)
+    .map((face) => mat3.apply(turned, face.normal))
+    .reduce(add, scale(usual, 0.35)));
+  // Keep the puzzle's up at the top of the page, unless looking along it.
+  const hint: Vec3 = Math.abs(towards[1]) > 0.9 ? [0, 0, -Math.sign(towards[1])] : [0, 1, 0];
+  const across = normalize(cross(hint, towards));
+  return mat3.mul([...across, ...cross(towards, across), ...towards], frame);
+}
+
+// ───── Shade ─────
+
+// Every piece is printed on a background, in the puzzle's own colours, which
+// is to say none: greys, from the range that whichever finish is showing has
+// for each part of a piece.
+
+type Part = 'sticker' | 'plastic' | 'cut';
+const partOf = ({ face, sticker }: Hit): Part => (sticker ? 'sticker' : face.shell >= 0 ? 'plastic' : 'cut');
+
+// The greys of each finish, darkest to lightest, for each part of a piece.
+const TONES: Record<ThemeName, Record<Part, readonly [dark: number, light: number]>> = {
+  white: { sticker: [0.56, 0.96], plastic: [0.13, 0.33], cut: [0.07, 0.19] },
+  black: { sticker: [0.12, 0.42], plastic: [0.72, 0.97], cut: [0.52, 0.72] },
+  silver: { sticker: [0.56, 0.97], plastic: [0.3, 0.5], cut: [0.16, 0.28] },
+};
+
+// How far up those ranges a piece sits, 0 to 1: the shade it carries with it
+// wherever it goes. Edges take the three lower shades, corners and centres
+// the three upper ones. An edge only ever has corners and centres beside it,
+// so however the puzzle is scrambled, two pieces that touch differ clearly.
+function levelOf(piece: Piece): number {
+  const [x, y, z] = piece.home;
+  const variant = (((x + 2 * y + z) % 3) + 3) % 3;
+  return piece.type === 'edge' ? variant * 0.2 : 0.7 + variant * 0.15;
+}
+
+// Where a piece drawn on its own is lit from: just over the viewer's left shoulder.
+const LAMP: Vec3 = normalize([-0.3, 0.5, 0.81]);
+
+// The CSS for one character of a part of a piece: a grey background, `level`
+// of the way up that part's range, and the character itself in a nearby grey
+// so that it reads as texture. `lettered` is for writing over the piece,
+// which has to stand out from that. It does so by contrast alone: bold
+// characters are not reliably as wide as regular ones in a console's font,
+// and a label that is a hair wide pushes the rest of its row out of line.
+// Given the way its face points, a part is also darkened as it turns from
+// the lamp.
+function shade(theme: ThemeName, level: number, part: Part, lettered: boolean, normal: Vec3 | null = null): string {
+  const [dark, pale] = TONES[theme][part];
+  const turned = normal ? (0.5 + 0.5 * dot(normal, LAMP) - 0.9) * 0.8 : 0;
+  return toned(clamp(dark + (pale - dark) * (level + turned), 0.05, 0.98), lettered);
+}
+
+// In a picture of several pieces, each is in its own shade, to tell them apart.
+const tint = (theme: ThemeName, piece: Piece, part: Part, lettered = false): string =>
+  shade(theme, levelOf(piece), part, lettered);
+
+// A piece drawn on its own has nothing to be told apart from, so every piece
+// is drawn in the same greys, the lightest of each range, and what gives it
+// depth is the lamp.
+const alone = (theme: ThemeName, part: Part, normal: Vec3, lettered = false): string =>
+  shade(theme, 1, part, lettered, normal);
+
+// The lightness a character is printed in on a grey of a given lightness, to
+// read as texture: a little darker than a light grey, lighter than a dark one.
+const inkOn = (light: number): number => light + (light > 0.55 ? -0.2 : 0.17);
+
+// The CSS for a character on a grey of a given lightness.
+//
+// A console lays these runs out in one of two ways: as plain inline text,
+// where padding only stretches the background, or as boxes in the line,
+// where padding makes the line taller. Either way a run ends exactly where
+// the next begins, beside it or below it, and where that falls part-way
+// through a pixel a hair of the console shows between them. So each run
+// reaches a pixel further right and a pixel further down than its place,
+// under whatever comes next, which is drawn over it. The negative margins
+// take that pixel back out of the layout, so nothing moves.
+function toned(light: number, lettered: boolean): string {
+  const pen = lettered ? (light > 0.55 ? 0.15 : 0.97) : inkOn(light);
+  return `background:oklch(${light.toFixed(2)} 0 0);color:oklch(${pen.toFixed(2)} 0 0);padding:1px 1px 2px 0;margin:0 -1px -1px 0;`;
+}
+
+// ───── Faces drawn small ─────
+
+// In the overview a face gets only a few lines, which is too few characters
+// to make the shape of anything out of. So there the face is drawn: each
+// line is a run of spaces that has, as its background, the strip that falls
+// on it of a drawing of the stickers that show. The one thing written in
+// characters is each piece's ID, in small characters over the drawing. Where
+// a console will not show the drawing, the IDs are still there, three to a
+// line.
+//
+// A console may lay styled runs out as plain inline text or as boxes in the
+// line, and padding means different things to the two, so a strip uses
+// none. Its spaces are instead large enough that their own background is a
+// whole line tall, and the line height is set a touch under that: the strips
+// then meet, or overlap by a hair, either way.
+
+const ADVANCE = 0.6;                // how wide a character is, in its own ems
+const FILLS = 1.13;                 // the line height, in a run's ems, that its background just covers
+const LINE = 1.6;                   // the height of a line of the drawing, in the console's ems
+const WIDE = LINE / FILLS;          // the size of a strip's spaces, in the console's ems
+const SQUARE = FILLS / ADVANCE;     // how many of those spaces wide a line is tall
+const SMALL = 0.8;                  // the size of an ID's characters, in the console's ems
+const EDGE = 0.4;                   // the margin of an ID's label, in those characters
+const STEP = 2;                     // lines from one row of IDs to the next
+const APART = 0.2;                  // how far each piece is moved out from the next, in units
+const SCALE = STEP / (1 + APART);   // lines to one unit of the puzzle, so that a place is STEP lines tall
+// How far down a line the middle of an ID's characters comes: their baseline
+// is the strip's, and they stand about three quarters of an em above it.
+const LETTERS = ((FILLS - 1.164) / 2 + 0.928) / FILLS - (0.73 * SMALL) / 2 / LINE;
+
+// The one grey of each finish's stickers, where they are not told apart by shade.
+const FLAT: Record<ThemeName, number> = { white: 0.9, black: 0.16, silver: 0.78 };
+
+// A grey of a given lightness as a hex colour, which a drawing can use anywhere.
+function hexGrey(light: number): string {
+  const linear = clamp(light, 0, 1) ** 3;
+  const level = linear <= 0.0031308 ? 12.92 * linear : 1.055 * linear ** (1 / 2.4) - 0.055;
+  return `#${Math.round(level * 255).toString(16).padStart(2, '0').repeat(3)}`;
+}
+
+// The CSS for one line of a drawing `width` spaces wide: the strip that falls
+// on `row` of some outlines, which are in spaces across and lines down. The
+// drawing is in hundredths of those and stretches to the line, whatever size
+// that is on screen. Stickers are edged in the grey their ink would be, so
+// that a finish whose stickers are near the colour of the console still shows.
+function strip(theme: ThemeName, outlines: readonly (readonly Vec2[])[], row: number, width: number): string {
+  const set = `font-size:${WIDE.toFixed(3)}em;line-height:${FILLS};`;
+  if (!outlines.length) return set;
+  const light = FLAT[theme];
+  const path = outlines
+    .map((outline) => `M${outline.map(([x, y]) => `${Math.round(x * 100)} ${Math.round(y * 100)}`).join('L')}Z`)
+    .join('');
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 ${row * 100} ${width * 100} 100" preserveAspectRatio="none">`
+    + `<path d="${path}" fill="${hexGrey(light)}" stroke="${hexGrey(inkOn(light))}" vector-effect="non-scaling-stroke"/></svg>`;
+  return `${set}background:url("data:image/svg+xml;base64,${btoa(svg)}") 0 0/100% 100% no-repeat;`;
+}
+
+// The CSS that writes an ID as a label over the strip it follows: small, and
+// pulled back from where the line has got to by `from` of its characters,
+// then pushed on again, so that whatever comes next starts where it would
+// have. The label is `width` characters wide, margins and all.
+//
+// The label is the opposite of the stickers, dark on light ones and light
+// on dark, so that an ID reads the same on a sticker, across the edge of
+// one, and off it against the console.
+//
+// A console may clip each run to its own box, so the run has to be a box
+// that holds its characters: a line of its own height, short enough to sit
+// inside the strip's line without stretching it.
+function lettering(theme: ThemeName, from: number, width: number): string {
+  const onLight = FLAT[theme] > 0.55;
+  return `font-size:${SMALL}em;line-height:1.3;margin-left:${(-from).toFixed(2)}ch;margin-right:${(from - width).toFixed(2)}ch;`
+    + `padding:0 ${EDGE}ch;border-radius:.3em;background:${hexGrey(onLight ? 0.2 : 0.93)};color:${hexGrey(onLight ? 0.98 : 0.13)};`;
+}
+
+// A face drawn small: the nine places of a slice, in reading order from the
+// north-west, each with its ID and the outlines of the stickers that show
+// there, which are in the puzzle's units with y up. The pieces are where
+// they are on the puzzle, moved a little apart so that each stands alone,
+// and the IDs are in a square grid over the middles of the nine places.
+function drawnFace(theme: ThemeName, places: readonly { id: string; stickers: readonly (readonly Vec2[])[] }[]): Line[] {
+  // Into spaces across and lines down, about the middle of the face.
+  const spread = places.map(({ id, stickers }, i) => {
+    const column = (i % 3) - 1, row = 1 - Math.floor(i / 3);
+    return {
+      id,
+      middle: [column * (1 + APART) * SCALE * SQUARE, -row * STEP] as Vec2,
+      outlines: stickers.map((outline) =>
+        outline.map(([x, y]): Vec2 => [(x + column * APART) * SCALE * SQUARE, -(y + row * APART) * SCALE])),
+    };
+  });
+  // Everything that has to fit: the stickers, and the labels, which are this many spaces wide.
+  const labelled = (id: string): number => ((id.length + 2 * EDGE) * SMALL) / WIDE;
+  const xs = spread.flatMap(({ id, outlines, middle }) =>
+    [...outlines.flat().map(([x]) => x), middle[0] - labelled(id) / 2, middle[0] + labelled(id) / 2]);
+  const ys = spread.flatMap(({ outlines, middle }) => [...outlines.flat().map(([, y]) => y), middle[1] - 0.3, middle[1] + 0.3]);
+  // Start far enough down that the rows of IDs fall where a line's characters are.
+  const down = Math.ceil(0.1 - Math.min(...ys) - LETTERS) + LETTERS, across = 0.3 - Math.min(...xs);
+  const width = Math.ceil(Math.max(...xs) + across + 0.3), height = Math.ceil(Math.max(...ys) + down + 0.1);
+
+  const outlines = spread.flatMap((piece) => piece.outlines.map((outline) => outline.map(([x, y]): Vec2 => [x + across, y + down])));
+  return Array.from({ length: height }, (_, row): Line => {
+    // Only the outlines that reach this line, edge and all, go into its strip.
+    const here = outlines.filter((outline) => outline.some(([, y]) => y > row - 0.1) && outline.some(([, y]) => y < row + 1.1));
+    const ids = spread.filter(({ middle }) => Math.round(middle[1] + down - LETTERS) === row);
+    return [
+      ...plain(' '.repeat(width), strip(theme, here, row, width)),
+      // Then the labels, each pulled back over the strip to its place. A plain
+      // space goes between one and the next, so that as bare text they read apart.
+      ...ids.flatMap(({ id, middle }, k) => {
+        const wide = id.length + 2 * EDGE;
+        // Counted in the label's own characters: where the line has got to, and where the label starts.
+        const reached = (width * WIDE) / SMALL + k / SMALL;
+        const start = ((middle[0] + across) * WIDE) / SMALL - wide / 2;
+        return [...plain(k ? ' ' : ''), ...plain(id, lettering(theme, reached - start, wide))];
+      }),
+    ];
+  });
+}
+
+// Draw some pieces in characters, seen straight down `toView`'s z axis, each
+// on its own background. `ink` picks the character for whatever each cell
+// lands on; with `labelled`, each piece's ID is written over the middle of
+// what shows of it.
+function drawPieces(
+  cube: InspectableCube,
+  pieces: readonly Piece[],
+  toView: Mat3,
+  scale: number,
+  ink: (hit: Hit) => string,
+  labelled = false,
+): Line[] {
+  const cells = castPieces(cube, pieces, toView, scale);
+  const text = cells.map((row) => row.map((hit) => (hit ? ink(hit) : ' ')));
+  const named = cells.map((row) => row.map((): Piece | null => null));   // whose ID covers each cell
+  if (labelled) {
+    for (const piece of pieces) {
+      // Prefer the middle of its stickers; failing that, of anything of it in view.
+      for (const wanted of [true, false]) {
+        let count = 0, column = 0, row = 0;
+        cells.forEach((line, r) => line.forEach((hit, c) => {
+          if (hit?.piece === piece && (hit.sticker || !wanted)) { count++; column += c; row += r; }
+        }));
+        if (!count) continue;
+        const label = ` ${pad2(cellId(piece.home))} `;
+        const start = Math.round(column / count - label.length / 2), at = Math.round(row / count);
+        [...label].forEach((char, i) => {
+          if (text[at]?.[start + i] === undefined) return;
+          text[at][start + i] = char;
+          named[at][start + i] = piece;
+        });
+        break;
+      }
+    }
+  }
+  const { theme } = cube.renderer;
+  return cells.map((row, r) => row.map((hit, c): Glyph => {
+    const owner = named[r][c];
+    // An ID keeps the shade under it, unless it has strayed off its own piece.
+    const style = owner && hit?.piece !== owner ? tint(theme, owner, 'sticker', true)
+      : hit ? tint(theme, hit.piece, partOf(hit), !!owner) : '';
+    return { char: text[r][c], style };
+  }));
+}
+
+// Ink a sticker by whichever way its face mostly points in the picture.
+function facingInk({ face, sticker, normal }: Hit): string {
+  if (!sticker) return face.shell >= 0 ? PLASTIC : CUT;
+  let side = 0;
+  VIEW_SIDE_DIRS.forEach((direction, i) => { if (dot(normal, direction) > dot(normal, VIEW_SIDE_DIRS[side])) side = i; });
+  return SIDE_INKS[side];
+}
+
+// What to print once, when the page loads: the front face, and things to try.
+export function welcome(cube: InspectableCube): void {
+  print([
+    '',
+    ...indented(new SliceView(cube, 'front').picture(4)),
+    '',
+    '  Ghost Cube. Solved by shape alone, and scriptable from here:',
+    '',
+    "    cube.twist( 'rdRD'.multiply( 6 ))",
+    '    cube.inspect()',
+    '    cube.front.inspect()',
+    '    cube.front.northEast.inspect()',
+    '    cube.shuffle()   cube.shift()   cube.rewind()',
+    '',
+    "  Every inspect() prints in ASCII. Pass 'svg' for drawings instead:",
+    '',
+    "    cube.front.inspect( 'svg' )",
+    '',
+  ]);
+}
+
 // ───── Public inspector objects (CubeletView & SliceView) ─────
 
 export class CubeletView {
@@ -697,14 +1034,15 @@ export class CubeletView {
       && this.piece.rot.every((v, i) => v === (i % 4 ? 0 : 1));
   }
 
-  inspect(): void {
-    const { piece } = this;
-    const { puzzle } = this.#cube;
-    const yLayer = piece.pos[1];
-    const angleDeg = Math.round(puzzle.baseAngle(1, yLayer) / DEG);
-    const sides = pieceSideFaces(this.#cube, piece);
+  inspect(mode: InspectMode = 'ascii'): void {
+    if (mode === 'svg') this.#inspectSvg();
+    else this.#inspectAscii();
+  }
 
-    const meta = [
+  #facts(): string {
+    const { piece } = this;
+    const angleDeg = Math.round(this.#cube.puzzle.baseAngle(1, piece.pos[1]) / DEG);
+    return [
       `  ID          ${pad2(this.id)}`,
       `  Type        ${piece.type.toUpperCase()}`,
       '',
@@ -718,8 +1056,108 @@ export class CubeletView {
       `  Offset      ${angleDeg ? `${angleDeg}° (offset)` : '0° (aligned)'}`,
       `  Twisting    ${this.#cube.busy}`,
     ].join('\n');
+  }
 
-    const parts: string[] = [`%c${meta}\n`];
+  // Facts, a table of the piece's sides, and the piece itself in characters,
+  // turned so that all its stickers show and each inked by the side it faces.
+  // As on Cuber's cubelet diagram every sticker is named: on the sticker if
+  // there is room, and otherwise beside the piece with a pointer to it, which
+  // bends when the clear way in is from above or below. The piece is shaded
+  // as the finish has it, and the table shows each side's ink on that side's shade.
+  #inspectAscii(): void {
+    const { piece } = this;
+    const { theme } = this.#cube.renderer;
+    const sides = pieceSideFaces(this.#cube, piece);
+    const view = showingView(this.#cube, piece);
+    const turned = mat3.mul(view, pieceMechRot(this.#cube.puzzle, piece));
+    const table = SIDE_NAMES.map((name, i): Line => {
+      const face = sides[i];
+      const row = plain(`  ${i}  ${name.padEnd(7)}`);
+      if (!face) return [...row, ...plain('    NA (cut)')];
+      return [
+        ...row,
+        ...plain(` ${SIDE_INKS[i]} `, alone(theme, 'sticker', mat3.apply(turned, face.normal))),
+        ...plain(` ${polygonLabel(face)} (${faceArea(face.verts).toFixed(2)})`),
+      ];
+    });
+
+    // Small pieces are drawn larger, so that all come out a similar height.
+    let cells = castPieces(this.#cube, [piece], view, 10);
+    if (cells.length && cells.length < 18) cells = castPieces(this.#cube, [piece], view, Math.min(20, 180 / cells.length));
+    const picture = cells.map((row) => row.map((hit) => {
+      if (!hit) return ' ';
+      const side = sides.indexOf(hit.face);
+      return hit.sticker && side >= 0 ? SIDE_INKS[side] : hit.face.shell >= 0 ? PLASTIC : CUT;
+    }));
+
+    const written = cells.map((row) => row.map(() => false));    // cells a label or a pointer's line covers
+    const lettered = cells.map((row) => row.map(() => false));   // ...and those a label does
+    const pointers: Pointer[] = [];
+    const unseen: string[] = [];
+    // Largest stickers first, so their labels are down before pointers are routed.
+    const order = sides.map((face, i) => ({ face, i })).filter(({ face }) => face)
+      .sort((a, b) => faceArea(b.face!.verts) - faceArea(a.face!.verts));
+    for (const { face, i } of order) {
+      const name = SIDE_NAMES[i].toLowerCase();
+      const shape = POLYGON_NAMES[face!.verts.length] ?? `${face!.verts.length}-GON`;
+      const mark = decalTag(face!);
+      const lines = [name, String(i), shape, ...(mark ? [mark] : [])];
+      const onSticker = (hit: Hit) => hit.face === face && hit.sticker;
+      const room = roomFor(cells, onSticker, lines);
+      if (room) {
+        for (const [row, column] of stamp(picture, lines, room.column, room.row)) {
+          written[row][column] = lettered[row][column] = true;
+        }
+        continue;
+      }
+      // No room: point at the sticker, or at the face if its sticker is too small to show.
+      const crossable = (hit: Hit | null, column: number, row: number) => !written[row][column] && (!hit || hit.face === face);
+      const way = approach(cells, onSticker, crossable, pointers) ?? approach(cells, (hit) => hit.face === face, crossable, pointers);
+      const text = `${name} ${i} ${shape}${mark ? ` · ${mark}` : ''}`;
+      if (!way) { unseen.push(text); continue; }
+      pointers.push({ ...way, text });
+      // Later pointers and labels should keep off this one's line.
+      for (const [row, column] of pathOf(way, cells.length, cells[0].length)) written[row][column] = true;
+    }
+
+    // A side with no sticker is named as well, as on Cuber's diagram: beside
+    // the piece, on the side of the picture that it faces. One that is seen
+    // end-on faces no side of the page, so if it points away it goes above,
+    // where the back of a drawn cube is, and if it points at you, below.
+    const onPage = mat3.mul(view, mat3.transpose(shellFrontMat(this.#cube.puzzle)));   // the six sides, as the picture has them
+    const tall = cells.length, wide = Math.max(0, ...cells.map((row) => row.length));
+    const notes = sides.flatMap((face, i): Note[] => {
+      if (face) return [];
+      const [x, y, z] = mat3.apply(onPage, VIEW_SIDE_DIRS[i]);
+      const flat = Math.hypot(x, y) < 0.35;
+      const side = flat ? (z < 0 ? 'above' : 'below') : Math.abs(x) >= Math.abs(y) ? (x < 0 ? 'left' : 'right') : y > 0 ? 'above' : 'below';
+      // In line with the middle of the piece, moved a little the way the side leans.
+      const at = side === 'left' || side === 'right' ? tall / 2 - (y * tall) / 3 : wide / 2 + (x * wide) / 3;
+      return [{ text: `${SIDE_NAMES[i].toLowerCase()} ${i} NA`, side, at }];
+    });
+
+    // Shade what lies on the piece, and leave everything else plain. That
+    // includes a pointer's line where it crosses the piece on its way to a
+    // sticker: it stays one colour from its label to its tip, whatever shade
+    // of plastic it passes over.
+    const { canvas, top, margin } = pointed(picture, pointers, notes);
+    const diagram = canvas.map((chars, r) => chars.map((char, c): Glyph => {
+      const row = r - top, column = c - margin;
+      const hit = cells[row]?.[column];
+      if (!hit || (written[row][column] && !lettered[row][column])) return { char, style: '' };
+      return { char, style: alone(theme, partOf(hit), hit.normal, lettered[row][column]) };
+    }));
+    print([
+      this.#facts(), '', ...table, '', ...indented(diagram), '',
+      ...unseen.map((text) => `  ${text}: too small to show at this size`),
+      `  stickers are inked by side, as in the table   ${PLASTIC} plastic   ${CUT} cut face`,
+    ]);
+  }
+
+  #inspectSvg(): void {
+    const { piece } = this;
+    const sides = pieceSideFaces(this.#cube, piece);
+    const parts: string[] = [`%c${this.#facts()}\n`];
     const styles: string[] = ['font-family:ui-monospace,Menlo,monospace;line-height:1.45;'];
     SIDE_NAMES.forEach((name, i) => {
       const face = sides[i];
@@ -805,10 +1243,44 @@ export class SliceView {
     return this;
   }
 
-  inspect(): void {
-    const basis = this.#basis();
-    const { svg, width, height } = buildSliceInspectSvg(this.#cube, basis, this.#slots());
-    logSvg(svg, width, height);
+  // What shows of each of this slice's nine places from outside it: the piece
+  // that sits there, and the outlines of its stickers, flat, in the puzzle's
+  // own units with y up.
+  showing(): { piece: Piece | null; stickers: Vec2[][] }[] {
+    const { right, up, out } = this.#basis();
+    const toView = basisToMat3(right, up, out);
+    return this.#slots().map((piece) => ({ piece, stickers: piece ? stickersShowing(this.#cube, piece, toView) : [] }));
+  }
+
+  // The slice in characters, seen square-on from outside, at `scale` rows per cubie.
+  picture(scale: number, labelled = false): Line[] {
+    const { right, up, out } = this.#basis();
+    const pieces = this.#slots().filter((p): p is Piece => p !== null);
+    return drawPieces(this.#cube, pieces, basisToMat3(right, up, out), scale, facingInk, labelled);
+  }
+
+  inspect(mode: InspectMode = 'ascii'): void {
+    if (mode === 'svg') {
+      const { svg, width, height } = buildSliceInspectSvg(this.#cube, this.#basis(), this.#slots());
+      logSvg(svg, width, height);
+      return;
+    }
+    // A compass grid of what sits where, each place on its piece's shade,
+    // then the slice itself.
+    const { title, notation } = this.#basis();
+    const slots = this.#slots();
+    const grid = ruled([0, 3, 6].map((start) => COMPASS_SLOTS.slice(start, start + 3).map(({ name }, i) => {
+      const piece = slots[start + i];
+      if (!piece) return [name, '13', 'CORE'].map((text) => plain(text));
+      const style = tint(this.#cube.renderer.theme, piece, 'sticker', true);
+      return [name, pad2(cellId(piece.home)), piece.type.toUpperCase()].map((text) => plain(centred(text, 11), style));
+    })), 11);
+    print([
+      `  ${title}   ${notation} slice, layers ${this.#cube.puzzle.aligned ? 'aligned' : 'offset'}`,
+      '', ...indented(grid), '', ...indented(this.picture(7, true)), '',
+      `  ${LEGEND}`,
+      '  each piece keeps a grey of its own, edges darker than what they touch   numbers are piece IDs',
+    ]);
   }
 
   inspectCompact(): void {
@@ -818,7 +1290,29 @@ export class SliceView {
   }
 }
 
-export function inspectCube(cube: InspectableCube): void {
+export function inspectCube(cube: InspectableCube, mode: InspectMode = 'ascii'): void {
   const faces: SliceName[] = ['front', 'up', 'right', 'down', 'left', 'back'];
-  for (const name of faces) new SliceView(cube, name).inspectCompact();
+  if (mode === 'svg') {
+    for (const name of faces) new SliceView(cube, name).inspectCompact();
+    return;
+  }
+  // The faces one under another, each drawn small with its pieces a little
+  // apart, and every piece's ID over it. All are at the one scale, so sizes
+  // compare from face to face.
+  const { puzzle } = cube;
+  const { theme } = cube.renderer;
+  const blocks = faces.flatMap((name) => [
+    `  ${name[0].toUpperCase()}${name.slice(1)}`,
+    ...indented(drawnFace(theme, new SliceView(cube, name).showing().map(({ piece, stickers }) =>
+      ({ id: piece ? pad2(cellId(piece.home)) : '13', stickers })))),
+    '',
+  ]);
+  // Aligning the layers takes the puzzle out of its cube without moving a piece from its place.
+  const home = puzzle.pieces.every((piece) => new CubeletView(cube, piece).solved);
+  print([
+    `  Ghost Cube   ${puzzle.isSolved() ? 'solved' : home ? 'every piece home' : 'scrambled'}, layers ${puzzle.aligned ? 'aligned' : 'offset'}`,
+    '', ...blocks,
+    "  each piece as it looks from that side, numbered by its ID",
+    "  cube.front.inspect() draws a face   cube.inspect( 'svg' ) for drawings",
+  ]);
 }

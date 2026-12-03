@@ -14,6 +14,7 @@ import type { Pair } from './puzzle';
 import { Renderer } from './renderer';
 import type { ThemeName } from './renderer';
 import { CubeletView, SliceView, inspectCube } from './console';
+import type { InspectMode } from './console';
 import type { Facing, FacingFrame } from './console';
 
 export interface Twist {
@@ -125,7 +126,8 @@ export class GhostCube extends EventTarget {
 
   // ───── Public API ─────
 
-  inspect(): void { inspectCube(this); }
+  // Print the puzzle's state to the console: as text, or with 'svg' as drawings.
+  inspect(mode?: InspectMode): void { inspectCube(this, mode); }
 
   // cube.twist("R U R' U'") or Cuber lowercase anticlockwise: cube.twist('rdRD'.multiply(6))
   // Letters are relative to how the puzzle is facing you when each move starts;
@@ -281,8 +283,12 @@ export class GhostCube extends EventTarget {
   // ───── Internals ─────
 
   // Which mechanism axes currently read as right, up and front on screen.
+  // While the view is gliding somewhere, that is how they will read when it
+  // gets there: a letter pressed part-way is not read against a view that is
+  // only passing through.
   facing(): FacingFrame {
-    const m = mat3.mul(this.view, this.puzzle.frame);   // columns: mechanism axes in view space
+    const view = this.#viewMotion ? this.#viewAt(this.#viewMotion, 1) : this.view;
+    const m = mat3.mul(view, this.puzzle.frame);   // columns: mechanism axes in view space
     const score = (p: number[]) => Math.abs(m[p[0]]) + Math.abs(m[3 + p[1]]) + Math.abs(m[6 + p[2]]);
     const best = PERMUTATIONS.reduce((a, b) => (score(b) > score(a) ? b : a));
     const face = (row: number): Facing => ({ axis: best[row], sign: Math.sign(m[row * 3 + best[row]]) || 1 });
@@ -357,8 +363,12 @@ export class GhostCube extends EventTarget {
         break;
     }
     if (!undo && twist.signs.some(Boolean) && !this.puzzle.canTurn(twist.axis)) {
-      // Asked for a turn the offset layers block: line them up first.
-      this.#queue.unshift({ kind: 'twist', twist, fast, scramble });
+      // Asked for a turn the offset layers block: line them up first. Lining
+      // up turns the view, and with it which face reads as which, so a move
+      // given as a letter waits as the letter, to be read against the puzzle
+      // as it faces you once it is lined up. Otherwise the same letter twice
+      // would turn one face before lining up and another after.
+      this.#queue.unshift(item.kind === 'move' ? item : { kind: 'twist', twist, fast, scramble });
       twist = this.#shiftTwist();
     }
     const quarters = Math.max(0.5, Math.abs(twist.angle) / QUARTER);
@@ -373,7 +383,11 @@ export class GhostCube extends EventTarget {
   #finish(active: Active, record: Twist[] | null): void {
     const { axis, signs, viewSign, angle } = active;
     this.puzzle.commit(axis, [signs[0] * angle, signs[1] * angle]);
-    if (viewSign) this.view = this.#turned(this.view, axis, viewSign * angle);
+    if (viewSign) {
+      this.view = this.#turned(this.view, axis, viewSign * angle);
+      // A glide of the view that is under way carries the turn along with it.
+      if (this.#viewMotion) this.#viewMotion.from = this.#turned(this.#viewMotion.from, axis, viewSign * angle);
+    }
     record?.push({ axis, signs, viewSign, angle });
     this.#active = this.#motion = null;
     this.#changed();
@@ -420,12 +434,16 @@ export class GhostCube extends EventTarget {
     this.#dirty = false;
 
     const tw = this.#active;
-    const axis = tw ? tw.axis : 1;
+    // The layers are drawn split along the axis of whatever is turning them.
+    // A turn of the whole puzzle turns none: the layers stay as they rest,
+    // split along Y, which is where an offset shows, and only the view moves.
+    const turning = tw?.signs.some(Boolean) ? tw : null;
+    const axis = turning ? turning.axis : 1;
     this.renderer.render({
       axis,
       angles: [-1, 0, 1].map((layer) =>
-        this.puzzle.baseAngle(axis, layer) + (tw && layer ? tw.signs[layer < 0 ? 0 : 1] * tw.angle : 0)),
-      view: tw?.viewSign ? this.#turned(this.view, axis, tw.viewSign * tw.angle) : this.view,
+        this.puzzle.baseAngle(axis, layer) + (turning && layer ? turning.signs[layer < 0 ? 0 : 1] * turning.angle : 0)),
+      view: tw?.viewSign ? this.#turned(this.view, tw.axis, tw.viewSign * tw.angle) : this.view,
       explode: this.explode,
     });
   }

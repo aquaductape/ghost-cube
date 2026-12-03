@@ -1,6 +1,8 @@
 import { GhostCube } from './cube';
 import type { ViewName } from './cube';
+import { welcome } from './console';
 import { attachControls } from './controls';
+import { setFavicon } from './favicon';
 import { THEMES } from './renderer';
 import type { ThemeName } from './renderer';
 
@@ -24,6 +26,7 @@ attachControls(cube, svg);
 // Hackable from the console, as on iamthecu.be:
 //   cube.twist("R U R' U'")   cube.shuffle()   cube.shift()   cube.rewind()
 window.cube = cube;
+welcome(cube);
 
 // ───── Status ─────
 
@@ -83,7 +86,9 @@ themes.addEventListener('click', (event) => {
   if (!button || !isTheme(button.value)) return;
   for (const other of themes.querySelectorAll('button')) other.setAttribute('aria-pressed', String(other === button));
   cube.setTheme(button.value);
+  setFavicon(cube.puzzle, button.value);
 });
+setFavicon(cube.puzzle, cube.renderer.theme);
 
 // ───── Light and dark ─────
 
