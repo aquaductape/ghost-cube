@@ -19,10 +19,15 @@ const APART = 0.56;     // how far apart the pieces stand while they are counted
 const FAINT = 0.10;     // how solid a piece is when it is not the one being talked about
 
 // Room for the words. The puzzle, with its pieces apart, reaches about REACH
-// cubies from the middle of the page, and a board needs this many pixels
-// beside it or, failing that, above and below it.
+// cubies from the middle of the page. A board beside it needs BESIDE pixels.
+// Above and below it, a board needs as many lines as the story ever writes
+// on one, and the board below needs to stay clear of the line saying how to
+// skip; those are measured, as they depend on the size the words are written.
 const REACH = 3.7;
-const ROOM = { beside: 260, stacked: 235 };
+const BESIDE = 260;
+const LINES = 4;     // the most the story writes on one board
+const GAP = 8;       // pixels between the puzzle and a board above or below it, as styles/main.css has it
+const MARGIN = 10;   // pixels kept clear at the edges of the page
 
 // Thrown through the story to end it early.
 class Stopped extends Error {}
@@ -99,15 +104,40 @@ export class Story {
   // puzzle larger. Returns the zoom to draw it at.
   #arrange(): number {
     const { renderer } = this.#cube;
+    const { root } = this.#boards;
     const reach = REACH * (renderer.unit / renderer.zoom);   // in pixels, at a zoom of 1
-    const beside = (window.innerWidth / 2 - ROOM.beside) / reach;
-    const stacked = (window.innerHeight / 2 - ROOM.stacked) / reach;
+    const beside = (window.innerWidth / 2 - BESIDE) / reach;
+
+    // Above and below: the words, and under the lower board the line saying
+    // how to skip, measured as the stacked layout writes them. The puzzle has
+    // to fit across the page too, which on a phone held upright is the
+    // tighter of the two.
+    root.dataset.layout = 'stack';
+    const skip = root.querySelector('.skip')?.getBoundingClientRect();
+    const foot = skip ? window.innerHeight - skip.top : MARGIN;
+    const words = this.#tallest();
+    const stacked = Math.min(
+      (window.innerHeight / 2 - words - GAP - Math.max(foot, MARGIN)) / reach,
+      (window.innerWidth / 2 - MARGIN) / reach,
+    );
+
     const stack = beside < 1 && stacked > beside;
     const zoom = clamp(stack ? stacked : beside, 0.5, 1);
-    const { root } = this.#boards;
     root.dataset.layout = stack ? 'stack' : 'beside';
     root.style.setProperty('--reach', `${(reach * zoom).toFixed(0)}px`);
     return zoom;
+  }
+
+  // How tall, in pixels, a board is with the most lines the story writes on one.
+  #tallest(): number {
+    const probe = document.createElement('p');
+    probe.className = 'board';
+    probe.style.visibility = 'hidden';
+    probe.textContent = Array(LINES).fill('M').join('\n');
+    this.#boards.root.append(probe);
+    const tall = probe.getBoundingClientRect().height;
+    probe.remove();
+    return tall;
   }
 
   // ───── The telling ─────

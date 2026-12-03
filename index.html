@@ -144,13 +144,20 @@
   <div id="story">
     <p class="board left" role="status"></p>
     <p class="board right" role="status"></p>
-    <p class="skip">Press any key to skip</p>
+    <p class="skip"><span class="by-key">Press any key to skip</span><span class="by-touch">Tap to skip</span></p>
   </div>
 
   <div id="toast" role="status"></div>
 
   <dialog id="about">
     <form method="dialog">
+      <!-- First in the dialog, and focused when it opens, so that a dialog
+           taller than the screen opens at its top. -->
+      <button class="icon close" aria-label="Close" title="Close" autofocus>
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true">
+          <path d="M5 5l10 10M15 5L5 15"/>
+        </svg>
+      </button>
       <h2>The Ghost Cube</h2>
       <p>
         Adam G. Cowan’s Ghost Cube is an ordinary 3×3×3 mechanism hidden inside a cube that was
@@ -176,6 +183,9 @@
         Built on the ideas of <a href="https://iamthecu.be" target="_blank" rel="noopener">Cuber</a>
         by Stewart Smith and Mark Lundin (MIT). The geometry was measured from photographs of the
         Meffert’s puzzle.
+      </p>
+      <p class="credit">
+        Source: <a href="https://github.com/aquaductape/ghost-cube" target="_blank" rel="noopener">github.com/aquaductape/ghost-cube</a>
       </p>
       <button class="primary">Close</button>
       <button type="button" id="replay">Play the opening again</button>

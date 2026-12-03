@@ -163,6 +163,13 @@ nav { transition-delay: 0.16s; }
     color: var(--muted);
     opacity: 0;
     transition: opacity 0.4s ease;
+
+    /* A press of any key or a tap skips it: say whichever this device has. */
+    .by-touch { display: none; }
+    @media (hover: none) and (pointer: coarse) {
+      .by-key { display: none; }
+      .by-touch { display: inline; }
+    }
   }
 }
 :root[data-story] #story .skip { opacity: 0.75; transition: opacity 1.2s ease 1.5s; }
@@ -406,7 +413,7 @@ dialog {
   box-shadow: 0 30px 80px rgb(0 0 0 / 0.3);
 
   &::backdrop { background: light-dark(rgb(20 24 32 / 0.35), rgb(0 0 0 / 0.55)); backdrop-filter: blur(3px); }
-  h2 { margin: 0 0 8px; font-size: 1.3rem; }
+  h2 { margin: 0 0 8px; padding-right: 40px; font-size: 1.3rem; }   /* clear of the close button */
   h3 { margin: 18px 0 6px; font-size: 1rem; }
   p { margin: 0 0 12px; }
   dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 0 0 14px; }
@@ -415,6 +422,20 @@ dialog {
   kbd, code { padding: 1px 5px; border: 1px solid var(--line); border-radius: 5px; background: var(--well); font: 0.85em ui-monospace, monospace; }
   .credit { font-size: 0.85rem; color: var(--muted); }
   a { color: var(--accent); }
+  .close {
+    position: absolute;
+    top: 14px;
+    right: 14px;
+    border-color: transparent;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--muted);
+
+    /* Only where there is a pointer to hover with: a phone would keep it after the tap that opened the dialog. */
+    @media (hover: hover) {
+      &:hover { border-color: transparent; background: var(--well); color: var(--ink); }
+    }
+  }
 }
 
 @media (max-width: 640px) {
