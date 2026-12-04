@@ -15,6 +15,12 @@ import type { Mat3, Vec2, Vec3 } from './math';
 
 const DRAG_THRESHOLD = 6;        // pixels before a press becomes a drag
 const ORBIT_SPEED = 0.0075;      // radians per pixel
+// Two fingers dragged together on a screen never keep quite the same gap or
+// angle between them. They zoom only once the gap has changed this much,
+// and turn the puzzle on the screen only once the angle has, both counted
+// from where they first came down; from then on they follow the fingers.
+const PINCH_AFTER = 20;          // pixels
+const TWIST_AFTER = 10;          // degrees
 const TURNTABLE_SPEED = 0.4 * Math.PI / 180;   // radians per pixel, as Blender's turntable
 
 // Telling, from a trackpad's scroll steps alone, when the fingers leave the
@@ -101,8 +107,9 @@ function fromTrackpad(event: WheelEvent): boolean {
 }
 
 // How a pinch stood at its last step: its scale and angle (in degrees) as
-// the gesture library keeps them, and the point between the two fingers.
-type Pinch = { scale: number; angle: number; middle: Vec2 };
+// the gesture library keeps them, the point between the two fingers, and
+// (for fingers on a screen) whether it has begun to zoom and to twist.
+type Pinch = { scale: number; angle: number; middle: Vec2; zooming: boolean; twisting: boolean };
 
 export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode = 'screen' as OrbitMode } = {}): { orbitMode: OrbitMode } {
   let press: Press | null = null;
@@ -248,8 +255,9 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     // Two fingers zoom, turn and spin the whole puzzle; so does a trackpad
     // pinch. Whatever the first finger was doing ends, a layer it was
     // turning coming to rest.
-    onPinch: ({ first, last, offset: [scale, angle], lastOffset, origin, type, memo }) => {
+    onPinch: ({ first, last, offset: [scale, angle], lastOffset, origin, type, memo, da: [gap, turned], initial: [gap0, turned0] }) => {
       const middle = local(origin);
+      const fingers = type.startsWith('touch') || type.startsWith('pointer');
       let was = memo as Pinch | undefined;
       if (first) {
         if (cube.celebrating) return undefined;
@@ -260,12 +268,16 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         }
         // Where it stood before this first step, which for the wheel has
         // already moved it.
-        was = { scale: lastOffset[0], angle: lastOffset[1], middle };
+        was = { scale: lastOffset[0], angle: lastOffset[1], middle, zooming: !fingers, twisting: !fingers };
       }
       if (!was) return undefined;
-      if (was.scale > 0 && scale > 0) cube.zoomBy(scale / was.scale);
+      // Fingers on a screen: not until the gap or the angle has clearly
+      // changed, and then only from that step on.
+      const zooming = was.zooming || Math.abs(gap - gap0) >= PINCH_AFTER;
+      const twisting = was.twisting || Math.abs(turned - turned0) >= TWIST_AFTER;
+      if (was.zooming && was.scale > 0 && scale > 0) cube.zoomBy(scale / was.scale);
       if (type !== 'wheel') {
-        cube.turnView((angle - was.angle) * Math.PI / 180);
+        if (was.twisting) cube.turnView((angle - was.angle) * Math.PI / 180);
         cube.orbit((middle[0] - was.middle[0]) * ORBIT_SPEED, (middle[1] - was.middle[1]) * ORBIT_SPEED);
       }
       // The finger left down, if it is the first one, spins the puzzle from
@@ -274,7 +286,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         if (press?.mode === 'pinched') press = { start: press.start, mode: 'orbit', background: true };
         else spun('spinend', true);
       }
-      return { scale, angle, middle } satisfies Pinch;
+      return { scale, angle, middle, zooming, twisting } satisfies Pinch;
     },
 
     // Two fingers dragged on a trackpad come as the wheel, and orbit the
