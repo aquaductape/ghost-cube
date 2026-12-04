@@ -399,6 +399,13 @@ export class GhostCube extends EventTarget {
   }
 
   // Quarter turn of the whole view about a screen axis (arrow keys).
+  // Turn the whole puzzle about the line of sight, by `angle` clockwise on the screen.
+  turnView(angle: number): void {
+    if (this.#celebrating) return;
+    this.#viewMotion = null;
+    this.view = mat3.orthonormalize(mat3.mul(mat3.rotation(AXES[2], -angle), this.view));
+    this.#dirty = true;
+  }
   roll(axis: number, quarters: number): void {
     if (this.#celebrating) return;
     const from = this.#viewMotion ? this.#viewAt(this.#viewMotion, 1) : this.view;

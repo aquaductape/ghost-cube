@@ -91,7 +91,13 @@ cube.addEventListener('change', () => {
   if (!cube.opening && !story.playing && (!cube.puzzle.isSolved() || cube.history.length > 0)) setEngaged(true);
 });
 cube.addEventListener('solved', () => { if (!story.playing) say('Solved — a cube again.'); });
-cube.addEventListener('blocked', () => say('That layer is blocked. Align the layers first (G).'));
+// Point to the way of aligning that the player has to hand: a key, or the button.
+let touching = false;
+window.addEventListener('pointerdown', (event) => { touching = event.pointerType === 'touch'; }, { capture: true });
+window.addEventListener('keydown', () => { touching = false; }, { capture: true });
+cube.addEventListener('blocked', () => say(touching
+  ? 'That layer is blocked. Tap Align first.'
+  : 'That layer is blocked. Align the layers first (G).'));
 cube.addEventListener('strain', (event) => {
   const active = event instanceof CustomEvent && Boolean(event.detail?.active);
   highlightShift(active ? 'on' : 'linger');

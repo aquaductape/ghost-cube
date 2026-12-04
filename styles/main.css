@@ -399,6 +399,17 @@ nav {
   transition: opacity 0.25s, translate 0.25s;
 
   &.show { opacity: 1; translate: -50% 0; }
+
+  /* On a narrow screen it would run into the buttons in the corner: it goes
+     below them, and wraps rather than runs off the side. */
+  @media (max-width: 640px) {
+    top: calc(68px + env(safe-area-inset-top));
+    width: max-content;
+    max-width: calc(100vw - 32px);
+    border-radius: 16px;
+    text-align: center;
+    text-wrap: balance;
+  }
 }
 
 /* ───── About ───── */
