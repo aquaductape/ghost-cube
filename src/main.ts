@@ -96,7 +96,7 @@ let touching = false;
 window.addEventListener('pointerdown', (event) => { touching = event.pointerType === 'touch'; }, { capture: true });
 window.addEventListener('keydown', () => { touching = false; }, { capture: true });
 cube.addEventListener('blocked', () => say(touching
-  ? 'That layer is blocked. Tap Align first.'
+  ? 'That layer is blocked. Align layers first.'
   : 'That layer is blocked. Align the layers first (G).'));
 cube.addEventListener('strain', (event) => {
   const active = event instanceof CustomEvent && Boolean(event.detail?.active);
