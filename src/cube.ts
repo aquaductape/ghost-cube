@@ -103,6 +103,12 @@ const THREE_QUARTER = mat3.mul(rotX(31 * DEG), rotY(-34 * DEG));
 // The shell's +Y face carries the printed marks. Tip it forward a quarter
 // turn so that it is the front face, with the marks reading the right way up.
 const MARKS_IN_FRONT = mat3.mul(THREE_QUARTER, rotX(90 * DEG));
+// Of the puzzle's own axes, the one a view shows pointing most nearly up the screen.
+function upright(view: Mat3): Vec3 {
+  let j = 0;
+  for (let i = 1; i < 3; i++) if (Math.abs(view[3 + i]) > Math.abs(view[3 + j])) j = i;
+  return scale(AXES[j], view[3 + j] < 0 ? -1 : 1);
+}
 const PERMUTATIONS = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
 const MOVE = /([RLUDFBMESrludfbmesXYZxyz])(2|'|’)?/g;
 
@@ -113,6 +119,8 @@ export class GhostCube extends EventTarget {
   readonly puzzle = new Puzzle();
   readonly renderer: Renderer;
   readonly views: Record<ViewName, Mat3>;
+  // The puzzle's way up as it first stands (as Blender's world Z).
+  readonly homeUp: Vec3;
   view: Mat3;
   explode = 0;
   speed = 260;   // milliseconds per quarter turn
@@ -178,6 +186,7 @@ export class GhostCube extends EventTarget {
       mechanism: mat3.mul(THREE_QUARTER, mat3.mul(rotX(90 * DEG), mat3.transpose(this.puzzle.frame))),  // canonical Front (+Y) square to you
     };
     this.view = this.views.cube;
+    this.homeUp = upright(this.view);
 
     new ResizeObserver(() => { this.renderer.resize(); this.#dirty = true; }).observe(svg);
     const frame = (now: number) => { this.#tick(now); requestAnimationFrame(frame); };
@@ -395,6 +404,15 @@ export class GhostCube extends EventTarget {
     if (this.#celebrating) return;
     this.#viewMotion = null;
     this.view = mat3.orthonormalize(mat3.mul(mat3.mul(rotX(dy), rotY(dx)), this.view));
+    this.#dirty = true;
+  }
+
+  // Turn the whole puzzle about `axis`, one of its own, wherever that points
+  // on the screen now.
+  turnAbout(axis: Vec3, angle: number): void {
+    if (this.#celebrating) return;
+    this.#viewMotion = null;
+    this.view = mat3.orthonormalize(mat3.mul(this.view, mat3.rotation(axis, angle)));
     this.#dirty = true;
   }
 

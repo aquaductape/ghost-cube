@@ -2,16 +2,52 @@
 //   drag a piece        twist the layer you grabbed (snaps to the nearest rest)
 //   drag the background spin the whole puzzle
 //   two fingers         pinch to zoom, turn to turn the puzzle on the screen, drag to spin it
+//   trackpad            drag two fingers to orbit the puzzle (in one of ORBIT_MODES), pinch to zoom
+//   mouse wheel         zoom
 //   R L U D F B M E S   turn a layer clockwise, Shift for anticlockwise
 //   x y z, arrow keys   turn the whole puzzle
 //   G                   shift the layers in or out of alignment
 
 import { Gesture } from '@use-gesture/vanilla';
 import type { GhostCube } from './cube';
-import type { Vec2, Vec3 } from './math';
+import { AXES, mat3 } from './math';
+import type { Mat3, Vec2, Vec3 } from './math';
 
 const DRAG_THRESHOLD = 6;        // pixels before a press becomes a drag
 const ORBIT_SPEED = 0.0075;      // radians per pixel
+const TURNTABLE_SPEED = 0.4 * Math.PI / 180;   // radians per pixel, as Blender's turntable
+
+// The ways two fingers dragged on a trackpad can orbit the puzzle.
+export const ORBIT_MODES = {
+  // Blender's: across spins the puzzle about its own top as it first stood
+  // (Blender's world Z), always that one; up and down tips it over. While
+  // that top points down the screen, across turns the other way, so the
+  // front still goes with the fingers. Looking straight down on the top,
+  // across can only twist it flat, and the way it turns flips back and forth.
+  turntable: { name: 'Turntable', about: 'As in Blender: spins about the puzzle\u2019s own top, always the same one' },
+  // Every turn is about one of the puzzle's own three axes, as the x, y and
+  // z keys turn it: across spins it about whichever of them stands most
+  // nearly upright on the screen, up and down rolls it over whichever lies
+  // most nearly level, face over face, all the way round. Which two those
+  // are follows the puzzle as it turns, so there is no top to go strange at,
+  // and every quarter turn from the opening view lands on that view again.
+  own: { name: 'Cube axes', about: 'Spins about its most upright axis, rolls over its most level one, face over face' },
+  // Just as dragging the background with one finger or the mouse: across
+  // turns it about the screen's vertical, up and down about the screen's
+  // horizontal, whatever way round it is.
+  screen: { name: 'Screen axes', about: 'Just as dragging the background with one finger' },
+} as const;
+export type OrbitMode = keyof typeof ORBIT_MODES;
+
+// For the puzzle's own axes: every choice of one to spin it about and
+// another to roll it over, as places in AXES; and how well a choice fits a
+// view, which is how nearly the first stands upright on the screen and the
+// second lies level. (A view's columns are where the axes point: its top
+// row how far to the right, its middle row how far up.)
+type Grip = readonly [spin: number, roll: number];
+const GRIPS: readonly Grip[] = [[0, 1], [0, 2], [1, 0], [1, 2], [2, 0], [2, 1]];
+const GRIP_HOLDS = 0.15;         // how much better another two axes must fit before a drag changes to them
+const fit = (view: Mat3, [spin, roll]: Grip): number => Math.abs(view[3 + spin]) + Math.abs(view[roll]);
 
 // Arrow keys: the screen axis to roll about, and which way.
 const ROLLS: Record<string, Vec2> = {
@@ -26,12 +62,30 @@ type Press = { start: Vec2 } & (
   | { mode: 'pending'; piece: number; point: Vec3 }
 );
 
+// Whether a wheel event looks like a trackpad's (or a mouse that scrolls as
+// smoothly as one) rather than a mouse wheel's. Nothing says for sure.
+// Moving sideways gives it away, as a wheel only turns up and down; and the
+// browsers that still give the old `wheelDeltaY` give it as exactly three
+// times the delta, the other way, for smooth scrolling, and not for a wheel.
+function fromTrackpad(event: WheelEvent): boolean {
+  if (event.deltaX) return true;
+  if (event.deltaMode !== WheelEvent.DOM_DELTA_PIXEL) return false;
+  const old = (event as WheelEvent & { wheelDeltaY?: number }).wheelDeltaY;
+  if (old) return old === -3 * event.deltaY;
+  return Math.abs(event.deltaY) < 50;   // without it: a wheel's steps are big
+}
+
 // How a pinch stood at its last step: its scale and angle (in degrees) as
 // the gesture library keeps them, and the point between the two fingers.
 type Pinch = { scale: number; angle: number; middle: Vec2 };
 
-export function attachControls(cube: GhostCube, svg: SVGSVGElement): void {
+export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode = 'screen' as OrbitMode } = {}): { orbitMode: OrbitMode } {
   let press: Press | null = null;
+  let spinning = false;   // whether the wheel events coming now are a trackpad's
+  const settings = { orbitMode };
+  // For a two-finger drag on a trackpad about the puzzle's own axes: the two
+  // it has hold of, to spin it about and to roll it over, as places in AXES.
+  let grip: Grip | null = null;
 
   // A position on the page relative to the middle of the drawing.
   const local = ([x, y]: Vec2): Vec2 => {
@@ -44,6 +98,32 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement): void {
     svg.classList.remove('grabbing');
   };
 
+  // Two fingers moved by `dx` and `dy` pixels on a trackpad (`dy` down).
+  const orbit = (dx: number, dy: number) => {
+    switch (settings.orbitMode) {
+      case 'turntable': {
+        const axis = cube.homeUp, upsideDown = mat3.apply(cube.view, axis)[1] < 0;
+        cube.turnAbout(axis, (upsideDown ? -dx : dx) * TURNTABLE_SPEED);
+        cube.orbit(0, dy * TURNTABLE_SPEED);
+        break;
+      }
+      case 'own': {
+        // Keep hold of the same two axes until another two fit clearly
+        // better, so that a puzzle sitting between them does not dither.
+        const best = GRIPS.reduce((a, b) => (fit(cube.view, b) > fit(cube.view, a) ? b : a));
+        if (!grip || fit(cube.view, best) > fit(cube.view, grip) + GRIP_HOLDS) grip = best;
+        const [spin, roll] = grip;
+        // Each as it points now: the one up the screen, the other to the right.
+        cube.turnAbout(AXES[spin], Math.sign(cube.view[3 + spin]) * dx * TURNTABLE_SPEED);
+        cube.turnAbout(AXES[roll], Math.sign(cube.view[roll]) * dy * TURNTABLE_SPEED);
+        break;
+      }
+      case 'screen':
+        cube.orbit(dx * ORBIT_SPEED, dy * ORBIT_SPEED);   // as a one-finger drag on the background
+        break;
+    }
+  };
+
   // Touches go through touch events, not pointer events: the renderer moves
   // polygons about in the drawing to keep them in painting order, and a
   // pointer captured by a polygon that moves is let go of, which would end a
@@ -51,6 +131,9 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement): void {
   new Gesture(svg, {
     onDrag: ({ first, last, xy, movement, delta, pinching, event }) => {
       if (first) {
+        // A mouse press would otherwise start selecting the page's text,
+        // which the drag then carries across the controls it passes over.
+        if (event.type === 'pointerdown') event.preventDefault();
         if (cube.skipOpening()) return;   // a press during the opening only ends it
         if (cube.celebrating) return;     // celebration plays uninterrupted
         const at = local(xy);
@@ -110,19 +193,35 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement): void {
       return { scale, angle, middle } satisfies Pinch;
     },
 
-    // A trackpad pinch comes as the wheel with Ctrl held, and is the pinch's.
-    // The call that ends a run of wheel events brings no movement of its
-    // own, only the last event over again.
-    onWheel: ({ event, last }) => {
-      if (last || event.ctrlKey) return;
+    // Two fingers dragged on a trackpad come as the wheel, and orbit the
+    // puzzle as the orbit mode has it (see ORBIT_MODES), following the
+    // fingers whichever way the system scrolls: Safari says, as
+    // `webkitDirectionInvertedFromDevice`, and elsewhere it is taken to be
+    // the Mac's own way, the content moving with the fingers. A mouse wheel
+    // zooms. Which it is gets decided for each run of wheel events, and once
+    // a run looks like a trackpad's it stays one. A trackpad pinch comes as
+    // the wheel with Ctrl held, and is the pinch's, and so is the wheel with
+    // Cmd held, for zooming the same way on purpose. The call that ends a run
+    // brings no movement of its own, only the last event over again.
+    onWheel: ({ event, first, last }) => {
+      if (first) {
+        spinning = false;
+        grip = null;
+      }
+      if (last || event.ctrlKey || event.metaKey) return;
       event.preventDefault();
       if (cube.skipOpening()) return;
-      cube.zoomBy(Math.exp(-event.deltaY * 0.0012));
+      spinning ||= fromTrackpad(event);
+      if (spinning) {
+        const inverted = (event as WheelEvent & { webkitDirectionInvertedFromDevice?: boolean }).webkitDirectionInvertedFromDevice ?? true;
+        const fingers = inverted ? -1 : 1;
+        orbit(fingers * event.deltaX, fingers * event.deltaY);
+      } else cube.zoomBy(Math.exp(-event.deltaY * 0.0012));
     },
   }, {
     eventOptions: { passive: false },
     drag: { pointer: { touch: true, capture: false, keys: false } },
-    pinch: { pointer: { touch: true }, scaleBounds: { min: 1e-3, max: 1e3 } },
+    pinch: { pointer: { touch: true }, modifierKey: ['ctrlKey', 'metaKey'], scaleBounds: { min: 1e-3, max: 1e3 } },
   });
 
   window.addEventListener('keydown', (event) => {
@@ -152,4 +251,6 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement): void {
       cube.roll(...ROLLS[key]);
     }
   });
+
+  return settings;
 }

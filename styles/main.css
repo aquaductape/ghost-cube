@@ -28,7 +28,12 @@
 
 * { box-sizing: border-box; }
 
-html, body { height: 100%; margin: 0; }
+html, body {
+  height: 100%;
+  margin: 0;
+  /* A sideways swipe on a trackpad spins the puzzle rather than going back a page. */
+  overscroll-behavior: none;
+}
 
 body {
   overflow: hidden;

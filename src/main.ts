@@ -22,7 +22,9 @@ function $<T extends Element = HTMLElement>(selector: string): T {
 
 const svg = $<SVGSVGElement>('#cube');
 const cube = new GhostCube(svg);
-attachControls(cube, svg);
+const input = attachControls(cube, svg);
+// Settings to try things out with, in the top left, while served by `npm run dev`.
+if (import.meta.env.DEV) void import('./dev').then(({ devPanel }) => devPanel(input));
 
 // Hackable from the console, as on iamthecu.be:
 //   cube.twist("R U R' U'")   cube.shuffle()   cube.shift()   cube.rewind()

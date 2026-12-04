@@ -1,0 +1,39 @@
+/* Settings for trying things out, shown only by `npm run dev`. src/dev.ts
+   imports this, so the built site leaves it out along with the panel. */
+.dev-panel {
+  position: fixed;
+  top: 20px;
+  left: 24px;
+  max-width: min(330px, calc(100vw - 150px));
+  padding: 8px 10px 9px;
+  border: 1px dashed var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  backdrop-filter: blur(14px);
+  color: var(--ink);
+  font-size: 0.78rem;
+
+  .dev-head { display: flex; align-items: center; gap: 7px; margin-bottom: 6px; color: var(--muted); }
+  .dev-tag {
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: #d9822b;
+    color: #fff;
+    font-size: 0.66rem;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .dev-choices { display: flex; flex-wrap: wrap; gap: 4px; }
+  .dev-choices button {
+    padding: 4px 9px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+  }
+  .dev-choices button[aria-checked="true"] { border-color: transparent; background: var(--ink); color: var(--ink-inverse); }
+  .dev-about { margin: 6px 0 0; color: var(--muted); line-height: 1.35; }
+}

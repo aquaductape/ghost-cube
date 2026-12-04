@@ -39,7 +39,7 @@ const RECORDER = `
     'mousedown', 'mouseup', 'click', 'wheel', 'gesturestart', 'gesturechange', 'gestureend', 'touchstart', 'touchmove', 'touchend'];
   for (const type of types) {
     window.addEventListener(type, (e) => __rec.push({ type, target: name(e.target), trusted: e.isTrusted,
-      pointerType: e.pointerType, buttons: e.buttons, ctrl: e.ctrlKey, deltaY: e.deltaY, x: e.clientX, y: e.clientY }), { capture: true, passive: true });
+      pointerType: e.pointerType, buttons: e.buttons, ctrl: e.ctrlKey, deltaX: e.deltaX, deltaY: e.deltaY, wheelDeltaY: e.wheelDeltaY, inverted: e.webkitDirectionInvertedFromDevice, x: e.clientX, y: e.clientY }), { capture: true, passive: true });
   }
   // After the page's handlers: whether the wheel's default (scrolling, zooming the page) was stopped.
   window.addEventListener('wheel', (e) => __rec.push({ type: 'wheel:after', prevented: e.defaultPrevented }), { passive: true });
@@ -60,6 +60,8 @@ const READ = `
     busy: cube.busy,
     grabbing: document.querySelector('#cube').classList.contains('grabbing'),
     scroll: [scrollX, scrollY, se.scrollLeft, se.scrollTop, visualViewport?.scale ?? 1, visualViewport?.offsetTop ?? 0],
+    // Anything the drag selected on the page, which Safari shows highlighted.
+    selection: (() => { const s = getSelection(); return { type: s.type, ranges: s.rangeCount, text: s.toString().slice(0, 60) }; })(),
     events,
   };
 `;
@@ -95,7 +97,10 @@ function summarize(events) {
     if (e.trusted === false) s.untrusted++;
     if (e.target) s.targets[e.target] = (s.targets[e.target] ?? 0) + 1;
     if (e.type === 'wheel') {
+      s.deltaX = [...(s.deltaX ?? []), e.deltaX];
       s.deltaY = [...(s.deltaY ?? []), e.deltaY];
+      s.wheelDeltaY = [...(s.wheelDeltaY ?? []), e.wheelDeltaY];
+      s.inverted = [...new Set([...(s.inverted ?? []), e.inverted])];
       s.ctrl = [...new Set([...(s.ctrl ?? []), e.ctrl])];
     }
     if (e.type === 'wheel:after') s.prevented = [...new Set([...(s.prevented ?? []), e.prevented])];
@@ -160,12 +165,14 @@ try {
     Object.assign(result, {
       events: summarize(after.events),
       puzzle: { piecesMoved: before.pieces !== after.pieces, viewMoved: moved(before, after), zoom: [before.zoom, after.zoom], grabbingAfter: after.grabbing },
-      page: { scrolled: scrolled(before, after), scroll: after.scroll },
+      page: { scrolled: scrolled(before, after), scroll: after.scroll, selected: after.selection.type === 'Range', selection: after.selection },
     });
     const shot = join(OUT, `${String(report.steps.length + 1).padStart(2, '0')}-${name.replace(/\W+/g, '-')}.png`);
     writeFileSync(shot, await driver.takeScreenshot(), 'base64');
     result.screenshot = shot;
     if (expect) result.checks = expect(result);
+    result.checks = { ...result.checks, nothingSelected: !result.page.selected };
+    await driver.executeScript('getSelection().removeAllRanges()');
     report.steps.push(result);
     return result;
   };
@@ -232,6 +239,19 @@ try {
     return { from: [bg.x, bg.y] };
   }, { expect: (r) => ({ spun: r.puzzle.viewMoved, released: !r.puzzle.grabbingAfter, pageStill: !r.page.scrolled }) });
 
+  // 3b. Drag the background down across the toolbar and its labels, and
+  // on along it: the page's text must not get selected.
+  const bar = await driver.executeScript(`const r = document.querySelector('nav').getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom };`);
+  report.toolbar = bar;
+  await step('drag background across the toolbar', async () => {
+    const x = Math.round(bar.left + 40), y0 = Math.round(bar.top - 160), y1 = Math.round((bar.top + bar.bottom) / 2);
+    const chain = mouse().move(at(x, y0)).press();
+    for (let k = 1; k <= 8; k++) chain.move(at(x + 30 * k, Math.round(y0 + (y1 - y0) * k / 8), 30));
+    for (let k = 1; k <= 8; k++) chain.move(at(x + 240 + 40 * k, y1, 30));
+    await chain.release().perform();
+    return { from: [x, y0], through: y1, startsOn: await driver.executeScript(`const e = document.elementFromPoint(${x}, ${y0}); return e && (e.id || e.tagName)`) };
+  }, { expect: (r) => ({ spun: r.puzzle.viewMoved, released: !r.puzzle.grabbingAfter }) });
+
   // 4. Drag the background to the window's very edge, then try past it.
   // WebDriver may refuse a point outside the viewport: that is recorded.
   await step('drag background to the edge', async () => {
@@ -243,9 +263,10 @@ try {
     await mouse().move(at(bg.x, bg.y)).press().move(at(report.viewport[0] + 60, bg.y, 200)).release().perform();
   }, { expect: (r) => ({ released: !r.puzzle.grabbingAfter }) });
 
-  // 5. The wheel zooms by exactly what the wheel events that arrived call
-  // for (each step starts from zoom 1, well inside the limits), and the page
-  // itself does not scroll or zoom. What arrives is recorded beside what was
+  // 5. A wheel that looks like a mouse wheel zooms by exactly what the wheel
+  // events that arrived call for (each step starts from zoom 1, well inside
+  // the limits); one that looks like a trackpad's spins the puzzle instead.
+  // Either way the page itself does not scroll or zoom. What arrives is recorded beside what was
   // asked for: SafariDriver has been seen to send each wheel action's delta
   // less the one before it.
   const wheelStep = (name, deltaY) => step(name, async () => {
@@ -257,13 +278,21 @@ try {
   }, { expect: (r) => {
     const delivered = r.events.wheel?.deltaY ?? [];
     const expected = Math.min(2.2, Math.max(0.5, Math.exp(-delivered.reduce((a, b) => a + b, 0) * 0.0012)));
+    // As the page tells them apart: smooth scrolling gives the old wheelDeltaY as -3 times deltaY.
+    const trackpadLike = (r.events.wheel?.wheelDeltaY ?? []).some((w, i) => w && w === -3 * delivered[i]);
     return {
       deliveredDeltaY: delivered,
+      wheelDeltaY: r.events.wheel?.wheelDeltaY,
+      looksLike: delivered.length ? (trackpadLike ? 'trackpad' : 'mouse wheel') : 'no event',
+      // A trackpad's spins and keeps the zoom; a mouse wheel's zooms by the
+      // events and does not spin; no event, nothing.
+      actedAsItLooks: !delivered.length ? !r.puzzle.viewMoved && r.puzzle.zoom[1] === r.puzzle.zoom[0]
+        : trackpadLike ? r.puzzle.viewMoved && r.puzzle.zoom[1] === r.puzzle.zoom[0]
+          : !r.puzzle.viewMoved && Math.abs(r.puzzle.zoom[1] - expected) < 1e-3,
       deliveredAsAsked: delivered.reduce((a, b) => a + b, 0) === deltaY,
       zoom: r.puzzle.zoom[1],
       expectedZoom: +expected.toFixed(4),
-      zoomMatchesEvents: Math.abs(r.puzzle.zoom[1] - expected) < 1e-3,
-      wheelTrusted: delivered.length > 0 && !r.events.wheel.untrusted,
+      wheelTrusted: !r.events.wheel?.untrusted,
       defaultPrevented: r.events['wheel:after']?.prevented,
       pageStill: !r.page.scrolled,
     };
@@ -272,11 +301,30 @@ try {
   await wheelStep('wheel up again', -200);
   await wheelStep('wheel down', 200);
 
+  // 5b. A sideways wheel, as two fingers dragged across a trackpad give:
+  // the puzzle spins, the zoom stays, and the page does not go back.
+  await step('wheel sideways', async () => {
+    await driver.executeScript('window.__rec.length = 0');
+    await mouse().scroll(600, 400, -120, 0, Origin.VIEWPORT, 300).perform();
+    return { askedDeltaX: -120, url: await driver.getCurrentUrl() };
+  }, { expect: (r) => ({
+    deliveredDeltaX: r.events.wheel?.deltaX,
+    spun: r.puzzle.viewMoved,
+    zoomKept: r.puzzle.zoom[0] === r.puzzle.zoom[1],
+    defaultPrevented: r.events['wheel:after']?.prevented,
+    pageStill: !r.page.scrolled,
+  }) });
+  report.urlAfterSideways = await driver.getCurrentUrl();
+
   // 6. The wheel with Ctrl held, which is how Chrome sends a trackpad pinch:
   // here it shows whether Safari passes Ctrl through on a WebDriver wheel.
+  // If it does the puzzle zooms; if not, the event is an ordinary wheel.
   await step('ctrl + wheel', async () => {
     await mouse().keyDown(Key.CONTROL).scroll(600, 400, 0, -100, Origin.VIEWPORT, 300).keyUp(Key.CONTROL).perform();
-  }, { expect: (r) => ({ ctrlSeen: r.events.wheel?.ctrl, zoomed: r.puzzle.zoom[1] !== r.puzzle.zoom[0], pageStill: !r.page.scrolled }) });
+  }, { expect: (r) => {
+    const ctrl = (r.events.wheel?.ctrl ?? []).includes(true);
+    return { ctrlSeen: ctrl, zoomedIfCtrl: !ctrl || r.puzzle.zoom[1] !== r.puzzle.zoom[0], pageStill: !r.page.scrolled };
+  } });
 
   report.pointerCapture = report.steps.flatMap((s) => ['gotpointercapture', 'lostpointercapture']
     .filter((t) => s.events[t]).map((t) => ({ step: s.name, type: t, ...s.events[t] })));
