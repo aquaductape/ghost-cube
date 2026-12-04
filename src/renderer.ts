@@ -48,7 +48,7 @@ const smooth = (from: number, to: number, x: number): number => {
   return t * t * (3 - 2 * t);
 };
 const reflect = (ray: Vec3, normal: Vec3): Vec3 => sub(ray, scale(normal, 2 * dot(ray, normal)));
-const rgb = ([r, g, b]: Colour): string => `rgb(${r.toFixed(0)} ${g.toFixed(0)} ${b.toFixed(0)})`;
+const rgb = ([r, g, b]: Colour): string => `rgb(${Math.round(r)} ${Math.round(g)} ${Math.round(b)})`;
 
 // A pale sticker: brightest facing the light, with a darker raised edge.
 function paleStickers(hue: number, saturation: number, darkest: number, range: number): Painted['stickers'] {
@@ -156,10 +156,12 @@ interface TileNode {
   under: SVGPolygonElement;   // its edge, seen from behind the face
   side: SVGPolygonElement;    // its edge, seen from in front
   top: SVGPolygonElement;
-  mode: TileMode | '';
+  mode: TileMode | 'mirror' | 'mirror-hidden' | '';   // the last two: drawn as a plated face's mirror
   fill: string;
   rim: string;
   gradient: SVGLinearGradientElement | null;   // made the first time it is a mirror
+  colours: string[];                           // ...the colour last written to each of its stops
+  ends: string[];                              // ...and where it was last written to run
   // No plated piece is perfectly flat or perfectly seated, so as a mirror each
   // one leans a little its own way, and reflects a slightly different view.
   lean: Vec3;
@@ -181,6 +183,11 @@ interface DecalNode {
 interface BevelNode {
   polygon: SVGPolygonElement;
   gradient: SVGLinearGradientElement | null;
+  // What was last written, so as to write only what changes.
+  shown: boolean;
+  fill: string;
+  colours: string[];
+  ends: string[];
 }
 
 interface FaceNode {
@@ -227,6 +234,42 @@ function hull(points: readonly Vec2[]): Vec2[] {
 function show(node: SVGElement, visible: boolean): void {
   const display = visible ? '' : 'none';
   if (node.style.display !== display) node.style.display = display;
+}
+
+const same = (a: readonly number[], b: readonly number[]): boolean => a.every((x, i) => x === b[i]);
+
+// Where a gradient runs from and to, written only where it has changed since
+// `written`, which keeps what was last written.
+const ENDS = ['x1', 'y1', 'x2', 'y2'] as const;
+function ends(gradient: SVGLinearGradientElement, written: string[], values: readonly number[]): void {
+  values.forEach((value, i) => {
+    const text = value.toFixed(1);
+    if (text !== written[i]) {
+      written[i] = text;
+      gradient.setAttribute(ENDS[i], text);
+    }
+  });
+}
+
+// The indices of the longest run of `values` that only rises (not necessarily
+// adjacent), ignoring negatives.
+function steady(values: readonly number[]): number[] {
+  const tails: number[] = [];                       // index ending the best run of each length
+  const before = values.map(() => -1);
+  values.forEach((value, i) => {
+    if (value < 0) return;
+    let lo = 0, hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (values[tails[mid]] < value) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0) before[i] = tails[lo - 1];
+    tails[lo] = i;
+  });
+  const run: number[] = [];
+  for (let i = tails[tails.length - 1] ?? -1; i >= 0; i = before[i]) run.push(i);
+  return run.reverse();
 }
 
 function el<K extends keyof SVGElementTagNameMap>(
@@ -335,6 +378,11 @@ export class Renderer {
   readonly #middles: Vec3[];
   // How solid each piece and the shadow were drawn last, so as to write only what changes.
   readonly #solid: number[];
+  // Where each piece was when it was last drawn, and the finish, size and
+  // marks it was drawn with. A piece that has not moved since is not drawn
+  // again: while a layer turns, that is every piece outside it.
+  readonly #drawn: ({ world: Mat3; shift: Vec3 } | null)[];
+  #drawnWith = '';
   #shade = -1;
   #contactShade = -1;
   // The transforms of the scene drawn last, for hit testing.
@@ -361,6 +409,7 @@ export class Renderer {
     });
     this.#middles = this.#corners.map((corners) => scale(corners.reduce(add), 1 / corners.length));
     this.#solid = puzzle.pieces.map(() => 1);
+    this.#drawn = puzzle.pieces.map(() => null);
     // Smooth Gaussian-like radial falloff shared by both shadow layers: zero blur filter cost.
     const shadowGrad = el('radialGradient', { id: 'shadow-fill' });
     for (const [offset, opacity] of [[0, 1], [0.25, 0.78], [0.5, 0.42], [0.75, 0.13], [1, 0]]) {
@@ -383,7 +432,7 @@ export class Renderer {
         const along = normalize(sub(verts[1], verts[0])), across = cross(normal, along);
         const turn = ((p * 7 + f * 13) % 17) / 17 * Math.PI * 2;
         const lean = scale(add(scale(along, Math.cos(turn)), scale(across, Math.sin(turn))), MIRROR_LEAN);
-        return { under: part('rim', f), side: part('rim', f), top: part(name, f), mode: '', fill: '', rim: '', gradient: null, lean };
+        return { under: part('rim', f), side: part('rim', f), top: part(name, f), mode: '', fill: '', rim: '', gradient: null, colours: [], ends: [], lean };
       };
       const faces = piece.faces.map((face, f): FaceNode => ({
         body: part('body', f),
@@ -391,7 +440,7 @@ export class Renderer {
         fill: '',
         plate: face.plate && tile('plate', f),
         sticker: face.sticker && tile('sticker', f),
-        bevels: (face.bevelled?.bevels ?? []).map((): BevelNode => ({ polygon: part('bevel', f), gradient: null })),
+        bevels: (face.bevelled?.bevels ?? []).map((): BevelNode => ({ polygon: part('bevel', f), gradient: null, shown: true, fill: '', colours: [], ends: [] })),
         decal: face.decal && decalNode(face.decal, this.#gradients),
         decalShown: null,
       }));
@@ -422,7 +471,14 @@ export class Renderer {
     this.#theme = name;
     this.#svg.dataset.theme = name;
     // Bevels belong to plated finishes, which show the ones they need.
-    for (const { faces } of this.#nodes) for (const node of faces) for (const bevel of node.bevels) show(bevel.polygon, false);
+    for (const { faces } of this.#nodes) {
+      for (const node of faces) {
+        for (const bevel of node.bevels) {
+          bevel.shown = false;
+          show(bevel.polygon, false);
+        }
+      }
+    }
   }
 
   resize(): void {
@@ -469,6 +525,11 @@ export class Renderer {
     let minH = Infinity;
 
     const theme: Theme = THEMES[this.#theme];
+    const drawnWith = `${this.#theme} ${this.focal} ${this.showLogos}`;
+    if (drawnWith !== this.#drawnWith) {
+      this.#drawnWith = drawnWith;
+      this.#drawn.fill(null);
+    }
     pieces.forEach((piece, p) => {
       const { world, shift } = this.#placement(piece, p);
       // A piece is as solid as it is staged to be, and not drawn at all once
@@ -491,6 +552,10 @@ export class Renderer {
           shadowSamples.push({ x: px, y: py, h, w: solid });
         }
       }
+      const drawn = this.#drawn[p];
+      if (drawn && same(drawn.world, world) && same(drawn.shift, shift)) return;
+      this.#drawn[p] = { world, shift };
+
       const screen: Projector = (v) => this.project(add(mat3.apply(world, v), shift));
       piece.faces.forEach((face, f) => {
         const node = this.#nodes[p].faces[f];
@@ -707,10 +772,14 @@ export class Renderer {
     }
     if (!shape) return;
     if (plate) {
-      plate.mode = '';   // these three are set here, not by #drawTile
-      show(plate.side, false);
-      show(plate.under, false);
-      show(plate.top, shown);
+      // Only its top, as a mirror. (These are set here, not by #drawTile.)
+      const mode = shown ? 'mirror' : 'mirror-hidden';
+      if (mode !== plate.mode) {
+        plate.mode = mode;
+        show(plate.side, false);
+        show(plate.under, false);
+        show(plate.top, shown);
+      }
       if (shown) {
         const corners = shape.top.map(place);
         const fill = this.#mirror(plate, corners, tilted, look);
@@ -723,17 +792,23 @@ export class Renderer {
     }
     shape.bevels.forEach((bevel, k) => {
       const bnode = node.bevels[k];
-      const corners = bevel.quad.map(place);
       const slope = normalize(add(mat3.apply(world, bevel.normal), lean));
-      const visible = dot(slope, sub(EYE, corners[0])) > 1e-6;
-      show(bnode.polygon, visible);
+      const first = place(bevel.quad[0]);
+      const visible = dot(slope, sub(EYE, first)) > 1e-6;
+      if (visible !== bnode.shown) {
+        bnode.shown = visible;
+        show(bnode.polygon, visible);
+      }
       if (!visible) return;
-      const screenCorners = corners.map((p) => this.project(p));
+      const screenCorners = bevel.quad.map((v, i) => this.project(i ? place(v) : first));
       const mid = scale(add(place(bevel.brow), place(bevel.foot)), 0.5);
       const outward = mat3.apply(world, bevel.outward);
       const fill = this.#fillet(bnode, screenCorners, mid, tilted, outward, bevel, look);
-      bnode.polygon.setAttribute('fill', fill);
-      bnode.polygon.setAttribute('stroke', fill);
+      if (fill !== bnode.fill) {
+        bnode.fill = fill;
+        bnode.polygon.setAttribute('fill', fill);
+        bnode.polygon.setAttribute('stroke', fill);
+      }
       bnode.polygon.setAttribute('points', path(screenCorners));
     });
   }
@@ -783,17 +858,19 @@ export class Renderer {
       for (const offset of FILLET_STOPS) node.gradient.append(el('stop', { offset }));
       this.#gradients.append(node.gradient);
     }
-    node.gradient.setAttribute('x1', bMid[0].toFixed(1));
-    node.gradient.setAttribute('y1', bMid[1].toFixed(1));
-    node.gradient.setAttribute('x2', (bMid[0] + gx).toFixed(1));
-    node.gradient.setAttribute('y2', (bMid[1] + gy).toFixed(1));
+    ends(node.gradient, node.ends, [bMid[0], bMid[1], bMid[0] + gx, bMid[1] + gy]);
 
     const sweep = (45 + 37 * bevel.cut) * DEG;
+    const stops = node.gradient.children;
     FILLET_STOPS.forEach((t, i) => {
       const angle = sweep * t;
       const facing = normalize(add(scale(normal, Math.cos(angle)), scale(outward, Math.sin(angle))));
       const ao = 1 - bevel.cut * 0.68 * smooth(0.50, 1, t);
-      node.gradient?.children[i].setAttribute('stop-color', rgb(scale(look(reflect(ray, facing)), ao)));
+      const colour = rgb(scale(look(reflect(ray, facing)), ao));
+      if (colour !== node.colours[i]) {
+        node.colours[i] = colour;
+        stops[i].setAttribute('stop-color', colour);
+      }
     });
     return `url(#${node.gradient.id})`;
   }
@@ -825,9 +902,14 @@ export class Renderer {
     });
     const middle = scale(add(corners[low], corners[high]), 0.5);
     const [x1, y1] = this.project(corners[low]), [x2, y2] = this.project(corners[high]);
-    for (const [key, value] of Object.entries({ x1, y1, x2, y2 })) node.gradient.setAttribute(key, value.toFixed(1));
+    ends(node.gradient, node.ends, [x1, y1, x2, y2]);
+    const stops = node.gradient.children;
     [seen[low], sees(middle), seen[high]].forEach((direction, i) => {
-      node.gradient?.children[i].setAttribute('stop-color', rgb(look(direction)));
+      const colour = rgb(look(direction));
+      if (colour !== node.colours[i]) {
+        node.colours[i] = colour;
+        stops[i].setAttribute('stop-color', colour);
+      }
     });
     return `url(#${node.gradient.id})`;
   }
@@ -910,10 +992,22 @@ export class Renderer {
     return order;
   }
 
+  // Put the pieces in a new order, moving as few as it takes. Moving a piece
+  // takes all of its hundreds of elements out of the page and puts them back,
+  // so the pieces already in the right order relative to one another (the
+  // longest run of them) stay where they are, and only the rest are moved.
   #reorder(order: number[]): void {
     if (order.every((p, i) => p === this.#order[i])) return;
+    const was = new Map(this.#order.map((p, i) => [p, i]));
+    const staying = new Set(steady(order.map((p) => was.get(p) ?? -1)).map((i) => order[i]));
     this.#order = order;
-    this.#root.append(...order.map((p) => this.#nodes[p].group));
+    // Back to front: each piece that moves goes just before the one after it.
+    let after: SVGGElement | null = null;
+    for (let i = order.length - 1; i >= 0; i--) {
+      const { group } = this.#nodes[order[i]];
+      if (!staying.has(order[i])) this.#root.insertBefore(group, after);
+      after = group;
+    }
   }
 
   // Where a screen point lands on a given face, in grid coordinates as drawn.
