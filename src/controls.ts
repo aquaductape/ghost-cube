@@ -17,6 +17,29 @@ const DRAG_THRESHOLD = 6;        // pixels before a press becomes a drag
 const ORBIT_SPEED = 0.0075;      // radians per pixel
 const TURNTABLE_SPEED = 0.4 * Math.PI / 180;   // radians per pixel, as Blender's turntable
 
+// Telling, from a trackpad's scroll steps alone, when the fingers leave the
+// pad and when they come back. No browser says. Read off a Mac trackpad at
+// 120 steps a second (ten flicks recorded 2026-12-04): lifting while moving
+// sends one step a good deal bigger than the few before it, then one about
+// half that, then the system's glide, every step close to the last and
+// before long only falling; lifting while still, the steps simply stop.
+// Coming back down shows as a step well up on the last, a steady climb, or
+// a pause and a turn to another direction.
+export const LIFT = {
+  // A flick: a step `jump` times the largest of the three before and at
+  // least `jumpMin` px, the next `halfway` of it, then `settle` steps each
+  // within `steady` of the one before.
+  jump: 2, jumpMin: 12, halfway: [0.4, 0.7], settle: 3, steady: [0.75, 1.3],
+  // A glide with no flick: `fall` steps each within `easing` of the one
+  // before, ending at most `fallBy` of the first, which is `fallFrom` px or more.
+  fall: 8, easing: [0.8, 1.05], fallBy: 0.85, fallFrom: 6,
+  // Back on the pad: a step `back` times the last and `backBy` px more; or
+  // `climb` steps each bigger than the last, up to `climbBy` times and
+  // `climbPx` px over the smallest lately; or a step `pause` ms after the
+  // last that turns more than `turn` degrees from it.
+  back: 1.6, backBy: 4, climb: 3, climbBy: 1.4, climbPx: 3, pause: 45, turn: 45,
+} as const;
+
 // The ways two fingers dragged on a trackpad can orbit the puzzle.
 export const ORBIT_MODES = {
   // Blender's: across spins the puzzle about its own top as it first stood
@@ -57,7 +80,9 @@ const ROLLS: Record<string, Vec2> = {
 // What a press grabbed and what its movement means. A press that a pinch
 // takes over is 'pinched' until the pinch ends, and if its finger is still
 // down after that it spins the puzzle.
-type Press = { start: Vec2 } & (
+// `background` marks a press that spins the puzzle, by dragging the
+// background, and has yet to say so when it ends (see `spun`).
+type Press = { start: Vec2; background?: boolean } & (
   | { mode: 'orbit' | 'twist' | 'idle' | 'pinched' }
   | { mode: 'pending'; piece: number; point: Vec3 }
 );
@@ -86,6 +111,11 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
   // For a two-finger drag on a trackpad about the puzzle's own axes: the two
   // it has hold of, to spin it about and to roll it over, as places in AXES.
   let grip: Grip | null = null;
+  // And its steps since the fingers last came down, and whether they have
+  // left the pad since, the puzzle gliding on.
+  type Step = { t: number; dx: number; dy: number; size: number };
+  let trail: Step[] = [];
+  let gliding = false;
 
   // A position on the page relative to the middle of the drawing.
   const local = ([x, y]: Vec2): Vec2 => {
@@ -96,6 +126,54 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
   const release = () => {
     press = null;
     svg.classList.remove('grabbing');
+  };
+
+  // Tell main.ts that a drag spinning the whole puzzle (the background with
+  // one finger or the mouse, two fingers on a trackpad or a screen) has
+  // begun, or has ended and whether it moved it; and whether it was on a
+  // trackpad (`why` then saying how its end was told: a flick off the pad, a
+  // glide, or the steps stopping) or a press of the mouse or fingers.
+  const spun = (type: 'spinstart' | 'spinend', moved = false, why?: 'flick' | 'glide' | 'stopped') => {
+    svg.dispatchEvent(new CustomEvent(type, { detail: { moved, why, trackpad: !!why } }));
+  };
+
+  // A trackpad step: whether it shows the fingers coming back down (a new
+  // drag) or leaving the pad (the drag ends there, though the glide goes on).
+  const step = (t: number, dx: number, dy: number) => {
+    const size = Math.hypot(dx, dy);
+    if (gliding) {
+      const last = trail[trail.length - 1];
+      const recent = [...trail.slice(-6).map((s) => s.size), size], low = Math.min(...recent);
+      const back = size >= LIFT.back * last.size && size >= last.size + LIFT.backBy;
+      const climbing = recent.slice(-LIFT.climb - 1).every((m, i, a) => !i || m > a[i - 1])
+        && size >= LIFT.climbBy * low && size >= low + LIFT.climbPx;
+      const turned = t - last.t >= LIFT.pause && size > 0 && last.size > 0
+        && (dx * last.dx + dy * last.dy) / (size * last.size) < Math.cos(LIFT.turn * Math.PI / 180);
+      if (!back && !climbing && !turned) {
+        trail.push({ t, dx, dy, size });
+        return;
+      }
+      gliding = false;
+      trail = [];
+      spun('spinstart');
+    }
+    trail.push({ t, dx, dy, size });
+    // A flick: the jump, then about half, then steady steps.
+    const k = trail.length - (LIFT.settle + 2);
+    let flick = false;
+    if (k >= 3) {
+      const jump = trail[k].size, before = Math.max(...trail.slice(k - 3, k).map((s) => s.size));
+      const half = trail[k + 1].size / jump;
+      flick = jump >= LIFT.jumpMin && jump >= LIFT.jump * before && half >= LIFT.halfway[0] && half <= LIFT.halfway[1]
+        && trail.slice(k + 1).every((s, i, a) => !i || (s.size >= LIFT.steady[0] * a[i - 1].size && s.size <= LIFT.steady[1] * a[i - 1].size));
+    }
+    const run = trail.slice(-LIFT.fall);
+    const glide = run.length === LIFT.fall && run[0].size >= LIFT.fallFrom && run[run.length - 1].size <= LIFT.fallBy * run[0].size
+      && run.every((s, i) => !i || (s.size >= LIFT.easing[0] * run[i - 1].size && s.size <= LIFT.easing[1] * run[i - 1].size));
+    if (flick || glide) {
+      gliding = true;
+      spun('spinend', true, flick ? 'flick' : 'glide');
+    }
   };
 
   // Two fingers moved by `dx` and `dy` pixels on a trackpad (`dy` down).
@@ -137,7 +215,8 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         if (cube.skipOpening()) return;   // a press during the opening only ends it
         if (cube.celebrating) return;     // celebration plays uninterrupted
         const at = local(xy);
-        press = { start: at, mode: 'orbit' };
+        press = { start: at, mode: 'orbit', background: true };
+        spun('spinstart');
         const target = event.target instanceof Element ? event.target.closest<SVGElement>('[data-p]') : null;
         if (target && !cube.busy) {
           const piece = Number(target.dataset.p);
@@ -150,6 +229,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       if (!press) return;
       if (last) {
         if (press.mode === 'twist') cube.endDrag();
+        if (press.background && press.mode === 'orbit') spun('spinend', Math.hypot(...movement) > DRAG_THRESHOLD);
         release();
         return;
       }
@@ -176,6 +256,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         if (type !== 'wheel') {
           if (press?.mode === 'twist') cube.endDrag();
           if (press) press = { start: press.start, mode: 'pinched' };
+          else spun('spinstart');
         }
         // Where it stood before this first step, which for the wheel has
         // already moved it.
@@ -188,8 +269,11 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         cube.orbit((middle[0] - was.middle[0]) * ORBIT_SPEED, (middle[1] - was.middle[1]) * ORBIT_SPEED);
       }
       // The finger left down, if it is the first one, spins the puzzle from
-      // where it is now.
-      if (last && press?.mode === 'pinched') press = { start: press.start, mode: 'orbit' };
+      // where it is now, and the drag ends when that one lifts too.
+      if (last && type !== 'wheel') {
+        if (press?.mode === 'pinched') press = { start: press.start, mode: 'orbit', background: true };
+        else spun('spinend', true);
+      }
       return { scale, angle, middle } satisfies Pinch;
     },
 
@@ -208,11 +292,22 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         spinning = false;
         grip = null;
       }
-      if (last || event.ctrlKey || event.metaKey) return;
+      if (last) {
+        // The steps stopped: the fingers lifted still, or the glide ran out.
+        if (spinning && !gliding) spun('spinend', true, 'stopped');
+        return;
+      }
+      if (event.ctrlKey || event.metaKey) return;
       event.preventDefault();
       if (cube.skipOpening()) return;
-      spinning ||= fromTrackpad(event);
+      if (!spinning && fromTrackpad(event)) {
+        spinning = true;
+        trail = [];
+        gliding = false;
+        spun('spinstart');
+      }
       if (spinning) {
+        step(event.timeStamp, event.deltaX, event.deltaY);
         const inverted = (event as WheelEvent & { webkitDirectionInvertedFromDevice?: boolean }).webkitDirectionInvertedFromDevice ?? true;
         const fingers = inverted ? -1 : 1;
         orbit(fingers * event.deltaX, fingers * event.deltaY);

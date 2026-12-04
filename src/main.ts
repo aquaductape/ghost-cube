@@ -88,9 +88,13 @@ function refresh(): void {
   rewindButton.disabled = solved || !cube.canRewind;
 }
 
+// Whether there is a move to take back, as Undo and Rewind need.
+const moved = () => !cube.puzzle.isSolved() && cube.canRewind;
 cube.addEventListener('change', () => {
   refresh();
-  if (!cube.opening && !story.playing && (!cube.puzzle.isSolved() || cube.history.length > 0)) setEngaged(true);
+  // A layer let go of (or a move by key) leaves the puzzle somewhere: show
+  // the compact bar once there is something there to undo.
+  if (!cube.opening && !story.playing && moved()) setEngaged(true);
 });
 cube.addEventListener('solved', () => { if (!story.playing) say('Solved — a cube again.'); });
 // Point to the way of aligning that the player has to hand: a key, or the button.
@@ -106,30 +110,47 @@ cube.addEventListener('strain', (event) => {
 });
 refresh();
 
-// Reveal the compact 5-icon action bar as soon as the user interacts with the
-// cube (drags/orbits, twists, scrolls, or uses keyboard shortcuts). If they
-// pull against a blocked layer first, keep "Align" labelled while highlighting it.
-let dragOrigin: [number, number] | null = null;
-svg.addEventListener('pointerdown', (event) => {
-  if (engaged || event.button || cube.opening || story.playing) return;
-  dragOrigin = [event.clientX, event.clientY];
+// Reveal the compact 5-icon action bar once the player is playing: when a
+// layer they let go of leaves a move to undo (above), when they turn a layer
+// or shift by key, or once they have finished looking the puzzle over by
+// dragging it round (the background with one finger or the mouse, or two
+// fingers on a trackpad or a screen): DRAG_PAUSE after the last such drag
+// ends with nothing new begun, or at once on too many drags one after
+// another: a press (mouse or fingers on the screen) once presses and
+// trackpad drags together come to more than DRAGS_BEFORE_ENGAGING.press,
+// trackpad drags counting only up to TRACKPAD_TOWARDS_PRESSES there; a
+// trackpad drag once all of them come to more than .trackpad. Pulling
+// against a blocked layer keeps "Align" labelled while highlighting it;
+// zooming alone and arrow keys leave the bar as it is.
+const DRAGS_BEFORE_ENGAGING = { press: 5, trackpad: 8 };
+const TRACKPAD_TOWARDS_PRESSES = 4;
+const DRAG_PAUSE = 4000;   // ms
+const drags = { press: 0, trackpad: 0 };
+const dragged = () => drags.press + drags.trackpad > 0;
+const tooMany = (kind: 'press' | 'trackpad') => kind === 'press'
+  ? drags.press + Math.min(drags.trackpad, TRACKPAD_TOWARDS_PRESSES) > DRAGS_BEFORE_ENGAGING.press
+  : drags.press + drags.trackpad > DRAGS_BEFORE_ENGAGING.trackpad;
+let dragPause: number | undefined;
+const waitAfterDrag = () => {
+  clearTimeout(dragPause);
+  dragPause = window.setTimeout(() => { if (!cube.opening && !story.playing) setEngaged(true); }, DRAG_PAUSE);
+};
+// A new press or drag stops the wait; letting go starts it again, if it is running.
+svg.addEventListener('pointerdown', () => clearTimeout(dragPause));
+svg.addEventListener('spinstart', () => clearTimeout(dragPause));
+svg.addEventListener('pointerup', () => { if (dragged() && !engaged) waitAfterDrag(); });
+svg.addEventListener('spinend', (event) => {
+  if (engaged || cube.opening || story.playing || !(event instanceof CustomEvent)) return;
+  const kind = event.detail?.trackpad ? 'trackpad' : 'press';
+  if (event.detail?.moved) drags[kind]++;
+  if (tooMany(kind)) setEngaged(true);
+  else if (dragged()) waitAfterDrag();
 });
-svg.addEventListener('pointermove', (event) => {
-  if (!dragOrigin || engaged) return;
-  if (Math.hypot(event.clientX - dragOrigin[0], event.clientY - dragOrigin[1]) > 8) {
-    dragOrigin = null;
-    if (!cube.straining) setEngaged(true);
-  }
-});
-const clearDragOrigin = () => { dragOrigin = null; };
-svg.addEventListener('pointerup', clearDragOrigin);
-svg.addEventListener('pointercancel', clearDragOrigin);
-svg.addEventListener('wheel', () => { if (!cube.opening && !story.playing) setEngaged(true); }, { passive: true });
 window.addEventListener('keydown', (event) => {
   if (engaged || cube.opening || story.playing) return;
   if (event.metaKey || event.ctrlKey || event.altKey) return;
   if (event.target instanceof Element && event.target.closest('input, textarea, dialog')) return;
-  if (/^([rludfbmesxyzg]|Arrow(Left|Right|Up|Down))$/i.test(event.key)) setEngaged(true);
+  if (/^[rludfbmesxyzg]$/i.test(event.key)) setEngaged(true);
 });
 
 // ───── Cubelets highlight ─────
@@ -191,6 +212,8 @@ cube.addEventListener('opening', () => {
   story.stop();
   setCubelet(null, false);
   setEngaged(false);
+  drags.press = drags.trackpad = 0;
+  clearTimeout(dragPause);
   highlightShift('off');
   delete page.dataset.story;
   hold(true);
