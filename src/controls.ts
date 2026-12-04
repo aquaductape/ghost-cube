@@ -6,6 +6,7 @@
 //   x y z, arrow keys   turn the whole puzzle
 //   G                   shift the layers in or out of alignment
 
+import { Gesture } from '@use-gesture/vanilla';
 import type { GhostCube } from './cube';
 import type { Vec2, Vec3 } from './math';
 
@@ -17,123 +18,112 @@ const ROLLS: Record<string, Vec2> = {
   ArrowLeft: [1, -1], ArrowRight: [1, 1], ArrowUp: [0, -1], ArrowDown: [0, 1],
 };
 
-// A pointer that is down: what it grabbed and what its movement means.
-type Press = { id: number; start: Vec2; last: Vec2 } & (
-  | { mode: 'orbit' | 'twist' | 'idle' }
+// What a press grabbed and what its movement means. A press that a pinch
+// takes over is 'pinched' until the pinch ends, and if its finger is still
+// down after that it spins the puzzle.
+type Press = { start: Vec2 } & (
+  | { mode: 'orbit' | 'twist' | 'idle' | 'pinched' }
   | { mode: 'pending'; piece: number; point: Vec3 }
 );
 
+// How a pinch stood at its last step: its scale and angle (in degrees) as
+// the gesture library keeps them, and the point between the two fingers.
+type Pinch = { scale: number; angle: number; middle: Vec2 };
+
 export function attachControls(cube: GhostCube, svg: SVGSVGElement): void {
   let press: Press | null = null;
-  // Every finger or pointer that is down, where it is now; and while two are
-  // down together, how they stood last: how far apart, at what angle, and
-  // where between them.
-  const down = new Map<number, Vec2>();
-  let pinch: { ids: [number, number]; apart: number; angle: number; middle: Vec2 } | null = null;
 
-  // Pointer position relative to the middle of the drawing.
-  const local = (event: PointerEvent): Vec2 => {
+  // A position on the page relative to the middle of the drawing.
+  const local = ([x, y]: Vec2): Vec2 => {
     const box = svg.getBoundingClientRect();
-    return [event.clientX - box.left - box.width / 2, event.clientY - box.top - box.height / 2];
+    return [x - box.left - box.width / 2, y - box.top - box.height / 2];
   };
 
-  const measure = (ids: [number, number]) => {
-    const a = down.get(ids[0])!, b = down.get(ids[1])!;
-    return {
-      ids,
-      apart: Math.hypot(b[0] - a[0], b[1] - a[1]),
-      angle: Math.atan2(b[1] - a[1], b[0] - a[0]),
-      middle: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2] as Vec2,
-    };
-  };
-
-  svg.addEventListener('pointerdown', (event) => {
-    if (event.button) return;
-    if (cube.skipOpening()) return;   // a press during the opening only ends it
-    if (cube.celebrating) return;     // celebration plays uninterrupted
-    const at = local(event);
-
-    // A second finger: the two of them zoom, turn and spin the whole puzzle.
-    // Whatever the first was doing ends, a layer it was turning coming to rest.
-    if (press || pinch) {
-      if (pinch || event.pointerType !== 'touch' || !press || !down.has(press.id)) return;
-      svg.setPointerCapture(event.pointerId);
-      down.set(event.pointerId, at);
-      if (press.mode === 'twist') cube.endDrag();
-      pinch = measure([press.id, event.pointerId]);
-      press = null;
-      return;
-    }
-
-    svg.setPointerCapture(event.pointerId);
-    down.set(event.pointerId, at);
-    const target = event.target instanceof Element ? event.target.closest<SVGElement>('[data-p]') : null;
-    press = { id: event.pointerId, start: at, last: at, mode: 'orbit' };
-    if (target && !cube.busy) {
-      const piece = Number(target.dataset.p);
-      const point = cube.renderer.hitPoint(piece, Number(target.dataset.f), at[0], at[1]);
-      press = { ...press, mode: 'pending', piece, point };
-    }
-    svg.classList.add('grabbing');
-  });
-
-  svg.addEventListener('pointermove', (event) => {
-    if (!down.has(event.pointerId)) return;
-    const at = local(event);
-    down.set(event.pointerId, at);
-
-    if (pinch) {
-      const now = measure(pinch.ids);
-      if (pinch.apart > 0 && now.apart > 0) cube.zoomBy(now.apart / pinch.apart);
-      // The turn between the two, the short way round.
-      let turn = now.angle - pinch.angle;
-      if (turn > Math.PI) turn -= 2 * Math.PI;
-      if (turn < -Math.PI) turn += 2 * Math.PI;
-      cube.turnView(turn);
-      cube.orbit((now.middle[0] - pinch.middle[0]) * ORBIT_SPEED, (now.middle[1] - pinch.middle[1]) * ORBIT_SPEED);
-      pinch = now;
-      return;
-    }
-
-    if (!press || event.pointerId !== press.id) return;
-    const travel: Vec2 = [at[0] - press.start[0], at[1] - press.start[1]];
-    if (press.mode === 'pending') {
-      if (Math.hypot(...travel) > DRAG_THRESHOLD) {
-        const turning = cube.beginDrag(press.piece, press.point, travel);
-        press = { id: press.id, start: press.start, last: at, mode: turning ? 'twist' : 'idle' };
-      }
-    } else if (press.mode === 'twist') {
-      cube.moveDrag(travel);
-    } else if (press.mode === 'orbit') {
-      cube.orbit((at[0] - press.last[0]) * ORBIT_SPEED, (at[1] - press.last[1]) * ORBIT_SPEED);
-    }
-    press.last = at;
-  });
-
-  const release = (event: PointerEvent) => {
-    if (!down.delete(event.pointerId)) return;
-    if (pinch) {
-      // One of the two lifted: the one left spins the puzzle, from where it is.
-      const left = pinch.ids.find((id) => id !== event.pointerId);
-      pinch = null;
-      const at = left !== undefined ? down.get(left) : undefined;
-      if (left !== undefined && at) press = { id: left, start: at, last: at, mode: 'orbit' };
-      else svg.classList.remove('grabbing');
-      return;
-    }
-    if (!press || event.pointerId !== press.id) return;
-    if (press.mode === 'twist') cube.endDrag();
+  const release = () => {
     press = null;
     svg.classList.remove('grabbing');
   };
-  svg.addEventListener('pointerup', release);
-  svg.addEventListener('pointercancel', release);
 
-  svg.addEventListener('wheel', (event) => {
-    event.preventDefault();
-    if (cube.skipOpening()) return;
-    cube.zoomBy(Math.exp(-event.deltaY * 0.0012));
-  }, { passive: false });
+  // Touches go through touch events, not pointer events: the renderer moves
+  // polygons about in the drawing to keep them in painting order, and a
+  // pointer captured by a polygon that moves is let go of, which would end a
+  // pinch part way.
+  new Gesture(svg, {
+    onDrag: ({ first, last, xy, movement, delta, pinching, event }) => {
+      if (first) {
+        if (cube.skipOpening()) return;   // a press during the opening only ends it
+        if (cube.celebrating) return;     // celebration plays uninterrupted
+        const at = local(xy);
+        press = { start: at, mode: 'orbit' };
+        const target = event.target instanceof Element ? event.target.closest<SVGElement>('[data-p]') : null;
+        if (target && !cube.busy) {
+          const piece = Number(target.dataset.p);
+          const point = cube.renderer.hitPoint(piece, Number(target.dataset.f), at[0], at[1]);
+          press = { ...press, mode: 'pending', piece, point };
+        }
+        svg.classList.add('grabbing');
+        return;
+      }
+      if (!press) return;
+      if (last) {
+        if (press.mode === 'twist') cube.endDrag();
+        release();
+        return;
+      }
+      if (pinching || press.mode === 'pinched') return;
+      if (press.mode === 'pending') {
+        if (Math.hypot(...movement) > DRAG_THRESHOLD) {
+          press = { start: press.start, mode: cube.beginDrag(press.piece, press.point, movement) ? 'twist' : 'idle' };
+        }
+      } else if (press.mode === 'twist') {
+        cube.moveDrag(movement);
+      } else if (press.mode === 'orbit') {
+        cube.orbit(delta[0] * ORBIT_SPEED, delta[1] * ORBIT_SPEED);
+      }
+    },
+
+    // Two fingers zoom, turn and spin the whole puzzle; so does a trackpad
+    // pinch. Whatever the first finger was doing ends, a layer it was
+    // turning coming to rest.
+    onPinch: ({ first, last, offset: [scale, angle], lastOffset, origin, type, memo }) => {
+      const middle = local(origin);
+      let was = memo as Pinch | undefined;
+      if (first) {
+        if (cube.celebrating) return undefined;
+        if (type !== 'wheel') {
+          if (press?.mode === 'twist') cube.endDrag();
+          if (press) press = { start: press.start, mode: 'pinched' };
+        }
+        // Where it stood before this first step, which for the wheel has
+        // already moved it.
+        was = { scale: lastOffset[0], angle: lastOffset[1], middle };
+      }
+      if (!was) return undefined;
+      if (was.scale > 0 && scale > 0) cube.zoomBy(scale / was.scale);
+      if (type !== 'wheel') {
+        cube.turnView((angle - was.angle) * Math.PI / 180);
+        cube.orbit((middle[0] - was.middle[0]) * ORBIT_SPEED, (middle[1] - was.middle[1]) * ORBIT_SPEED);
+      }
+      // The finger left down, if it is the first one, spins the puzzle from
+      // where it is now.
+      if (last && press?.mode === 'pinched') press = { start: press.start, mode: 'orbit' };
+      return { scale, angle, middle } satisfies Pinch;
+    },
+
+    // A trackpad pinch comes as the wheel with Ctrl held, and is the pinch's.
+    // The call that ends a run of wheel events brings no movement of its
+    // own, only the last event over again.
+    onWheel: ({ event, last }) => {
+      if (last || event.ctrlKey) return;
+      event.preventDefault();
+      if (cube.skipOpening()) return;
+      cube.zoomBy(Math.exp(-event.deltaY * 0.0012));
+    },
+  }, {
+    eventOptions: { passive: false },
+    drag: { pointer: { touch: true, capture: false, keys: false } },
+    pinch: { pointer: { touch: true }, scaleBounds: { min: 1e-3, max: 1e3 } },
+  });
 
   window.addEventListener('keydown', (event) => {
     if (event.target instanceof Element && event.target.closest('input, textarea, dialog')) return;

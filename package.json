@@ -6,10 +6,15 @@
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "typecheck": "tsc"
+    "typecheck": "tsc",
+    "test:safari": "node tests/safari-input.mjs"
   },
   "devDependencies": {
+    "selenium-webdriver": "^4.54.0",
     "typescript": "^7.0.2",
     "vite": "^8.4.1"
+  },
+  "dependencies": {
+    "@use-gesture/vanilla": "^10.3.1"
   }
 }
