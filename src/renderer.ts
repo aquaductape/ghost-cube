@@ -9,8 +9,9 @@
 import { AXES, DEG, add, sub, scale, dot, cross, normalize, clamp, mat3 } from './math';
 import type { Mat3, Vec2, Vec3 } from './math';
 import { GHOST } from './geometry';
-import type { Bevel, Decal, Face, Tile } from './geometry';
+import type { Decal, Face, Tile } from './geometry';
 import type { Piece, Puzzle } from './puzzle';
+import { Covered } from './covered';
 
 const SVG = 'http://www.w3.org/2000/svg';
 const CAMERA = 13;                          // eye distance from the centre, in cubies
@@ -24,8 +25,10 @@ const NONE: Vec3 = [0, 0, 0];
 // A finish. Colours are functions of how brightly a face is lit, from 0 to 1.
 type Shade = (lit: number) => string;
 type Colour = readonly [number, number, number];
-// What a mirror finish sees in a given direction: x right, y up, z towards you.
-type Surroundings = (direction: Vec3) => Colour;
+// What a mirror finish sees in a given direction (x right, y up, z towards
+// you): its red, green and blue, each from 0 to 255, left in `into`. It is
+// asked some 3,000 times a frame, so it takes and gives plain numbers.
+type Surroundings = (right: number, up: number, back: number, into: Float64Array) => void;
 
 // Plastic pieces with stickers on them...
 interface Painted {
@@ -39,16 +42,21 @@ interface Plated {
 }
 type Theme = Painted | Plated;
 
-const shade = (hue: number, saturation: number, lightness: number): string =>
-  `hsl(${hue} ${saturation}% ${clamp(lightness, 0, 100).toFixed(1)}%)`;
-const mix = (a: Colour, b: Colour, t: number): Colour =>
-  [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+// A colour by its hue, how strong it is and how light, to a tenth of a percent.
+// The same few hundred are asked for hundreds of times a frame, so each is
+// written out once and kept, by its hue and strength and then its lightness.
+const SHADES = new Map<number, string[]>();
+function shade(hue: number, saturation: number, lightness: number): string {
+  const light = clamp(lightness, 0, 100);
+  let made = SHADES.get(hue * 1000 + saturation);
+  if (!made) SHADES.set(hue * 1000 + saturation, made = []);
+  return made[tenths(light)] ??= `hsl(${hue} ${saturation}% ${fixed(light)}%)`;
+}
 const smooth = (from: number, to: number, x: number): number => {
   const t = clamp((x - from) / (to - from), 0, 1);
   return t * t * (3 - 2 * t);
 };
-const reflect = (ray: Vec3, normal: Vec3): Vec3 => sub(ray, scale(normal, 2 * dot(ray, normal)));
-const rgb = ([r, g, b]: Colour): string => `rgb(${Math.round(r)} ${Math.round(g)} ${Math.round(b)})`;
+const rgb = (r: number, g: number, b: number): string => `rgb(${r} ${g} ${b})`;
 
 // A pale sticker: brightest facing the light, with a darker raised edge.
 function paleStickers(hue: number, saturation: number, darkest: number, range: number): Painted['stickers'] {
@@ -70,14 +78,6 @@ function blackPlastic(darkest: number): Pick<Painted, 'plastic' | 'groove'> {
   };
 }
 
-// A colour that changes with x through a list of [x, colour] stops.
-function ramp(stops: readonly (readonly [number, Colour])[], x: number): Colour {
-  const next = stops.findIndex(([at]) => at >= x);
-  if (next <= 0) return stops[next < 0 ? stops.length - 1 : 0][1];
-  const [from, a] = stops[next - 1], [to, b] = stops[next];
-  return mix(a, b, (x - from) / (to - from));
-}
-
 // A photographer's light tent as chrome would see it, by angle above the
 // horizon: a pale table underneath, the dark line where it ends, a bright
 // wall, and a warm ceiling. It is lit from the left, and the room behind the
@@ -96,9 +96,30 @@ const TENT: readonly (readonly [number, Colour])[] = [
   [78, [208, 190, 170]],
   [90, [160, 140, 120]],
 ];
-const studio: Surroundings = ([right, up, back]) => {
-  const tone = ramp(TENT, Math.asin(clamp(up, -1, 1)) / DEG);
-  return scale(tone, (1 - 0.17 * smooth(-0.2, 0.9, right)) * (1 - 0.3 * smooth(0.3, 1, back)));
+// The same, laid out flat to be read quickly: the angles, then the colours.
+const TENT_AT = Float64Array.from(TENT, ([at]) => at);
+const TENT_TONE = Float64Array.from(TENT.flatMap(([, tone]) => tone));
+const studio: Surroundings = (right, up, back, into) => {
+  const dim = (1 - 0.17 * smooth(-0.2, 0.9, right)) * (1 - 0.3 * smooth(0.3, 1, back));
+  // The tone changes with the angle through the tent's stops: find the first
+  // stop at or past it, and mix that with the one before.
+  const angle = Math.asin(clamp(up, -1, 1)) / DEG;
+  const last = TENT_AT.length - 1;
+  let next = 0;
+  while (next <= last && !(TENT_AT[next] >= angle)) next++;
+  if (next === 0 || next > last) {
+    // Below them all or above them all: the first stop's tone or the last's.
+    const tone = (next ? last : 0) * 3;
+    into[0] = TENT_TONE[tone] * dim;
+    into[1] = TENT_TONE[tone + 1] * dim;
+    into[2] = TENT_TONE[tone + 2] * dim;
+    return;
+  }
+  const a = (next - 1) * 3, b = next * 3;
+  const t = (angle - TENT_AT[next - 1]) / (TENT_AT[next] - TENT_AT[next - 1]);
+  into[0] = (TENT_TONE[a] + (TENT_TONE[b] - TENT_TONE[a]) * t) * dim;
+  into[1] = (TENT_TONE[a + 1] + (TENT_TONE[b + 1] - TENT_TONE[a + 1]) * t) * dim;
+  into[2] = (TENT_TONE[a + 2] + (TENT_TONE[b + 2] - TENT_TONE[a + 2]) * t) * dim;
 };
 
 export const THEMES = {
@@ -158,10 +179,14 @@ interface TileNode {
   top: SVGPolygonElement;
   mode: TileMode | 'mirror' | 'mirror-hidden' | '';   // the last two: drawn as a plated face's mirror
   fill: string;
-  rim: string;
-  gradient: SVGLinearGradientElement | null;   // made the first time it is a mirror
-  colours: string[];                           // ...the colour last written to each of its stops
-  ends: string[];                              // ...and where it was last written to run
+  // The colour last given to each of its edges. Only the one in view is kept
+  // up to date; the other is given its colour when it comes into view.
+  sideRim: string;
+  underRim: string;
+  // The corners of its top and its base in order across the screen, as they
+  // were when its edge was last drawn: they will be nearly so again.
+  across: Int32Array | null;
+  reflection: Reflection | null;   // made the first time it is a mirror
   // No plated piece is perfectly flat or perfectly seated, so as a mirror each
   // one leans a little its own way, and reflects a slightly different view.
   lean: Vec3;
@@ -182,12 +207,27 @@ interface DecalNode {
 
 interface BevelNode {
   polygon: SVGPolygonElement;
-  gradient: SVGLinearGradientElement | null;
+  reflection: Reflection | null;   // made the first time it is wide enough on screen to need one
   // What was last written, so as to write only what changes.
   shown: boolean;
   fill: string;
-  colours: string[];
-  ends: string[];
+  // For each of FILLET_STOPS across it: the cosine and the sine of how far
+  // the surface has turned from the face by there, and how much of the light
+  // still reaches it. They depend only on the kind of edge it is.
+  turns: Float64Array;
+}
+
+// A gradient that stands for what a plated surface reflects, and is redrawn
+// every frame the surface moves. With it is kept what was last written to it,
+// so as to write only what changes, and the handles to write it by: a stop's
+// colour goes in through its style and an end through its length, each of
+// which costs the browser less to take in than the attribute would.
+interface Reflection {
+  fill: string;                    // what to fill a shape with to use it
+  stops: CSSStyleDeclaration[];
+  ends: SVGLength[];               // x1, y1, x2, y2
+  colours: Int32Array;             // the colour of each stop, as 0xRRGGBB
+  at: Int32Array;                  // ...and each end, in tenths of a pixel
 }
 
 interface FaceNode {
@@ -210,10 +250,71 @@ interface PieceNode {
 // edge-on (the cosine of the angle), after which the piece itself hides it.
 const RIM_LIMIT = 0.45;
 const MIRROR_LEAN = 0.07;   // how far a mirror-finished face leans off true, in radians
+// Where the stops of a reflection are along it: across a fillet, and across a flat mirror.
 const FILLET_STOPS = [0, 0.25, 0.5, 0.78, 1] as const;
+const MIRROR_STOPS = [0, 0.5, 1] as const;
 
-const path = (points: readonly Vec2[]): string =>
-  points.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+// A coordinate as text, to a tenth of a pixel: what toFixed(1) gives, which is
+// asked for thousands of times a frame and is slow at it. Every coordinate on
+// a screen is one of a few thousand tenths, so their texts are kept:
+// TENTHS[n] is n tenths, and MINUS[n] the same below zero.
+const TENTHS: string[] = [], MINUS: string[] = [];
+
+// How many tenths `x`, which is not negative, comes to: rounded as toFixed(1)
+// rounds, to the nearest, and up from exactly half way.
+function tenths(x: number): number {
+  const scaled = x * 10;
+  const n = Math.round(scaled);
+  // Multiplying by ten rounds too, and can put a number that was just short
+  // of half way exactly on it. Where it has landed there, find which side ten
+  // times `x` really is: 8x and 2x are both exact, and the error made in
+  // adding two numbers can be had exactly.
+  if (n - scaled === 0.5) {
+    const a = x * 8, b = x * 2, rest = scaled - a;
+    if ((a - (scaled - rest)) + (b - rest) < 0) return n - 1;
+  }
+  return n;
+}
+
+function fixed(x: number): string {
+  const below = x < 0;
+  const n = tenths(below ? -x : x);
+  if (!(n < 1 << 16)) return x.toFixed(1);   // further than any screen reaches, or not a number
+  for (let i = TENTHS.length; i <= n; i++) {
+    const text = `${(i - i % 10) / 10}.${i % 10}`;
+    TENTHS.push(text);
+    MINUS.push(`-${text}`);
+  }
+  return below ? MINUS[n] : TENTHS[n];
+}
+
+// The same coordinate written as characters into `bytes` from `at` on. Returns
+// where the next thing goes.
+function put(bytes: Uint8Array, at: number, x: number): number {
+  const below = x < 0;
+  const n = tenths(below ? -x : x);
+  if (!(n < 100000)) {
+    // Further than any screen reaches, or not a number: as toFixed has it.
+    const text = x.toFixed(1);
+    for (let i = 0; i < text.length; i++) bytes[at++] = text.charCodeAt(i);
+    return at;
+  }
+  if (below) bytes[at++] = 45;   // -
+  // In whole numbers from here on, which divide far faster.
+  const whole = ((n | 0) / 10) | 0;
+  if (whole >= 1000) bytes[at++] = 48 + ((whole / 1000) | 0);
+  if (whole >= 100) bytes[at++] = 48 + ((whole / 100) | 0) % 10;
+  if (whole >= 10) bytes[at++] = 48 + ((whole / 10) | 0) % 10;
+  bytes[at++] = 48 + whole % 10;
+  bytes[at++] = 46;              // .
+  bytes[at++] = 48 + (n | 0) - whole * 10;
+  return at;
+}
+const ROOM = 52;   // more characters than a corner's two coordinates can come to, and what parts them
+const TEXT = new TextDecoder();
+
+// The two hexadecimal digits of each of a colour's three parts.
+const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
 
 // Convex hull of 2D points (monotone chain).
 function hull(points: readonly Vec2[]): Vec2[] {
@@ -238,17 +339,32 @@ function show(node: SVGElement, visible: boolean): void {
 
 const same = (a: readonly number[], b: readonly number[]): boolean => a.every((x, i) => x === b[i]);
 
-// Where a gradient runs from and to, written only where it has changed since
-// `written`, which keeps what was last written.
-const ENDS = ['x1', 'y1', 'x2', 'y2'] as const;
-function ends(gradient: SVGLinearGradientElement, written: string[], values: readonly number[]): void {
-  values.forEach((value, i) => {
-    const text = value.toFixed(1);
-    if (text !== written[i]) {
-      written[i] = text;
-      gradient.setAttribute(ENDS[i], text);
-    }
-  });
+// Run a reflection from one point on the screen to another, to a tenth of a pixel.
+function run(reflection: Reflection, x1: number, y1: number, x2: number, y2: number): void {
+  end(reflection, 0, x1);
+  end(reflection, 1, y1);
+  end(reflection, 2, x2);
+  end(reflection, 3, y2);
+}
+
+function end({ ends, at }: Reflection, i: number, value: number): void {
+  const n = value < 0 ? -tenths(-value) : tenths(value);
+  if (n !== at[i]) {
+    at[i] = n;
+    ends[i].value = n / 10;
+  }
+}
+
+// Give one stop of a reflection its colour, each part of it a whole number from 0 to 255.
+function tint({ stops, colours }: Reflection, i: number, r: number, g: number, b: number): void {
+  r = r > 0 ? Math.min(r, 255) : 0;
+  g = g > 0 ? Math.min(g, 255) : 0;
+  b = b > 0 ? Math.min(b, 255) : 0;
+  const colour = (r << 16) | (g << 8) | b;
+  if (colour !== colours[i]) {
+    colours[i] = colour;
+    stops[i].stopColor = `#${HEX[r]}${HEX[g]}${HEX[b]}`;
+  }
 }
 
 // The indices of the longest run of `values` that only rises (not necessarily
@@ -383,6 +499,33 @@ export class Renderer {
   // again: while a layer turns, that is every piece outside it.
   readonly #drawn: ({ world: Mat3; shift: Vec3 } | null)[];
   #drawnWith = '';
+  // Which inner faces are out of sight behind the pieces next to them, and
+  // for each piece, which of its faces were left out when it was last drawn.
+  readonly #covered: Covered;
+  readonly #left: Int32Array;
+  // Room to work in for a plated face: the corners of its mirror in view
+  // space, what each of them reflects, the corners of a bevel on the screen,
+  // and a colour.
+  readonly #at: Float64Array;
+  readonly #sees: Float64Array;
+  readonly #spot = new Float64Array(8);
+  readonly #tone = new Float64Array(3);
+  // ...and for a tile: the corners of its top and of its base on the screen,
+  // and the hull of them as it is built.
+  readonly #spots: Float64Array;
+  readonly #stack: Int32Array;
+  // The outlines of a frame. Every polygon that moves is given its points as
+  // text, hundreds of them a frame, and built up as strings that text cost
+  // more than working the points out. So they are written as characters into
+  // one stretch of memory, #ink, which is turned into text once, when the
+  // frame is done; each polygon in #pens is then handed its own part of it,
+  // which begins at its place in #marks.
+  #ink = new Uint8Array(1 << 16);
+  #inked = 0;
+  readonly #pens: SVGPolygonElement[] = [];
+  #marks = new Int32Array(1 << 10);
+  #penned = 0;
+  #first = true;
   #shade = -1;
   #contactShade = -1;
   // The transforms of the scene drawn last, for hit testing.
@@ -410,6 +553,15 @@ export class Renderer {
     this.#middles = this.#corners.map((corners) => scale(corners.reduce(add), 1 / corners.length));
     this.#solid = puzzle.pieces.map(() => 1);
     this.#drawn = puzzle.pieces.map(() => null);
+    this.#covered = new Covered(puzzle);
+    this.#left = new Int32Array(puzzle.pieces.length);
+    const most = Math.max(...puzzle.pieces.flatMap((piece) => piece.faces.map((face) => face.bevelled.top.length)));
+    this.#at = new Float64Array(most * 3);
+    this.#sees = new Float64Array(most * 3);
+    const around = Math.max(...puzzle.pieces.flatMap((piece) => piece.faces.flatMap((face) =>
+      [face.plate, face.sticker].map((tile) => (tile ? tile.top.length + tile.base.length : 0)))));
+    this.#spots = new Float64Array(around * 2);
+    this.#stack = new Int32Array(around);
     // Smooth Gaussian-like radial falloff shared by both shadow layers: zero blur filter cost.
     const shadowGrad = el('radialGradient', { id: 'shadow-fill' });
     for (const [offset, opacity] of [[0, 1], [0.25, 0.78], [0.5, 0.42], [0.75, 0.13], [1, 0]]) {
@@ -432,7 +584,7 @@ export class Renderer {
         const along = normalize(sub(verts[1], verts[0])), across = cross(normal, along);
         const turn = ((p * 7 + f * 13) % 17) / 17 * Math.PI * 2;
         const lean = scale(add(scale(along, Math.cos(turn)), scale(across, Math.sin(turn))), MIRROR_LEAN);
-        return { under: part('rim', f), side: part('rim', f), top: part(name, f), mode: '', fill: '', rim: '', gradient: null, colours: [], ends: [], lean };
+        return { under: part('rim', f), side: part('rim', f), top: part(name, f), mode: '', fill: '', sideRim: '', underRim: '', across: null, reflection: null, lean };
       };
       const faces = piece.faces.map((face, f): FaceNode => ({
         body: part('body', f),
@@ -440,7 +592,16 @@ export class Renderer {
         fill: '',
         plate: face.plate && tile('plate', f),
         sticker: face.sticker && tile('sticker', f),
-        bevels: (face.bevelled?.bevels ?? []).map((): BevelNode => ({ polygon: part('bevel', f), gradient: null, shown: true, fill: '', colours: [], ends: [] })),
+        bevels: (face.bevelled?.bevels ?? []).map(({ cut }): BevelNode => {
+          // Across a fillet the surface turns from the face's own way to 45° off
+          // it on a shell edge, where the next face carries on to 90°, or to 82°
+          // on a cut edge, plunging into the narrow seam between pieces, where
+          // less and less of the light reaches it.
+          const sweep = (45 + 37 * cut) * DEG;
+          const turns = FILLET_STOPS.flatMap((t) =>
+            [Math.cos(sweep * t), Math.sin(sweep * t), 1 - cut * 0.68 * smooth(0.50, 1, t)]);
+          return { polygon: part('bevel', f), reflection: null, shown: true, fill: '', turns: Float64Array.from(turns) };
+        }),
         decal: face.decal && decalNode(face.decal, this.#gradients),
         decalShown: null,
       }));
@@ -513,7 +674,8 @@ export class Renderer {
 
     // Staged pieces are each spread their own distance; order them as for the average of it.
     const apart = staged ? staged.reduce((sum, part) => sum + part.spread, 0) / staged.length : explode;
-    this.#reorder(this.#paintOrder(axis, layerRot, mat3.apply(mat3.transpose(toView), EYE), apart));
+    const eye = mat3.apply(mat3.transpose(toView), EYE);
+    this.#reorder(this.#paintOrder(axis, layerRot, eye, apart));
 
     // Project visible piece corners onto a horizontal floor plane so two clean
     // radial-gradient ellipses (wide ambient + proximity-weighted contact core)
@@ -525,6 +687,12 @@ export class Renderer {
     let minH = Infinity;
 
     const theme: Theme = THEMES[this.#theme];
+    // Sitting together as they do in the mechanism, the pieces hide most of
+    // each other's inner faces, and a painted finish leaves those out. A
+    // plated one cannot: its pieces are not outlined, and it is the edges of
+    // their inner faces that close the hairline seams between them.
+    const covered = 'mirror' in theme || staged || offset || explode ? null : this.#covered.find(axis, angles, eye);
+    this.#inked = this.#penned = 0;
     const drawnWith = `${this.#theme} ${this.focal} ${this.showLogos}`;
     if (drawnWith !== this.#drawnWith) {
       this.#drawnWith = drawnWith;
@@ -552,42 +720,26 @@ export class Renderer {
           shadowSamples.push({ x: px, y: py, h, w: solid });
         }
       }
+      // Nothing to draw if it is where it was, with the same faces out of sight.
+      const left = covered ? covered[p] : 0;
       const drawn = this.#drawn[p];
-      if (drawn && same(drawn.world, world) && same(drawn.shift, shift)) return;
+      if (drawn && left === this.#left[p] && same(drawn.world, world) && same(drawn.shift, shift)) return;
       this.#drawn[p] = { world, shift };
+      this.#left[p] = left;
 
-      const screen: Projector = (v) => this.project(add(mat3.apply(world, v), shift));
       piece.faces.forEach((face, f) => {
         const node = this.#nodes[p].faces[f];
-        const normal = mat3.apply(world, face.normal);
-        const anchor = add(mat3.apply(world, face.verts[0]), shift);
-        const facing = dot(normal, normalize(sub(EYE, anchor)));   // > 0: turned towards the eye
-        const lit = Math.max(0, dot(normal, LIGHT));
-
-        const shown = facing > 1e-6;
-        if (shown !== node.shown) {
-          node.shown = shown;
-          node.body.style.display = shown ? '' : 'none';
+        if (left >> f & 1) {
+          this.#leaveOut(node);
+          return;
         }
-        if (shown) node.body.setAttribute('points', path(face.verts.map(screen)));
-
         // Is the surface that carries any printed mark in view?
-        let marked = false;
+        let marked: boolean;
         if ('mirror' in theme) {
-          this.#drawPlated(node, face, world, shift, normal, shown, theme.mirror);
+          marked = this.#drawPlated(node, face, world, shift, theme.mirror);
           if (node.sticker) this.#hideTile(node.sticker);
-          marked = shown;
         } else {
-          // The face itself only shows down in the grooves around its plate.
-          const groove = theme.groove(lit);
-          if (shown && groove !== node.fill) this.#paintBody(node, groove);
-          if (node.plate && face.plate) {
-            this.#drawTile(node.plate, face.plate, face.shell < 0, facing, theme.plastic.top(lit), theme.plastic.edge(lit), screen);
-          }
-          if (node.sticker && face.sticker) {
-            marked = this.#drawTile(node.sticker, face.sticker, false, facing,
-              theme.stickers.top(lit), theme.stickers.edge(lit), screen) === 'front';
-          }
+          marked = this.#drawPainted(node, face, world, shift, theme);
         }
         if (node.decal && face.decal) {
           const showDecal = marked && this.showLogos;
@@ -595,10 +747,16 @@ export class Renderer {
             node.decalShown = showDecal;
             node.decal.group.style.display = showDecal ? '' : 'none';
           }
-          if (showDecal) this.#layDecal(node.decal, face.decal, 'mirror' in theme, world, lit, screen);
+          if (showDecal) {
+            const lit = Math.max(0, dot(mat3.apply(world, face.normal), LIGHT));
+            const screen: Projector = (v) => this.project(add(mat3.apply(world, v), shift));
+            this.#layDecal(node.decal, face.decal, 'mirror' in theme, world, lit, screen);
+          }
         }
       });
     });
+
+    this.#write();
 
     const meanSolid = solidSum / pieces.length;
     const shade = clamp(shadow * (0.45 + 0.55 * meanSolid) / (1 + apart * 0.65), 0, 1);
@@ -690,11 +848,63 @@ export class Renderer {
     }
   }
 
+  // A painted face: the face itself, which only shows down in the grooves
+  // around its plate, then the plastic plate, then the sticker on that.
+  // Returns whether the sticker, which carries any printed mark, is in view.
+  //
+  // Like a plated face it is written out in plain numbers, with nothing made
+  // to be thrown away: while the whole puzzle turns, every face is drawn every
+  // frame, and on a slow phone that has to fit in a few milliseconds.
+  #drawPainted(node: FaceNode, face: Face, world: Mat3, shift: Vec3, theme: Painted): boolean {
+    const m0 = world[0], m1 = world[1], m2 = world[2];
+    const m3 = world[3], m4 = world[4], m5 = world[5];
+    const m6 = world[6], m7 = world[7], m8 = world[8];
+    const sx = shift[0], sy = shift[1], sz = shift[2];
+    const { normal, verts } = face;
+    const nx = m0 * normal[0] + m1 * normal[1] + m2 * normal[2];
+    const ny = m3 * normal[0] + m4 * normal[1] + m5 * normal[2];
+    const nz = m6 * normal[0] + m7 * normal[1] + m8 * normal[2];
+
+    // How far it is turned towards the eye, as its first corner sees it (more
+    // than 0: in view), and how brightly it is lit.
+    const first = verts[0];
+    const ex = 0 - (m0 * first[0] + m1 * first[1] + m2 * first[2] + sx);
+    const ey = 0 - (m3 * first[0] + m4 * first[1] + m5 * first[2] + sy);
+    const ez = CAMERA - (m6 * first[0] + m7 * first[1] + m8 * first[2] + sz);
+    const away = 1 / (Math.hypot(ex, ey, ez) || 1);
+    const facing = nx * (ex * away) + ny * (ey * away) + nz * (ez * away);
+    const lit = Math.max(0, nx * LIGHT[0] + ny * LIGHT[1] + nz * LIGHT[2]);
+
+    const shown = facing > 1e-6;
+    if (shown !== node.shown) {
+      node.shown = shown;
+      node.body.style.display = shown ? '' : 'none';
+    }
+    if (shown) {
+      const focal = this.focal;
+      this.#outline(node.body, verts.length);
+      for (let i = 0; i < verts.length; i++) {
+        const v = verts[i];
+        const s = focal / (CAMERA - (m6 * v[0] + m7 * v[1] + m8 * v[2] + sz));
+        this.#point((m0 * v[0] + m1 * v[1] + m2 * v[2] + sx) * s, -(m3 * v[0] + m4 * v[1] + m5 * v[2] + sy) * s);
+      }
+      const groove = theme.groove(lit);
+      if (groove !== node.fill) this.#paintBody(node, groove);
+    }
+
+    if (node.plate && face.plate) {
+      this.#drawTile(node.plate, face.plate, face.shell < 0, facing, lit, theme.plastic, world, shift);
+    }
+    return !!node.sticker && !!face.sticker
+      && this.#drawTile(node.sticker, face.sticker, false, facing, lit, theme.stickers, world, shift) === 'front';
+  }
+
   // A tile is a thin raised slab. Facing you, it is its top plus whatever
   // shows of its edge; just past edge-on, the edge still peeks over the
   // piece. A `flat` tile has no height, so it is only ever its top.
   #drawTile(
-    node: TileNode, tile: Tile, flat: boolean, facing: number, fill: string, rim: string, screen: Projector,
+    node: TileNode, tile: Tile, flat: boolean, facing: number, lit: number, shades: { top: Shade; edge: Shade },
+    world: Mat3, shift: Vec3,
   ): TileMode {
     const mode: TileMode = facing > 1e-6 ? 'front' : !flat && facing > -RIM_LIMIT ? 'back' : 'hidden';
     if (mode !== node.mode) {
@@ -705,22 +915,133 @@ export class Renderer {
     }
     if (mode === 'hidden') return mode;
 
-    if (mode === 'front' && fill !== node.fill) {
-      node.fill = fill;
-      node.top.setAttribute('fill', fill);
+    const m0 = world[0], m1 = world[1], m2 = world[2];
+    const m3 = world[3], m4 = world[4], m5 = world[5];
+    const m6 = world[6], m7 = world[7], m8 = world[8];
+    const sx = shift[0], sy = shift[1], sz = shift[2];
+    const focal = this.focal, spots = this.#spots;
+
+    // Its top: where its corners land, and its outline if it is in view.
+    const { top, base } = tile;
+    if (mode === 'front') this.#outline(node.top, top.length);
+    for (let i = 0, j = 0; i < top.length; i++, j += 2) {
+      const v = top[i];
+      const s = focal / (CAMERA - (m6 * v[0] + m7 * v[1] + m8 * v[2] + sz));
+      spots[j] = (m0 * v[0] + m1 * v[1] + m2 * v[2] + sx) * s;
+      spots[j + 1] = -(m3 * v[0] + m4 * v[1] + m5 * v[2] + sy) * s;
+      if (mode === 'front') this.#point(spots[j], spots[j + 1]);
     }
-    if (rim !== node.rim) {
-      node.rim = rim;
-      node.side.setAttribute('fill', rim);
+    if (mode === 'front') {
+      const fill = shades.top(lit);
+      if (fill !== node.fill) {
+        node.fill = fill;
+        node.top.setAttribute('fill', fill);
+      }
+    }
+    if (flat) return mode;
+
+    // Its edge, on whichever of its two polygons is in view: seen from in
+    // front or from behind, the slab's silhouette is the hull of its top and
+    // bottom outlines.
+    const rim = shades.edge(lit);
+    if (mode === 'front') {
+      if (rim !== node.sideRim) {
+        node.sideRim = rim;
+        node.side.setAttribute('fill', rim);
+      }
+    } else if (rim !== node.underRim) {
+      node.underRim = rim;
       node.under.setAttribute('fill', rim);
     }
-    const top = tile.top.map(screen);
-    if (mode === 'front') node.top.setAttribute('points', path(top));
-    if (flat) return mode;
-    // The slab's silhouette is the hull of its top and bottom outlines.
-    const outline = path(hull([...top, ...tile.base.map(screen)]));
-    (mode === 'front' ? node.side : node.under).setAttribute('points', outline);
+    for (let i = 0, j = top.length * 2; i < base.length; i++, j += 2) {
+      const v = base[i];
+      const s = focal / (CAMERA - (m6 * v[0] + m7 * v[1] + m8 * v[2] + sz));
+      spots[j] = (m0 * v[0] + m1 * v[1] + m2 * v[2] + sx) * s;
+      spots[j + 1] = -(m3 * v[0] + m4 * v[1] + m5 * v[2] + sy) * s;
+    }
+    this.#hull(mode === 'front' ? node.side : node.under, node, top.length + base.length);
     return mode;
+  }
+
+  // Give `polygon` the convex hull of the first `count` points in #spots.
+  // It is `hull` above, step for step, on numbers where they lie instead of
+  // on lists made for the purpose: a frame asks for some sixty.
+  #hull(polygon: SVGPolygonElement, tile: TileNode, count: number): void {
+    const spots = this.#spots, stack = this.#stack;
+    // In order of x, then of y. They start in the order they were last in,
+    // which is nearly right, and each is slid into its place among those
+    // before it. (Points that are equal may change places. They are the same
+    // point, so the hull comes out the same.)
+    let order = tile.across;
+    if (order?.length !== count) order = tile.across = Int32Array.from({ length: count }, (_, i) => i);
+    for (let i = 1; i < count; i++) {
+      const moving = order[i], x = spots[moving * 2], y = spots[moving * 2 + 1];
+      let at = i;
+      for (; at > 0; at--) {
+        const before = order[at - 1] * 2;
+        if (!(spots[before] > x || (spots[before] === x && spots[before + 1] > y))) break;
+        order[at] = order[at - 1];
+      }
+      order[at] = moving;
+    }
+    // One chain along the bottom and one back along the top, each dropping
+    // any point that does not turn the right way, and each without its last
+    // point, which is the other's first.
+    this.#outline(polygon, count);
+    for (let back = 0; back < 2; back++) {
+      let size = 0;
+      for (let k = 0; k < count; k++) {
+        const p = order[back ? count - 1 - k : k] * 2;
+        const px = spots[p], py = spots[p + 1];
+        while (size > 1) {
+          const o = stack[size - 2], a = stack[size - 1];
+          if (!((spots[a] - spots[o]) * (py - spots[o + 1]) - (spots[a + 1] - spots[o + 1]) * (px - spots[o]) <= 0)) break;
+          size--;
+        }
+        stack[size++] = p;
+      }
+      for (let k = 0; k < size - 1; k++) this.#point(spots[stack[k]], spots[stack[k] + 1]);
+    }
+  }
+
+  // Begin the outline of `polygon`, which has at most `corners` corners.
+  // Each call to #point after it gives the next of them.
+  #outline(polygon: SVGPolygonElement, corners: number): void {
+    if (this.#inked + corners * ROOM > this.#ink.length) {
+      const more = new Uint8Array((this.#inked + corners * ROOM) * 2);
+      more.set(this.#ink);
+      this.#ink = more;
+    }
+    if (this.#penned === this.#marks.length) {
+      const more = new Int32Array(this.#penned * 2);
+      more.set(this.#marks);
+      this.#marks = more;
+    }
+    this.#pens[this.#penned] = polygon;
+    this.#marks[this.#penned++] = this.#inked;
+    this.#first = true;
+  }
+
+  #point(x: number, y: number): void {
+    const ink = this.#ink;
+    let at = this.#inked;
+    if (this.#first) this.#first = false;
+    else ink[at++] = 32;   // a space
+    at = put(ink, at, x);
+    ink[at++] = 44;        // a comma
+    this.#inked = put(ink, at, y);
+  }
+
+  // Hand every polygon outlined this frame its points.
+  #write(): void {
+    const count = this.#penned;
+    if (!count) return;
+    const text = TEXT.decode(this.#ink.subarray(0, this.#inked));
+    const pens = this.#pens, marks = this.#marks;
+    for (let i = 0; i < count; i++) {
+      pens[i].setAttribute('points', text.substring(marks[i], i + 1 < count ? marks[i + 1] : this.#inked));
+    }
+    this.#inked = this.#penned = 0;
   }
 
   // Send a subtle silhouette echo outwards from behind the puzzle: two faint,
@@ -754,23 +1075,80 @@ export class Renderer {
   // A plated face: its flat top as a mirror with rounded corners, and curved
   // chrome fillets wrapping every edge and corner. Along a cut, the recessed
   // face underneath shows darkly in the narrow seam and rounded corner crevices.
-  #drawPlated(
-    node: FaceNode, face: Face, world: Mat3, shift: Vec3, normal: Vec3, shown: boolean, look: Surroundings,
-  ): void {
-    const place = (v: Vec3) => add(mat3.apply(world, v), shift);
-    const colourAt = (corners: readonly Vec3[], facing: Vec3) =>
-      look(reflect(normalize(sub(scale(corners.reduce(add), 1 / corners.length), EYE)), facing));
+  // Returns whether the face is turned towards the eye.
+  //
+  // While the whole puzzle turns, this places some 7,000 points and works out
+  // some 3,000 reflections every frame. So it is written out in plain numbers,
+  // with nothing made to be thrown away: done with a new vector at every step,
+  // it took several times as long. `world` and `shift` take the piece's own
+  // coordinates to view space; a point there lands on the screen at its x and
+  // minus its y, each times `focal / (CAMERA - z)`.
+  #drawPlated(node: FaceNode, face: Face, world: Mat3, shift: Vec3, look: Surroundings): boolean {
+    const m0 = world[0], m1 = world[1], m2 = world[2];
+    const m3 = world[3], m4 = world[4], m5 = world[5];
+    const m6 = world[6], m7 = world[7], m8 = world[8];
+    const sx = shift[0], sy = shift[1], sz = shift[2];
+    const focal = this.focal, at = this.#at, sees = this.#sees, spot = this.#spot, tone = this.#tone;
+
+    // The way the face points, and the way it does as a mirror: leaning a
+    // little, as its plate does.
+    const { normal, verts, bevelled: { top, bevels } } = face;
+    const nx = m0 * normal[0] + m1 * normal[1] + m2 * normal[2];
+    const ny = m3 * normal[0] + m4 * normal[1] + m5 * normal[2];
+    const nz = m6 * normal[0] + m7 * normal[1] + m8 * normal[2];
     const plate = node.plate;
-    const lean = plate ? mat3.apply(world, plate.lean) : NONE;
-    const tilted = normalize(add(normal, lean));
-    const shape = face.bevelled;
-    const hasBevels = shape.bevels.length > 0;
-    if (shown) {
-      const raw = colourAt(face.verts.map(place), tilted);
-      const tone = rgb(hasBevels ? scale(raw, 0.16) : raw);
-      if (tone !== node.fill) this.#paintBody(node, tone, hasBevels ? 'none' : tone);
+    let lx = 0, ly = 0, lz = 0;
+    if (plate) {
+      const { lean } = plate;
+      lx = m0 * lean[0] + m1 * lean[1] + m2 * lean[2];
+      ly = m3 * lean[0] + m4 * lean[1] + m5 * lean[2];
+      lz = m6 * lean[0] + m7 * lean[1] + m8 * lean[2];
     }
-    if (!shape) return;
+    let tx = nx + lx, ty = ny + ly, tz = nz + lz;
+    const tilt = 1 / (Math.hypot(tx, ty, tz) || 1);
+    tx *= tilt; ty *= tilt; tz *= tilt;
+
+    // It is in view if it is turned towards the eye, as its first corner sees it.
+    const first = verts[0];
+    const ex = 0 - (m0 * first[0] + m1 * first[1] + m2 * first[2] + sx);
+    const ey = 0 - (m3 * first[0] + m4 * first[1] + m5 * first[2] + sy);
+    const ez = CAMERA - (m6 * first[0] + m7 * first[1] + m8 * first[2] + sz);
+    const away = 1 / (Math.hypot(ex, ey, ez) || 1);
+    const shown = nx * (ex * away) + ny * (ey * away) + nz * (ez * away) > 1e-6;
+    if (shown !== node.shown) {
+      node.shown = shown;
+      node.body.style.display = shown ? '' : 'none';
+    }
+
+    if (shown) {
+      // The face itself, down between its bevels: its outline, and in one
+      // colour what its middle reflects, darkened where bevels stand over it.
+      let cx = 0, cy = 0, cz = 0;
+      this.#outline(node.body, verts.length);
+      for (let i = 0; i < verts.length; i++) {
+        const v = verts[i];
+        const x = m0 * v[0] + m1 * v[1] + m2 * v[2] + sx;
+        const y = m3 * v[0] + m4 * v[1] + m5 * v[2] + sy;
+        const z = m6 * v[0] + m7 * v[1] + m8 * v[2] + sz;
+        if (i) {
+          cx += x; cy += y; cz += z;
+        } else {
+          cx = x; cy = y; cz = z;
+        }
+        const s = focal / (CAMERA - z);
+        this.#point(x * s, -y * s);
+      }
+      const share = 1 / verts.length;
+      let rx = cx * share, ry = cy * share, rz = cz * share - CAMERA;
+      const far = 1 / (Math.hypot(rx, ry, rz) || 1);
+      rx *= far; ry *= far; rz *= far;
+      const twice = 2 * (rx * tx + ry * ty + rz * tz);
+      look(rx - tx * twice, ry - ty * twice, rz - tz * twice, tone);
+      const edged = bevels.length > 0, dim = edged ? 0.16 : 1;
+      const fill = rgb(Math.round(tone[0] * dim), Math.round(tone[1] * dim), Math.round(tone[2] * dim));
+      if (fill !== node.fill) this.#paintBody(node, fill, edged ? 'none' : fill);
+    }
+
     if (plate) {
       // Only its top, as a mirror. (These are set here, not by #drawTile.)
       const mode = shown ? 'mirror' : 'mirror-hidden';
@@ -781,98 +1159,178 @@ export class Renderer {
         show(plate.top, shown);
       }
       if (shown) {
-        const corners = shape.top.map(place);
-        const fill = this.#mirror(plate, corners, tilted, look);
-        if (fill !== plate.fill) {
-          plate.fill = fill;
-          plate.top.setAttribute('fill', fill);
+        // A flat mirror shows a slightly different direction at each point. So
+        // find the corners that see lowest and highest, and run a gradient
+        // from the one to the other, through what the middle sees.
+        const reflection = plate.reflection ??= this.#reflection('mirror', MIRROR_STOPS);
+        let low = 0, high = 0;
+        this.#outline(plate.top, top.length);
+        for (let i = 0, j = 0; i < top.length; i++, j += 3) {
+          const v = top[i];
+          const x = m0 * v[0] + m1 * v[1] + m2 * v[2] + sx;
+          const y = m3 * v[0] + m4 * v[1] + m5 * v[2] + sy;
+          const z = m6 * v[0] + m7 * v[1] + m8 * v[2] + sz;
+          at[j] = x; at[j + 1] = y; at[j + 2] = z;
+          // What it sees: the ray from the eye, turned back by the mirror.
+          const depth = z - CAMERA;
+          const far = 1 / (Math.hypot(x, y, depth) || 1);
+          const dx = x * far, dy = y * far, dz = depth * far;
+          const twice = 2 * (dx * tx + dy * ty + dz * tz);
+          sees[j] = dx - tx * twice; sees[j + 1] = dy - ty * twice; sees[j + 2] = dz - tz * twice;
+          if (sees[j + 1] < sees[low * 3 + 1]) low = i;
+          if (sees[j + 1] > sees[high * 3 + 1]) high = i;
+          const s = focal / (CAMERA - z);
+          this.#point(x * s, -y * s);
         }
-        plate.top.setAttribute('points', path(corners.map((p) => this.project(p))));
+        const l = low * 3, h = high * 3;
+        const sl = focal / (CAMERA - at[l + 2]), sh = focal / (CAMERA - at[h + 2]);
+        run(reflection, at[l] * sl, -at[l + 1] * sl, at[h] * sh, -at[h + 1] * sh);
+        look(sees[l], sees[l + 1], sees[l + 2], tone);
+        tint(reflection, 0, Math.round(tone[0]), Math.round(tone[1]), Math.round(tone[2]));
+        let mx = (at[l] + at[h]) * 0.5, my = (at[l + 1] + at[h + 1]) * 0.5, mz = (at[l + 2] + at[h + 2]) * 0.5 - CAMERA;
+        const far = 1 / (Math.hypot(mx, my, mz) || 1);
+        mx *= far; my *= far; mz *= far;
+        const twice = 2 * (mx * tx + my * ty + mz * tz);
+        look(mx - tx * twice, my - ty * twice, mz - tz * twice, tone);
+        tint(reflection, 1, Math.round(tone[0]), Math.round(tone[1]), Math.round(tone[2]));
+        look(sees[h], sees[h + 1], sees[h + 2], tone);
+        tint(reflection, 2, Math.round(tone[0]), Math.round(tone[1]), Math.round(tone[2]));
+        if (reflection.fill !== plate.fill) {
+          plate.fill = reflection.fill;
+          plate.top.setAttribute('fill', reflection.fill);
+        }
       }
     }
-    shape.bevels.forEach((bevel, k) => {
-      const bnode = node.bevels[k];
-      const slope = normalize(add(mat3.apply(world, bevel.normal), lean));
-      const first = place(bevel.quad[0]);
-      const visible = dot(slope, sub(EYE, first)) > 1e-6;
+
+    // The fillets: a curved chrome gradient across each rounded edge and
+    // corner. A fillet of a face that is turned away can still be in view.
+    for (let k = 0; k < bevels.length; k++) {
+      const bevel = bevels[k], bnode = node.bevels[k];
+      const { quad, brow, foot, outward } = bevel;
+      // It is in view if its slope, leaning as the face does, is turned
+      // towards the eye, as its first corner sees it.
+      const slope = bevel.normal;
+      let px = m0 * slope[0] + m1 * slope[1] + m2 * slope[2] + lx;
+      let py = m3 * slope[0] + m4 * slope[1] + m5 * slope[2] + ly;
+      let pz = m6 * slope[0] + m7 * slope[1] + m8 * slope[2] + lz;
+      const steep = 1 / (Math.hypot(px, py, pz) || 1);
+      px *= steep; py *= steep; pz *= steep;
+      const q = quad[0];
+      const fx = m0 * q[0] + m1 * q[1] + m2 * q[2] + sx;
+      const fy = m3 * q[0] + m4 * q[1] + m5 * q[2] + sy;
+      const fz = m6 * q[0] + m7 * q[1] + m8 * q[2] + sz;
+      const visible = px * (0 - fx) + py * (0 - fy) + pz * (CAMERA - fz) > 1e-6;
       if (visible !== bnode.shown) {
         bnode.shown = visible;
         show(bnode.polygon, visible);
       }
-      if (!visible) return;
-      const screenCorners = bevel.quad.map((v, i) => this.project(i ? place(v) : first));
-      const mid = scale(add(place(bevel.brow), place(bevel.foot)), 0.5);
-      const outward = mat3.apply(world, bevel.outward);
-      const fill = this.#fillet(bnode, screenCorners, mid, tilted, outward, bevel, look);
+      if (!visible) continue;
+
+      // Its corners on the screen: [f0, f1, b1, b0], f along its foot and b
+      // back along its crown, or [f0, b1, b0] at a sharp corner of the shell.
+      const corners = quad.length;
+      this.#outline(bnode.polygon, corners);
+      for (let i = 0, j = 0; i < corners; i++, j += 2) {
+        let x = fx, y = fy, z = fz;
+        if (i) {
+          const v = quad[i];
+          x = m0 * v[0] + m1 * v[1] + m2 * v[2] + sx;
+          y = m3 * v[0] + m4 * v[1] + m5 * v[2] + sy;
+          z = m6 * v[0] + m7 * v[1] + m8 * v[2] + sz;
+        }
+        const s = focal / (CAMERA - z);
+        spot[j] = x * s;
+        spot[j + 1] = -y * s;
+        this.#point(spot[j], spot[j + 1]);
+      }
+      // The gradient runs from the middle of the crown's edge, square to that
+      // edge as it lies on the screen, as far as the middle of the foot: so
+      // that its bands run strictly along the edge at any viewing angle.
+      const b0 = (corners - 1) * 2, b1 = (corners - 2) * 2, f1 = corners === 4 ? 2 : 0;
+      const bx = (spot[b0] + spot[b1]) / 2, by = (spot[b0 + 1] + spot[b1 + 1]) / 2;
+      const hx = (spot[0] + spot[f1]) / 2, hy = (spot[1] + spot[f1 + 1]) / 2;
+      const ax = spot[b1] - spot[b0], ay = spot[b1 + 1] - spot[b0 + 1], along = Math.hypot(ax, ay);
+      let gx = hx - bx, gy = hy - by;
+      if (along > 0.2) {
+        const ux = -ay / along, uy = ax / along;
+        const span = (hx - bx) * ux + (hy - by) * uy;
+        gx = ux * span;
+        gy = uy * span;
+      }
+
+      // The ray from the eye to its middle, and the way out from the face.
+      let rx = ((m0 * brow[0] + m1 * brow[1] + m2 * brow[2] + sx) + (m0 * foot[0] + m1 * foot[1] + m2 * foot[2] + sx)) * 0.5;
+      let ry = ((m3 * brow[0] + m4 * brow[1] + m5 * brow[2] + sy) + (m3 * foot[0] + m4 * foot[1] + m5 * foot[2] + sy)) * 0.5;
+      let rz = ((m6 * brow[0] + m7 * brow[1] + m8 * brow[2] + sz) + (m6 * foot[0] + m7 * foot[1] + m8 * foot[2] + sz)) * 0.5 - CAMERA;
+      const far = 1 / (Math.hypot(rx, ry, rz) || 1);
+      rx *= far; ry *= far; rz *= far;
+      const ox = m0 * outward[0] + m1 * outward[1] + m2 * outward[2];
+      const oy = m3 * outward[0] + m4 * outward[1] + m5 * outward[2];
+      const oz = m6 * outward[0] + m7 * outward[1] + m8 * outward[2];
+
+      let fill: string;
+      if (Math.hypot(gx, gy) < 0.2) {
+        // Too narrow on the screen for a gradient: the one colour of half way across it.
+        let wx = tx + ox, wy = ty + oy, wz = tz + oz;
+        const size = 1 / (Math.hypot(wx, wy, wz) || 1);
+        wx *= size; wy *= size; wz *= size;
+        const twice = 2 * (rx * wx + ry * wy + rz * wz);
+        look(rx - wx * twice, ry - wy * twice, rz - wz * twice, tone);
+        const light = 1 - bevel.cut * 0.25;
+        fill = rgb(Math.round(tone[0] * light), Math.round(tone[1] * light), Math.round(tone[2] * light));
+      } else {
+        // What it reflects at each stop across it, as the surface turns from
+        // the face's way towards the way out.
+        const reflection = bnode.reflection ??= this.#reflection('fillet', FILLET_STOPS);
+        run(reflection, bx, by, bx + gx, by + gy);
+        const { turns } = bnode;
+        for (let i = 0, j = 0; i < FILLET_STOPS.length; i++, j += 3) {
+          const cos = turns[j], sin = turns[j + 1], light = turns[j + 2];
+          let wx = tx * cos + ox * sin, wy = ty * cos + oy * sin, wz = tz * cos + oz * sin;
+          const size = 1 / (Math.hypot(wx, wy, wz) || 1);
+          wx *= size; wy *= size; wz *= size;
+          const twice = 2 * (rx * wx + ry * wy + rz * wz);
+          look(rx - wx * twice, ry - wy * twice, rz - wz * twice, tone);
+          tint(reflection, i, Math.round(tone[0] * light), Math.round(tone[1] * light), Math.round(tone[2] * light));
+        }
+        fill = reflection.fill;
+      }
       if (fill !== bnode.fill) {
         bnode.fill = fill;
         bnode.polygon.setAttribute('fill', fill);
         bnode.polygon.setAttribute('stroke', fill);
       }
-      bnode.polygon.setAttribute('points', path(screenCorners));
-    });
+    }
+    return shown;
   }
 
-  // Curved chrome gradient across a rounded edge or corner fillet. Sweeps the
-  // reflected normal continuously from the flat face (0°) to 45° on a shell
-  // edge (where the neighbouring face continues seamlessly to 90°) or 82° on
-  // a cut edge plunging down into the narrow seam between pieces. The 2D
-  // gradient vector is taken perpendicular to the projected crown edge so its
-  // reflection bands run strictly parallel to the edge at any viewing angle.
-  #fillet(
-    node: BevelNode,
-    screenCorners: readonly Vec2[],
-    mid: Vec3,
-    normal: Vec3,
-    outward: Vec3,
-    bevel: Bevel,
-    look: Surroundings,
-  ): string {
-    // quad is [f0, f1, b1, b0] (4 verts) or [f0, b1, b0] (3 verts at sharp shell corners).
-    const n = screenCorners.length;
-    const b0 = screenCorners[n - 1], b1 = screenCorners[n - 2];
-    const f0 = screenCorners[0], f1 = n === 4 ? screenCorners[1] : f0;
-    const bMid: Vec2 = [(b0[0] + b1[0]) / 2, (b0[1] + b1[1]) / 2];
-    const fMid: Vec2 = [(f0[0] + f1[0]) / 2, (f0[1] + f1[1]) / 2];
-    const ex = b1[0] - b0[0], ey = b1[1] - b0[1], eLen = Math.hypot(ex, ey);
-    let gx: number, gy: number;
-    if (eLen > 0.2) {
-      const nx = -ey / eLen, ny = ex / eLen;
-      const span = (fMid[0] - bMid[0]) * nx + (fMid[1] - bMid[1]) * ny;
-      gx = nx * span;
-      gy = ny * span;
-    } else {
-      gx = fMid[0] - bMid[0];
-      gy = fMid[1] - bMid[1];
-    }
-    const ray = normalize(sub(mid, EYE));
-    if (Math.hypot(gx, gy) < 0.2) {
-      const slope = normalize(add(normal, outward));
-      return rgb(scale(look(reflect(ray, slope)), 1 - bevel.cut * 0.25));
-    }
-    if (!node.gradient) {
-      node.gradient = el('linearGradient', {
-        id: `fillet-${this.#gradients.childElementCount}`,
-        gradientUnits: 'userSpaceOnUse',
-      });
-      for (const offset of FILLET_STOPS) node.gradient.append(el('stop', { offset }));
-      this.#gradients.append(node.gradient);
-    }
-    ends(node.gradient, node.ends, [bMid[0], bMid[1], bMid[0] + gx, bMid[1] + gy]);
-
-    const sweep = (45 + 37 * bevel.cut) * DEG;
-    const stops = node.gradient.children;
-    FILLET_STOPS.forEach((t, i) => {
-      const angle = sweep * t;
-      const facing = normalize(add(scale(normal, Math.cos(angle)), scale(outward, Math.sin(angle))));
-      const ao = 1 - bevel.cut * 0.68 * smooth(0.50, 1, t);
-      const colour = rgb(scale(look(reflect(ray, facing)), ao));
-      if (colour !== node.colours[i]) {
-        node.colours[i] = colour;
-        stops[i].setAttribute('stop-color', colour);
-      }
+  // A gradient for a plated surface to reflect in, with stops at `offsets`.
+  #reflection(name: string, offsets: readonly number[]): Reflection {
+    // Its ends start as plain numbers, so that they are in pixels and stay so.
+    const gradient = el('linearGradient', {
+      id: `${name}-${this.#gradients.childElementCount}`, gradientUnits: 'userSpaceOnUse', x1: 0, y1: 0, x2: 0, y2: 0,
     });
-    return `url(#${node.gradient.id})`;
+    const stops = offsets.map((offset) => el('stop', { offset }));
+    gradient.append(...stops);
+    this.#gradients.append(gradient);
+    return {
+      fill: `url(#${gradient.id})`,
+      stops: stops.map((stop) => stop.style),
+      ends: [gradient.x1.baseVal, gradient.y1.baseVal, gradient.x2.baseVal, gradient.y2.baseVal],
+      // Neither a colour nor a place that anything is: so that the first of each is written.
+      colours: new Int32Array(offsets.length).fill(-1),
+      at: new Int32Array(4).fill(-(2 ** 31)),
+    };
+  }
+
+  // Take a face out of the picture: an inner one, which is no more than
+  // itself and its flat plate.
+  #leaveOut(node: FaceNode): void {
+    if (node.shown) {
+      node.shown = false;
+      node.body.style.display = 'none';
+    }
+    if (node.plate) this.#hideTile(node.plate);
   }
 
   #hideTile(node: TileNode): TileMode {
@@ -881,37 +1339,6 @@ export class Renderer {
       node.top.style.display = node.side.style.display = node.under.style.display = 'none';
     }
     return 'hidden';
-  }
-
-  // The fill for a mirror-finished face, given its corners and normal in view
-  // space. A flat mirror shows a slightly different direction at each point,
-  // so find the corners that see highest and lowest and run a gradient between
-  // them, through what the middle sees.
-  #mirror(node: TileNode, corners: readonly Vec3[], normal: Vec3, look: Surroundings): string {
-    if (!node.gradient) {
-      node.gradient = el('linearGradient', { id: `mirror-${this.#gradients.childElementCount}`, gradientUnits: 'userSpaceOnUse' });
-      node.gradient.append(el('stop', { offset: 0 }), el('stop', { offset: 0.5 }), el('stop', { offset: 1 }));
-      this.#gradients.append(node.gradient);
-    }
-    const sees = (point: Vec3) => reflect(normalize(sub(point, EYE)), normal);
-    const seen = corners.map(sees);
-    let low = 0, high = 0;
-    seen.forEach((direction, i) => {
-      if (direction[1] < seen[low][1]) low = i;
-      if (direction[1] > seen[high][1]) high = i;
-    });
-    const middle = scale(add(corners[low], corners[high]), 0.5);
-    const [x1, y1] = this.project(corners[low]), [x2, y2] = this.project(corners[high]);
-    ends(node.gradient, node.ends, [x1, y1, x2, y2]);
-    const stops = node.gradient.children;
-    [seen[low], sees(middle), seen[high]].forEach((direction, i) => {
-      const colour = rgb(look(direction));
-      if (colour !== node.colours[i]) {
-        node.colours[i] = colour;
-        stops[i].setAttribute('stop-color', colour);
-      }
-    });
-    return `url(#${node.gradient.id})`;
   }
 
   // SVG transforms are flat, so approximate the perspective at the mark's

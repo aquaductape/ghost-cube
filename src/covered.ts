@@ -1,0 +1,252 @@
+// Which of the pieces' inner faces are out of sight.
+//
+// A piece's inner faces are where it was cut from its neighbours. While the
+// pieces sit together most of them are pressed against a neighbour and cannot
+// be seen, and they are well over a third of what there is to draw when the
+// whole puzzle turns. This works out which they are, so that the renderer can
+// leave them out.
+//
+// An inner face lies on one of the six cutting planes, and is covered when
+// what lies against it on the far side of that plane takes in all of it. A
+// piece is convex, so a piece that has all of a face against it hides that
+// face from wherever it is looked at; and the renderer paints the far side of
+// every cut before the near side, so whatever hides a face is painted after
+// it. What does the hiding may itself have faces left out, but only ones
+// hidden in turn by something painted later still.
+//
+// This holds for the pieces as they sit in the mechanism: not spread apart,
+// and all of them drawn. The renderer asks only then.
+
+import { mat3 } from './math';
+import type { Mat3, Vec3 } from './math';
+import { GHOST } from './geometry';
+import type { Puzzle } from './puzzle';
+
+const TOLERANCE = 1e-7;   // how much of a face, in square cubies, may go uncovered and it still count as covered
+
+// A convex outline in a cutting plane: its corners anticlockwise as
+// [u, v, u, v, ...], u and v being the two axes after the plane's own, and
+// its middle and how far from there its corners reach.
+interface Shape {
+  outline: readonly number[];
+  u: number;
+  v: number;
+  reach: number;
+}
+
+// An inner face as it lies now: on the plane square to `axis`, on the `side`
+// (1 or -1) of the middle that the plane is, facing `out` (1 or -1) along
+// that axis.
+interface Cut extends Shape {
+  piece: number;
+  face: number;
+  axis: number;
+  side: number;
+  out: number;
+  area: number;
+  layer: number;      // which layer of its own axis its piece is in
+  core: boolean;      // whether what it faces is the core, which is not a piece
+  // Covered by the piece in the next cell, which is beside it for good so
+  // long as the layers that turn are not those of its own axis...
+  flush: boolean;
+  // ...and when they are, every face that can come against it: those of the
+  // next layer on its plane.
+  over: Cut[];
+  // Whether those took it all in when last asked, and what was asked: how
+  // far that layer was turned against its own, and whether the core counted.
+  fits: boolean;
+  turn: number;
+  cored: boolean;
+}
+
+function shape(outline: readonly number[]): Shape {
+  let u = 0, v = 0, reach = 0;
+  for (let i = 0; i < outline.length; i += 2) {
+    u += outline[i] * 2 / outline.length;
+    v += outline[i + 1] * 2 / outline.length;
+  }
+  for (let i = 0; i < outline.length; i += 2) reach = Math.max(reach, Math.hypot(outline[i] - u, outline[i + 1] - v));
+  return { outline, u, v, reach };
+}
+
+// The area of the first `size` numbers of an outline, positive if anticlockwise.
+function areaOf(outline: readonly number[], size = outline.length): number {
+  let twice = 0;
+  for (let i = 0; i < size; i += 2) {
+    const j = i + 2 < size ? i + 2 : 0;
+    twice += outline[i] * outline[j + 1] - outline[j] * outline[i + 1];
+  }
+  return twice / 2;
+}
+
+// Room to cut outlines down in.
+const SPARE: [number[], number[]] = [[], []];
+
+// The area of the part of one shape that lies within another, the second
+// turned about the middle by the angle whose cosine and sine are given.
+function shared(subject: Shape, cover: Shape, cos: number, sin: number): number {
+  // Too far apart to touch?
+  const du = cover.u * cos - cover.v * sin - subject.u, dv = cover.u * sin + cover.v * cos - subject.v;
+  const reach = subject.reach + cover.reach;
+  if (du * du + dv * dv >= reach * reach) return 0;
+
+  // Cut the first down to what is to the left of each edge of the second.
+  const edges = cover.outline;
+  let part = subject.outline, size = part.length, spare = 0;
+  for (let i = 0, n = edges.length; i < n && size; i += 2) {
+    const j = i + 2 < n ? i + 2 : 0;
+    const ax = edges[i] * cos - edges[i + 1] * sin, ay = edges[i] * sin + edges[i + 1] * cos;
+    const ex = edges[j] * cos - edges[j + 1] * sin - ax, ey = edges[j] * sin + edges[j + 1] * cos - ay;
+    const kept = SPARE[spare];
+    let count = 0;
+    let px = part[size - 2], py = part[size - 1];
+    let p = ex * (py - ay) - ey * (px - ax);
+    for (let k = 0; k < size; k += 2) {
+      const qx = part[k], qy = part[k + 1];
+      const q = ex * (qy - ay) - ey * (qx - ax);
+      if ((p > 0 && q < 0) || (p < 0 && q > 0)) {
+        const t = p / (p - q);
+        kept[count++] = px + (qx - px) * t;
+        kept[count++] = py + (qy - py) * t;
+      }
+      if (q >= 0) {
+        kept[count++] = qx;
+        kept[count++] = qy;
+      }
+      px = qx; py = qy; p = q;
+    }
+    part = kept;
+    size = count;
+    spare = 1 - spare;
+  }
+  return areaOf(part, size);
+}
+
+export class Covered {
+  readonly #puzzle: Puzzle;
+  // The inner faces of each piece, by their place in its list of faces.
+  readonly #inner: number[][];
+  // How the pieces were turned when the cuts were last worked out.
+  readonly #turned: (Mat3 | null)[];
+  #cuts: Cut[] = [];
+  // An end of the core, which is a cube as far across as the cuts are apart...
+  readonly #end: Shape;
+  // ...the faces that can lie over each end of it: by axis, then below and above...
+  #caps: Cut[][][] = [];
+  // ...and whether the four pieces round its sides, about each axis, wall it in.
+  #walled = [false, false, false];
+  // The answer last given, and what it was the answer to.
+  readonly #hidden: Int32Array;
+  #axis = -1;
+  #angles = [NaN, NaN, NaN];
+  #level = 0;
+
+  constructor(puzzle: Puzzle) {
+    const cut = GHOST.cut;
+    this.#puzzle = puzzle;
+    this.#inner = puzzle.pieces.map((piece) => piece.faces.flatMap((face, f) => (face.shell < 0 ? [f] : [])));
+    this.#turned = puzzle.pieces.map(() => null);
+    this.#end = shape([-cut, -cut, cut, -cut, cut, cut, -cut, cut]);
+    this.#hidden = new Int32Array(puzzle.pieces.length);
+  }
+
+  // For each piece, which of its faces are covered: bit f is set for face f.
+  // The layers of `axis` are turned by `angles`, bottom, middle and top, and
+  // `eye` is where it is all seen from, in the mechanism's own coordinates.
+  find(axis: number, angles: readonly number[], eye: Vec3): Int32Array {
+    const pieces = this.#puzzle.pieces;
+    if (pieces.some((piece, p) => piece.rot !== this.#turned[p])) this.#survey();
+    // Above the top cut, below the bottom one, or between them: which decides
+    // which of the faces on those cuts can be seen at all.
+    const cut = GHOST.cut, level = eye[axis] > cut ? 1 : eye[axis] < -cut ? -1 : 0;
+    if (axis === this.#axis && level === this.#level && angles.every((angle, i) => angle === this.#angles[i])) {
+      return this.#hidden;
+    }
+    this.#axis = axis;
+    this.#level = level;
+    this.#angles = [angles[0], angles[1], angles[2]];
+
+    // The core is not a piece and is not drawn, but it is as good as one for
+    // hiding what is behind it so long as everything it would show is hidden
+    // too: its four sides by the pieces round it, and the end of it that
+    // faces the eye, if one does, by the layer over that end.
+    let sealed = this.#walled[axis];
+    if (sealed && level) {
+      const turn = angles[level + 1] - angles[1], cos = Math.cos(turn), sin = Math.sin(turn);
+      let found = 0;
+      for (const cover of this.#caps[axis][level < 0 ? 0 : 1]) found += shared(this.#end, cover, cos, sin);
+      sealed = found >= 4 * cut * cut - TOLERANCE;
+    }
+
+    this.#hidden.fill(0);
+    for (const face of this.#cuts) {
+      let covered: boolean;
+      if (face.axis !== axis) {
+        covered = face.core ? sealed : face.flush;
+      } else {
+        // It can only be seen from beyond its plane. If it is, it is covered
+        // by the layer on that side: by the pieces of it, and where that is
+        // the middle layer, by the core in the middle of it.
+        if ((eye[axis] - face.side * cut) * face.out <= 0) continue;
+        const to = face.layer + face.out;
+        const turn = angles[to + 1] - angles[face.layer + 1], cored = !to && sealed;
+        if (turn !== face.turn || cored !== face.cored) {
+          const cos = Math.cos(turn), sin = Math.sin(turn);
+          let found = cored ? shared(face, this.#end, cos, sin) : 0;
+          for (const cover of face.over) found += shared(face, cover, cos, sin);
+          face.fits = found >= face.area - TOLERANCE;
+          face.turn = turn;
+          face.cored = cored;
+        }
+        covered = face.fits;
+      }
+      if (covered) this.#hidden[face.piece] |= 1 << face.face;
+    }
+    return this.#hidden;
+  }
+
+  // Work out where every inner face lies, the pieces having moved.
+  #survey(): void {
+    const pieces = this.#puzzle.pieces, cut = GHOST.cut;
+    const at = new Map<string, Cut>();
+    this.#cuts = pieces.flatMap((piece, p) => {
+      this.#turned[p] = piece.rot;
+      return this.#inner[p].map((f): Cut => {
+        const face = piece.faces[f];
+        const normal = mat3.apply(piece.rot, face.normal);
+        const axis = normal.findIndex((n) => Math.abs(n) > 0.5), out = Math.sign(normal[axis]);
+        const corners = face.verts.map((v) => mat3.apply(piece.rot, v));
+        const outline = corners.flatMap((v) => [v[(axis + 1) % 3], v[(axis + 2) % 3]]);
+        // Anticlockwise, whichever way it faces.
+        if (areaOf(outline) < 0) {
+          for (let i = 0, j = outline.length - 2; i < j; i += 2, j -= 2) {
+            [outline[i], outline[i + 1], outline[j], outline[j + 1]] = [outline[j], outline[j + 1], outline[i], outline[i + 1]];
+          }
+        }
+        const made: Cut = {
+          ...shape(outline), piece: p, face: f, axis, out, side: Math.sign(corners[0][axis]), area: areaOf(outline),
+          layer: piece.pos[axis], core: false, flush: false, over: [], fits: false, turn: NaN, cored: false,
+        };
+        at.set(`${piece.pos} ${axis} ${out}`, made);
+        return made;
+      });
+    });
+    for (const face of this.#cuts) {
+      const cell = pieces[face.piece].pos.map((c, i) => (i === face.axis ? c + face.out : c));
+      const beside = at.get(`${cell} ${face.axis} ${-face.out}`);
+      face.core = cell.every((c) => c === 0);
+      face.flush = !!beside && shared(face, beside, 1, 0) >= face.area - TOLERANCE;
+      face.over = this.#cuts.filter((other) => other.axis === face.axis && other.side === face.side && other.out === -face.out);
+    }
+    // The ends of the core, along each axis, and its sides about it: the four
+    // faces that look in on it across the other two axes have to take in the
+    // whole of a side each.
+    this.#caps = [0, 1, 2].map((axis) => [-1, 1].map((end) =>
+      this.#cuts.filter((face) => face.axis === axis && face.side === end && face.out === -end)));
+    this.#walled = [0, 1, 2].map((axis) => {
+      const walls = this.#cuts.filter((face) => face.core && face.axis !== axis);
+      return walls.length === 4 && walls.every((wall) => shared(this.#end, wall, 1, 0) >= 4 * cut * cut - TOLERANCE);
+    });
+    this.#axis = -1;
+  }
+}
