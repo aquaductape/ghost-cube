@@ -17,6 +17,7 @@ import { BURST, BURST_SECONDS, KICK, KICK_AXIS, OPENING_SECONDS, SNAP, burstAt, 
 import { CELEBRATE_ECHOES, CELEBRATE_SECONDS, celebrateAt } from './celebration';
 import { CubeletView, SliceView, inspectCube } from './console';
 import type { Facing, FacingFrame } from './console';
+import { solveGhostCube } from './solver';
 
 export interface Twist {
   axis: number;       // the mechanism axis the layers turn about: 0, 1 or 2
@@ -31,8 +32,28 @@ type Queued =
   | { kind: 'move'; letter: string; turns: number; fast: boolean; scramble: boolean }   // notation, read against the view when played
   | { kind: 'twist'; twist: Twist; fast: boolean; scramble: boolean }
   | { kind: 'shift' }
-  | { kind: 'undo'; count: number }   // Infinity rewinds everything
-  | { kind: 'fresh' };                // a shuffle starts here: the move count restarts
+  | { kind: 'shuffle'; count: number }
+  | { kind: 'undo' }
+  | { kind: 'rewind'; resetView: boolean };
+
+// A multi-move rewind driven by one continuous easeInOutCubic curve.
+interface Batch {
+  moves: Twist[];
+  cuts: number[];            // cumulative normalized weights [0, ..., 1]
+  index: number;
+  start: number;
+  duration: number;
+  record: Twist[] | null;    // list receiving committed twists (null for rewind)
+  source: MoveSource;
+  resetView: boolean;
+}
+
+const REWIND_CAP_MOVES = 24;
+const REWIND_SOLVE_AFTER = 80;
+// Expected weight sum of 24 random moves (avg quarters^0.7 ≈ 1.21) + 1 align shift.
+const REWIND_MAX_WEIGHT = REWIND_CAP_MOVES * 1.21 + 0.62;
+const moveWeight = (twist: Twist): number => Math.max(0.5, Math.abs(twist.angle) / QUARTER) ** 0.7;
+const isLayerTurn = (twist: Twist): boolean => twist.signs.some(Boolean) && Math.abs(twist.angle) >= QUARTER - 0.1;
 
 // The twist being dragged or animated; `perPixel` maps a drag to an angle.
 interface Active extends Twist {
@@ -59,6 +80,9 @@ interface ViewMotion {
   start: number;
   duration: number;
   easing: Easing;
+  // Where the way up a turntable spins about (`spinUp`) is to stay pointing
+  // on the screen throughout, if it is not to turn with the puzzle.
+  spinOnScreen?: Vec3;
 }
 
 // Tension when dragging a misaligned (blocked) layer: pieces in the pushed
@@ -112,15 +136,26 @@ function upright(view: Mat3): Vec3 {
 const PERMUTATIONS = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
 const MOVE = /([RLUDFBMESrludfbmesXYZxyz])(2|'|’)?/g;
 
-// Events: 'change' (detail: { solved }), 'solved' and 'blocked'; and around the
-// opening, 'opening' as it begins and 'opened' when it is over (detail:
-// { finished }, false if it was cut short).
+// Events: 'change' (detail: { solved }), 'solved' and 'blocked'; 'home' when
+// the view comes to or leaves where realigning takes it (detail: { home },
+// see `atHome`); and around the opening, 'opening' as it begins and 'opened'
+// when it is over (detail: { finished }, false if it was cut short).
 export class GhostCube extends EventTarget {
   readonly puzzle = new Puzzle();
   readonly renderer: Renderer;
   readonly views: Record<ViewName, Mat3>;
   // The puzzle's way up as it first stands (as Blender's world Z).
   readonly homeUp: Vec3;
+  // The way up a turntable spins the puzzle about, in its own terms: its top
+  // as it first stood, tipped along with it, but left pointing where it did
+  // on the screen when the puzzle is twisted about the line of sight, a
+  // layer moves, or a key turns the whole puzzle. Back to `homeUp` when the
+  // view is set.
+  spinUp: Vec3;
+  // The view realigning goes back to: the one it starts in, turned along with
+  // every middle layer's turn (which turns the whole view, to leave the outer
+  // layers still), so that realigning moves the puzzle, never a layer.
+  #homeView: Mat3;
   view: Mat3;
   explode = 0;
   speed = 260;   // milliseconds per quarter turn
@@ -148,6 +183,12 @@ export class GhostCube extends EventTarget {
   // Everything played before that, shuffles included. Only rewinding goes back this far.
   readonly #earlier: Twist[] = [];
   #queue: Queued[] = [];
+  #batch: Batch | null = null;
+  // A reset under way, from the moves played back to the view gliding home
+  // and the size easing back to the first.
+  // Nothing interrupts it, as nothing interrupts the celebration.
+  #resetting = false;
+  #wasHome = true;   // `atHome` as last said, by the 'home' event
   #active: Active | null = null;
   #motion: Motion | null = null;
   #viewMotion: ViewMotion | null = null;
@@ -185,17 +226,23 @@ export class GhostCube extends EventTarget {
       cube: MARKS_IN_FRONT,                                                                      // shell square to you
       mechanism: mat3.mul(THREE_QUARTER, mat3.mul(rotX(90 * DEG), mat3.transpose(this.puzzle.frame))),  // canonical Front (+Y) square to you
     };
-    this.view = this.views.cube;
+    this.view = this.#homeView = this.views.cube;
     this.homeUp = upright(this.view);
+    this.spinUp = this.homeUp;
 
     new ResizeObserver(() => { this.renderer.resize(); this.#dirty = true; }).observe(svg);
     const frame = (now: number) => { this.#tick(now); requestAnimationFrame(frame); };
     requestAnimationFrame(frame);
   }
 
-  get busy(): boolean { return !!(this.#opening || this.#celebrating || this.#active || this.#queue.length); }
+  get busy(): boolean { return !!(this.#opening || this.#celebrating || this.#resetting || this.#batch || this.#active || this.#queue.length); }
   get opening(): boolean { return !!this.#opening; }
   get celebrating(): boolean { return !!this.#celebrating; }
+  get resetting(): boolean { return this.#resetting; }
+  // Whether the view is where realigning would take it, at the size it starts at.
+  get atHome(): boolean {
+    return Math.abs(this.renderer.zoom - 1) < 1e-6 && this.view.every((v, i) => Math.abs(v - this.#homeView[i]) < 1e-6);
+  }
   get straining(): boolean { return !!this.#strain?.dragging; }
   get moveCount(): number { return this.history.filter((twist) => twist.signs.some(Boolean)).length; }
   get canRewind(): boolean { return this.history.length + this.#earlier.length > 0; }
@@ -216,12 +263,12 @@ export class GhostCube extends EventTarget {
   // Letters are relative to how the puzzle is facing you when each move starts;
   // x y z turn the whole thing.
   twist(notation: string, { fast = false } = {}): this {
-    if (this.#celebrating) return this;
+    if (this.#celebrating || this.#resetting) return this;
     return this.#enqueue(notation, fast, false);
   }
 
   twistSlice(axis: number, layer: -1 | 0 | 1, turns = 1, { fast = false } = {}): this {
-    if (this.#celebrating) return this;
+    if (this.#celebrating || this.#resetting) return this;
     const twist: Twist = {
       axis,
       signs: layer ? [layer < 0 ? 1 : 0, layer > 0 ? 1 : 0] : [-1, -1],
@@ -247,45 +294,80 @@ export class GhostCube extends EventTarget {
   // Slide the outer layers between aligned (everything turns) and the ghost
   // offset (the only position in which the puzzle can be a cube).
   shift(): this {
-    if (this.#celebrating) return this;
+    if (this.#celebrating || this.#resetting) return this;
     this.#queue.push({ kind: 'shift' });
     return this;
   }
 
-  // Scramble with random face turns. This starts a fresh attempt: the move
-  // count restarts at zero and undo cannot reach back into the shuffle.
+  // Scramble with random face turns as one easeInOutCubic sequence. This starts
+  // a fresh attempt: the move count restarts at zero and undo cannot reach back
+  // into the shuffle.
   shuffle(count = 24): this {
-    if (this.#celebrating) return this;
-    const faces = 'RLUDFB';
-    let last = -1;
-    const moves = Array.from({ length: count }, () => {
-      let face;
-      do { face = Math.floor(Math.random() * 6); } while (face === last);
-      last = face;
-      return faces[face] + ['', "'", '2'][Math.floor(Math.random() * 3)];
-    });
-    this.#queue.push({ kind: 'fresh' });
-    return this.#enqueue(moves.join(' '), true, true);
+    if (this.#celebrating || this.#resetting) return this;
+    this.#queue.push({ kind: 'shuffle', count });
+    return this;
   }
 
   // Undo waits its turn in the queue like any other move, so it reverses
   // whichever of your moves was played last by the time it runs.
   undo(): this {
-    if (this.#celebrating) return this;
-    this.#queue.push({ kind: 'undo', count: 1 });
+    if (this.#celebrating || this.#resetting) return this;
+    this.#queue.push({ kind: 'undo' });
     return this;
   }
 
-  // Play everything backwards: your moves, then any shuffle before them.
-  rewind(): this {
-    if (this.#celebrating) return this;
-    this.#queue.push({ kind: 'undo', count: Infinity });
+  // Play everything backwards to solved using easeInOutCubic. Over 24 moves
+  // speeds up to stay within 24-move duration; over 80 moves solves via a
+  // shortest Ghost Cube algorithm instead. With `resetView`, also glides the
+  // view and size back to home, uninterrupted (a reset); with `interrupt`,
+  // cancels queued/in-flight moves first.
+  rewind({ resetView = false, interrupt = false } = {}): this {
+    if (this.#celebrating || this.#resetting) return this;
+    // Back to the view as well: that is a reset, and plays through.
+    if (resetView) this.#resetting = true;
+    if (interrupt) {
+      this.skipOpening();
+      this.#bursting = null;
+      this.#strain = null;
+      this.renderer.clearGhosts();
+      // Already rewinding: just keep going and apply resetView on finish.
+      if (this.#batch?.source === 'undo') {
+        if (resetView) this.#batch.resetView = true;
+        this.#queue = [];
+        return this;
+      }
+      this.#queue = [];
+      if (this.#batch) {
+        // Cancel the in-flight shuffle cleanly: smoothly settle the partial
+        // active turn back to 0° before starting the rewind.
+        this.#batch = null;
+        if (this.#active && Math.abs(this.#active.angle) > 1e-4) {
+          const from = this.#active.angle;
+          this.#motion = {
+            from, to: 0, start: performance.now(),
+            duration: clamp(Math.abs(from) / QUARTER * 140, 40, 120),
+            easing: ease.out, record: null, flair: false, source: 'undo',
+          };
+        } else {
+          this.#active = this.#motion = null;
+        }
+      } else if (this.#active && this.#motion && Math.abs(this.#active.angle) > 1e-4) {
+        // An ordinary move is mid-turn: let it settle smoothly back to 0° first.
+        const from = this.#active.angle;
+        this.#motion = {
+          from, to: 0, start: performance.now(),
+          duration: clamp(Math.abs(from) / QUARTER * 140, 40, 120),
+          easing: ease.out, record: null, flair: false, source: 'undo',
+        };
+      }
+    }
+    this.#queue.push({ kind: 'rewind', resetView });
     return this;
   }
 
   // Play the opening again, whatever is going on now (except an active celebration).
   playOpening(): this {
-    if (this.#celebrating) return this;
+    if (this.#celebrating || this.#resetting) return this;
     // An opening already under way is simply replaced: it does not end, so
     // nothing is told that it has.
     this.#opening = null;
@@ -346,7 +428,7 @@ export class GhostCube extends EventTarget {
   // Turn the whole view about one of the screen's axes, by any angle,
   // starting smoothly from wherever the puzzle currently sits.
   spin(axis: Vec3, angle: number, duration: number, easing: Easing = ease.smooth): void {
-    if (this.#celebrating) return;
+    if (this.#celebrating || this.#resetting) return;
     this.#viewMotion = { from: this.view, axis, angle, start: performance.now(), duration, easing };
   }
 
@@ -354,7 +436,7 @@ export class GhostCube extends EventTarget {
   // middle and draws smoothly back in, and a subtle silhouette echo radiates
   // behind it. See `burstAt`.
   burst(strength = BURST): void {
-    if (this.#celebrating) return;
+    if (this.#celebrating || this.#resetting) return;
     this.#bursting = { start: performance.now(), strength, ghosted: false };
     this.#dirty = true;
   }
@@ -378,9 +460,10 @@ export class GhostCube extends EventTarget {
   }
 
   reset(): void {
-    if (this.#celebrating) return;
+    if (this.#celebrating || this.#resetting) return;
     this.skipOpening();
     this.#queue = [];
+    this.#batch = null;
     this.history.length = 0;
     this.#earlier.length = 0;
     this.#active = this.#motion = null;
@@ -390,18 +473,46 @@ export class GhostCube extends EventTarget {
     this.renderer.clearGhosts();
     this.puzzle.reset();
     this.#wasSolved = true;
-    this.setView('cube');
+    this.#homeView = this.views.cube;
+    this.#glideTo(this.#homeView);
     this.#changed('reset');
   }
 
   setView(name: ViewName, duration = 700): void {
-    if (this.#celebrating) return;
-    const { axis, angle } = mat3.axisAngle(mat3.mul(this.views[name], mat3.transpose(this.view)));
+    if (this.#celebrating || this.#resetting) return;
+    this.#glideTo(this.views[name], duration);
+  }
+
+  // Back to the view it starts in, as far as the layers turned since allow
+  // (see #homeView): the angle, the size, and the way up it spins about.
+  realign(): void {
+    if (this.#celebrating || this.#resetting) return;
+    this.#glideTo(this.#homeView);
+    this.zoomTo(1);
+  }
+  // The end of a reset: solved, so all the way back to the view it starts in.
+  #home(): void {
+    this.#homeView = this.views.cube;
+    this.#glideTo(this.#homeView);
+    this.zoomTo(1);
+  }
+
+  // Glide to `target`, the way up it spins about pointing on the screen as it
+  // did in the view it starts in.
+  #glideTo(target: Mat3, duration = 700): void {
+    this.spinUp = normalize(mat3.apply(mat3.transpose(target), mat3.apply(this.views.cube, this.homeUp)));
+    const { axis, angle } = mat3.axisAngle(mat3.mul(target, mat3.transpose(this.view)));
+    if (angle < 1e-4) {
+      this.#viewMotion = null;
+      this.view = target;
+      this.#dirty = true;
+      return;
+    }
     this.#viewMotion = { from: this.view, axis, angle, start: performance.now(), duration, easing: ease.inOut };
   }
 
   orbit(dx: number, dy: number): void {
-    if (this.#celebrating) return;
+    if (this.#celebrating || this.#resetting) return;
     this.#viewMotion = null;
     this.view = mat3.orthonormalize(mat3.mul(mat3.mul(rotX(dy), rotY(dx)), this.view));
     this.#dirty = true;
@@ -410,24 +521,28 @@ export class GhostCube extends EventTarget {
   // Turn the whole puzzle about `axis`, one of its own, wherever that points
   // on the screen now.
   turnAbout(axis: Vec3, angle: number): void {
-    if (this.#celebrating) return;
+    if (this.#celebrating || this.#resetting) return;
     this.#viewMotion = null;
     this.view = mat3.orthonormalize(mat3.mul(this.view, mat3.rotation(axis, angle)));
     this.#dirty = true;
   }
 
-  // Quarter turn of the whole view about a screen axis (arrow keys).
   // Turn the whole puzzle about the line of sight, by `angle` clockwise on the screen.
   turnView(angle: number): void {
-    if (this.#celebrating) return;
+    if (this.#celebrating || this.#resetting) return;
     this.#viewMotion = null;
+    const onScreen = mat3.apply(this.view, this.spinUp);
     this.view = mat3.orthonormalize(mat3.mul(mat3.rotation(AXES[2], -angle), this.view));
+    this.spinUp = normalize(mat3.apply(mat3.transpose(this.view), onScreen));
     this.#dirty = true;
   }
+  // Quarter turn of the whole view about a screen axis (arrow keys), the way
+  // up it spins about staying where it points.
   roll(axis: number, quarters: number): void {
-    if (this.#celebrating) return;
+    if (this.#celebrating || this.#resetting) return;
     const from = this.#viewMotion ? this.#viewAt(this.#viewMotion, 1) : this.view;
-    this.#viewMotion = { from, axis: AXES[axis], angle: quarters * QUARTER, start: performance.now(), duration: 350, easing: ease.inOut };
+    const spinOnScreen = this.#viewMotion?.spinOnScreen ?? mat3.apply(from, this.spinUp);
+    this.#viewMotion = { from, axis: AXES[axis], angle: quarters * QUARTER, start: performance.now(), duration: 350, easing: ease.inOut, spinOnScreen };
   }
 
   setTheme(name: ThemeName): void { this.renderer.setTheme(name); this.#dirty = true; }
@@ -447,6 +562,7 @@ export class GhostCube extends EventTarget {
     this.#dirty = true;
   }
   zoomBy(factor: number): void {
+    if (this.#resetting) return;   // a reset eases the size back itself
     this.#zooming = null;
     this.renderer.setZoom(this.renderer.zoom * factor);
     this.#dirty = true;
@@ -621,28 +737,100 @@ export class GhostCube extends EventTarget {
     return { axis: 1, signs: [-bottom, -top], viewSign: 0, angle: g };
   }
 
+  #startBatch(
+    now: number,
+    moves: Twist[],
+    record: Twist[] | null,
+    source: MoveSource,
+    resetView: boolean,
+    capAt24: boolean,
+  ): void {
+    if (!moves.length) {
+      if (resetView) this.#home();
+      this.#changed(source);
+      return;
+    }
+    const weights = moves.map(moveWeight);
+    const totalW = weights.reduce((a, b) => a + b, 0);
+    const cuts = [0];
+    let acc = 0;
+    for (const w of weights) { acc += w; cuts.push(acc / totalW); }
+    cuts[cuts.length - 1] = 1;
+
+    let effW = totalW;
+    if (capAt24) {
+      const turns = moves.filter(isLayerTurn).length;
+      if (turns > REWIND_CAP_MOVES) effW = Math.min(totalW * (REWIND_CAP_MOVES / turns), REWIND_MAX_WEIGHT);
+    }
+    const duration = this.speed * (0.56 + 0.44 * effW);
+    this.#batch = { moves, cuts, index: 0, start: now, duration, record, source, resetView };
+    this.#active = { ...moves[0], angle: 0 };
+    this.#dirty = true;
+    this.#changed(source);
+  }
+
+  // Each turn of a shuffle plays on its own, quickly, eased in and out.
+  #startShuffle(count: number): void {
+    this.#clearShuffle();
+    this.#earlier.push(...this.history.splice(0));
+    const moves: Twist[] = [];
+    if (!this.puzzle.aligned) moves.push(this.#shiftTwist());
+    let lastFace = -1;
+    for (let i = 0; i < count; i++) {
+      let face: number;
+      do { face = Math.floor(Math.random() * 6); } while (face === lastFace);
+      lastFace = face;
+      const axis = Math.floor(face / 2);
+      const top = face % 2 === 1;
+      const turns = [1, -1, 2][Math.floor(Math.random() * 3)];
+      moves.push({ axis, signs: [top ? 0 : 1, top ? 1 : 0], viewSign: 0, angle: turns * QUARTER });
+    }
+    this.#queue.unshift(...moves.map((twist): Queued => ({ kind: 'twist', twist, fast: true, scramble: true })));
+    this.#changed('scramble');
+  }
+
+  #startRewind(now: number, resetView: boolean): void {
+    this.#clearShuffle();
+    const all = [...this.#earlier, ...this.history];
+    this.history.length = 0;
+    this.#earlier.length = 0;
+    if (this.puzzle.isSolved()) {
+      this.#wasSolved = true;
+      if (resetView) this.#home();
+      this.#changed('reset');
+      return;
+    }
+    const turnCount = all.filter(isLayerTurn).length;
+    let moves: Twist[];
+    if (turnCount > REWIND_SOLVE_AFTER || !all.length) {
+      // Over 80 moves: compute a short Ghost Cube super-cube solution instead of
+      // rewinding every move in history.
+      moves = [];
+      if (!this.puzzle.aligned) moves.push(this.#shiftTwist());
+      moves.push(...solveGhostCube(this.puzzle));
+      moves.push({ axis: 1, signs: [-1, -1], viewSign: 1, angle: -this.puzzle.ghost });
+    } else {
+      const relevant = resetView ? all.filter((tw) => tw.signs.some(Boolean)) : all;
+      moves = relevant.reverse().map((tw) => ({ ...tw, angle: -tw.angle }));
+    }
+    this.#startBatch(now, moves, null, 'undo', resetView, true);
+  }
+
   // Start playing the next thing in the queue.
   #next(now: number): void {
     const item = this.#queue.shift();
     if (!item) return;
     let twist: Twist, fast = false, scramble = false, undo = false;
     switch (item.kind) {
-      case 'fresh':
-        this.#clearShuffle();
-        this.#earlier.push(...this.history.splice(0));
-        this.#changed('scramble');
+      case 'shuffle':
+        this.#startShuffle(item.count);
+        return;
+      case 'rewind':
+        this.#startRewind(now, item.resetView);
         return;
       case 'undo': {
-        const rewind = item.count > 1;
-        // Rewinding disqualifies the current shuffle attempt from declaring solved.
-        if (rewind) this.#clearShuffle();
-        const last = this.history.pop() ?? (rewind ? this.#earlier.pop() : undefined);
+        const last = this.history.pop();
         if (!last) { this.#changed('undo'); return; }
-        const more = rewind && (this.history.length > 0 || this.#earlier.length > 0);
-        if (more) this.#queue.unshift(item);   // ...so keep going
-        // Rewind plays swiftly through intermediate turns, then lets the very
-        // last move back to home glide in smoothly at full speed.
-        fast = rewind && more;
         twist = { ...last, angle: -last.angle };
         undo = true;
         break;
@@ -685,20 +873,30 @@ export class GhostCube extends EventTarget {
     this.#manualAxes.clear();
   }
 
-  #finish(active: Active, record: Twist[] | null, source: MoveSource): void {
-    const { axis, signs, viewSign, angle } = active;
+  #commitTwist(tw: Twist, record: Twist[] | null): void {
+    const { axis, signs, viewSign, angle } = tw;
     this.puzzle.commit(axis, [signs[0] * angle, signs[1] * angle]);
     if (viewSign) {
       this.view = this.#turned(this.view, axis, viewSign * angle);
+      if (signs.some(Boolean)) this.#homeView = this.#turned(this.#homeView, axis, viewSign * angle);
+      // A middle layer turns as the outer two turning back and the whole
+      // puzzle forward, and x, y and z turn only the whole puzzle. Either
+      // way the way up it spins about stays pointing where it did.
+      this.spinUp = normalize(mat3.apply(mat3.transpose(this.#turn(axis, viewSign * angle)), this.spinUp));
       // A glide of the view that is under way carries the turn along with it.
       if (this.#viewMotion) this.#viewMotion.from = this.#turned(this.#viewMotion.from, axis, viewSign * angle);
     }
     record?.push({ axis, signs, viewSign, angle });
+  }
+
+  #finish(active: Active, record: Twist[] | null, source: MoveSource): void {
+    const { signs, angle } = active;
+    this.#commitTwist(active, record);
     // Count deliberate manual layer turns (excluding pure whole-cube rotations
     // and layer-offset shifts) toward detecting a genuine hand scramble.
     if (source === 'player' && !this.flair && signs.some(Boolean) && Math.abs(angle) >= QUARTER - 0.1) {
       this.#manualTurns++;
-      this.#manualAxes.add(axis);
+      this.#manualAxes.add(active.axis);
     }
     this.#active = this.#motion = null;
     this.#changed(source);
@@ -730,11 +928,13 @@ export class GhostCube extends EventTarget {
     this.#emit('change', { solved });
   }
 
-  // `view` after the whole puzzle turns about one of its own axes.
-  #turned(view: Mat3, axis: number, angle: number): Mat3 {
+  // The whole puzzle's turn about one of its own axes, and `view` after it.
+  #turn(axis: number, angle: number): Mat3 {
     const { frame } = this.puzzle;
-    const turn = mat3.mul(mat3.mul(frame, mat3.rotation(AXES[axis], angle)), mat3.transpose(frame));
-    return mat3.orthonormalize(mat3.mul(view, turn));
+    return mat3.mul(mat3.mul(frame, mat3.rotation(AXES[axis], angle)), mat3.transpose(frame));
+  }
+  #turned(view: Mat3, axis: number, angle: number): Mat3 {
+    return mat3.orthonormalize(mat3.mul(view, this.#turn(axis, angle)));
   }
 
   #viewAt({ from, axis, angle, easing }: ViewMotion, t: number): Mat3 {
@@ -769,6 +969,12 @@ export class GhostCube extends EventTarget {
       if (now >= this.#zooming.start + this.#zooming.duration) this.#zooming = null;
       this.#dirty = true;
     }
+    // As of the last frame, whether the view is home, said when that changes.
+    const home = this.atHome;
+    if (home !== this.#wasHome) {
+      this.#wasHome = home;
+      this.#emit('home', { home });
+    }
     // Until the opening is over nothing else moves: what is queued waits.
     if (this.#playOpening(now)) return;
     // Celebration plays uninterrupted to completion before anything else runs.
@@ -794,16 +1000,39 @@ export class GhostCube extends EventTarget {
     if (this.#viewMotion) {
       const t = clamp((now - this.#viewMotion.start) / this.#viewMotion.duration, 0, 1);
       this.view = mat3.orthonormalize(this.#viewAt(this.#viewMotion, t));
+      const { spinOnScreen } = this.#viewMotion;
+      if (spinOnScreen) this.spinUp = normalize(mat3.apply(mat3.transpose(this.view), spinOnScreen));
       if (t >= 1) this.#viewMotion = null;
       this.#dirty = true;
     }
-    if (!this.#active && this.#queue.length) {
+    if (!this.#active && !this.#batch && this.#queue.length) {
       this.#strain = null;
       this.#next(now);
     }
     // Subtle clearance as a deliberate turn passes through mid-stroke.
     let parted = 0;
-    if (this.#motion && this.#active) {
+    if (this.#batch) {
+      const batch = this.#batch;
+      const t = clamp((now - batch.start) / batch.duration, 0, 1);
+      const p = ease.inOut(t);
+      const wasAligned = this.puzzle.aligned;
+      while (batch.index < batch.moves.length && (t >= 1 || p >= batch.cuts[batch.index + 1])) {
+        this.#commitTwist(batch.moves[batch.index], batch.record);
+        batch.index++;
+      }
+      if (batch.index >= batch.moves.length) {
+        this.#batch = null;
+        this.#active = null;
+        if (batch.resetView) this.#home();
+        this.#changed(batch.source);
+      } else {
+        const lo = batch.cuts[batch.index], hi = batch.cuts[batch.index + 1];
+        const tw = batch.moves[batch.index];
+        this.#active = { ...tw, angle: tw.angle * clamp((p - lo) / (hi - lo), 0, 1) };
+        if (this.puzzle.aligned !== wasAligned) this.#changed(batch.source);
+      }
+      this.#dirty = true;
+    } else if (this.#motion && this.#active) {
       const { from, to, start, duration, easing, record, flair, source } = this.#motion;
       const t = clamp((now - start) / duration, 0, 1);
       this.#active.angle = t >= 1 ? to : from + (to - from) * easing(t);
@@ -811,6 +1040,8 @@ export class GhostCube extends EventTarget {
       if (flair) parted = 0.045 * Math.sin(Math.PI * t) ** 2;
       if (t >= 1) this.#finish(this.#active, record, source);
     }
+    // A reset is over once its moves are played and the view is home, at its first size.
+    if (this.#resetting && !this.#batch && !this.#active && !this.#queue.length && !this.#viewMotion && !this.#zooming) this.#resetting = false;
     // Pieces being staged, a pulse, blocked-layer strain, and liveness all move frame by frame.
     let staged: Staged[] | null = this.#looksAt(now);
     if (staged && this.#looks) {

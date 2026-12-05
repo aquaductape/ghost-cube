@@ -24,7 +24,7 @@ const svg = $<SVGSVGElement>('#cube');
 const cube = new GhostCube(svg);
 const input = attachControls(cube, svg);
 // Settings to try things out with, in the top left, while served by `npm run dev`.
-if (import.meta.env.DEV) void import('./dev').then(({ devPanel }) => devPanel(input));
+if (import.meta.env.DEV) void import('./dev').then(({ devPanel }) => devPanel(input, cube));
 
 // Hackable from the console, as on iamthecu.be:
 //   cube.twist("R U R' U'")   cube.shuffle()   cube.shift()   cube.rewind()
@@ -45,9 +45,9 @@ function say(text: string): void {
 const actionsGroup = $('.actions');
 const shiftButton = $<HTMLButtonElement>('#shift');
 const undoButton = $<HTMLButtonElement>('#undo');
-const rewindButton = $<HTMLButtonElement>('#rewind');
+const realignButton = $<HTMLButtonElement>('#realign');
 const resetButton = $<HTMLButtonElement>('#reset');
-const secondaryButtons = [undoButton, rewindButton, resetButton];
+const secondaryButtons = [undoButton, resetButton, realignButton];
 
 let engaged = false;
 function setEngaged(next: boolean, force = false): void {
@@ -85,7 +85,8 @@ function refresh(): void {
   shiftButton.title = `${shiftLabel} (G)`;
   if (puzzle.aligned) highlightShift('off');
   undoButton.disabled = solved || !cube.history.length;
-  rewindButton.disabled = solved || !cube.canRewind;
+  resetButton.disabled = solved;
+  realignButton.disabled = cube.atHome;
 }
 
 // Whether there is a move to take back, as Undo and Rewind need.
@@ -96,6 +97,8 @@ cube.addEventListener('change', () => {
   // the compact bar once there is something there to undo.
   if (!cube.opening && !story.playing && moved()) setEngaged(true);
 });
+// Realign has nothing to do until the view or the size is changed.
+cube.addEventListener('home', () => { realignButton.disabled = cube.atHome; });
 cube.addEventListener('solved', () => { if (!story.playing) say('Solved — a cube again.'); });
 // Point to the way of aligning that the player has to hand: a key, or the button.
 let touching = false;
@@ -237,20 +240,20 @@ hold(cube.opening);
 // ───── Buttons ─────
 
 $('#shuffle').addEventListener('click', () => {
-  if (cube.celebrating) return;
+  if (cube.celebrating || cube.resetting) return;
   setEngaged(true);
   cube.shuffle();
 });
 undoButton.addEventListener('click', () => cube.undo());
-rewindButton.addEventListener('click', () => cube.rewind());
+realignButton.addEventListener('click', () => cube.realign());
 resetButton.addEventListener('click', () => {
-  if (cube.celebrating) return;
+  if (cube.celebrating || cube.resetting) return;
   if (activeCubelet) setCubelet(null);
   highlightShift('off');
-  cube.reset();
+  cube.rewind({ resetView: true, interrupt: true });
 });
 shiftButton.addEventListener('click', () => {
-  if (cube.celebrating) return;
+  if (cube.celebrating || cube.resetting) return;
   highlightShift('off');
   setEngaged(true);
   cube.shift();

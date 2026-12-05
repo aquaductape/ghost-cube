@@ -134,7 +134,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
   };
 
   const latchTurntable = () => {
-    const uy = mat3.apply(cube.view, cube.homeUp)[1];
+    const uy = mat3.apply(cube.view, cube.spinUp)[1];
     // Hold the previous sign when starting nearly dead-on at a pole (~±8.5°),
     // so pausing and resuming right on top does not flip on tiny drift.
     if (Math.abs(uy) >= 0.15) latchedSign = uy < 0 ? -1 : 1;
@@ -181,12 +181,12 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
   };
 
   // Steady turntable, for a drag `dx` and `dy` pixels (`dy` down): across
-  // spins the puzzle about its own top, the way latched when the drag began;
-  // up and down tips it over. One finger or the mouse on the background
-  // and two fingers on a screen always spin it so, and two fingers on a
-  // trackpad do by default.
+  // spins the puzzle about its own top (`spinUp`, which a twist leaves
+  // pointing where it was), the way latched when the drag began; up and down
+  // tips it over. One finger or the mouse on the background and two fingers
+  // on a screen always spin it so, and two fingers on a trackpad do by default.
   const steady = (dx: number, dy: number) => {
-    cube.turnAbout(cube.homeUp, latchedSign * dx * TURNTABLE_SPEED);
+    cube.turnAbout(cube.spinUp, latchedSign * dx * TURNTABLE_SPEED);
     cube.orbit(0, dy * TURNTABLE_SPEED);
   };
 
@@ -194,7 +194,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
   const orbit = (dx: number, dy: number) => {
     switch (settings.orbitMode) {
       case 'turntable': {
-        const axis = cube.homeUp, upsideDown = mat3.apply(cube.view, axis)[1] < 0;
+        const axis = cube.spinUp, upsideDown = mat3.apply(cube.view, axis)[1] < 0;
         cube.turnAbout(axis, (upsideDown ? -dx : dx) * TURNTABLE_SPEED);
         cube.orbit(0, dy * TURNTABLE_SPEED);
         break;
@@ -219,7 +219,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         // which the drag then carries across the controls it passes over.
         if (event.type === 'pointerdown') event.preventDefault();
         if (cube.skipOpening()) return;   // a press during the opening only ends it
-        if (cube.celebrating) return;     // celebration plays uninterrupted
+        if (cube.celebrating || cube.resetting) return;   // a celebration or reset plays uninterrupted
         const at = local(xy);
         press = { start: at, mode: 'orbit', background: true };
         latchTurntable();
@@ -260,7 +260,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       const fingers = type.startsWith('touch') || type.startsWith('pointer');
       let was = memo as Pinch | undefined;
       if (first) {
-        if (cube.celebrating) return undefined;
+        if (cube.celebrating || cube.resetting) return undefined;
         if (type !== 'wheel') {
           if (press?.mode === 'twist') cube.endDrag();
           if (press) press = { start: press.start, mode: 'pinched' };
@@ -343,13 +343,13 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       return;
     }
     if (event.metaKey || event.ctrlKey || event.altKey) return;
-    // A key during the opening only ends it; celebration plays uninterrupted.
+    // A key during the opening only ends it; a celebration or reset plays uninterrupted.
     const typed = key.length === 1 || key in ROLLS || key === 'Escape' || key === 'Enter';
     if (typed && cube.skipOpening()) {
       event.preventDefault();
       return;
     }
-    if (cube.celebrating) return;
+    if (cube.celebrating || cube.resetting) return;
     if (/^[rludfbmes]$/i.test(key)) {
       cube.twist(key.toUpperCase() + (event.shiftKey ? "'" : ''));
     } else if (/^[xyz]$/i.test(key)) {
