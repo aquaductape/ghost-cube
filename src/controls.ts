@@ -1,6 +1,6 @@
 // Pointer and keyboard input.
 //   drag a piece        twist the layer you grabbed (snaps to the nearest rest)
-//   drag the background spin the whole puzzle
+//   drag the background spin the whole puzzle (Steady turntable)
 //   two fingers         pinch to zoom, turn to turn the puzzle on the screen, drag to spin it
 //   trackpad            drag two fingers to orbit the puzzle (in one of ORBIT_MODES), pinch to zoom
 //   mouse wheel         zoom
@@ -10,8 +10,8 @@
 
 import { Gesture } from '@use-gesture/vanilla';
 import type { GhostCube } from './cube';
-import { AXES, mat3 } from './math';
-import type { Mat3, Vec2, Vec3 } from './math';
+import { mat3 } from './math';
+import type { Vec2, Vec3 } from './math';
 
 const DRAG_THRESHOLD = 6;        // pixels before a press becomes a drag
 const ORBIT_SPEED = 0.0075;      // radians per pixel
@@ -54,29 +54,19 @@ export const ORBIT_MODES = {
   // front still goes with the fingers. Looking straight down on the top,
   // across can only twist it flat, and the way it turns flips back and forth.
   turntable: { name: 'Turntable', about: 'As in Blender: spins about the puzzle\u2019s own top, always the same one' },
-  // Every turn is about one of the puzzle's own three axes, as the x, y and
-  // z keys turn it: across spins it about whichever of them stands most
-  // nearly upright on the screen, up and down rolls it over whichever lies
-  // most nearly level, face over face, all the way round. Which two those
-  // are follows the puzzle as it turns, so there is no top to go strange at,
-  // and every quarter turn from the opening view lands on that view again.
-  own: { name: 'Cube axes', about: 'Spins about its most upright axis, rolls over its most level one, face over face' },
-  // Just as dragging the background with one finger or the mouse: across
-  // turns it about the screen's vertical, up and down about the screen's
-  // horizontal, whatever way round it is.
-  screen: { name: 'Screen axes', about: 'Just as dragging the background with one finger' },
+  // Like Turntable, but locks the horizontal spin direction once when each
+  // drag starts (as Blender itself does), so crossing or hovering at the top
+  // never reverses direction mid-drag.
+  latched: {
+    name: 'Steady turntable',
+    about: 'Turntable that locks its spin direction for each drag, so hovering at or crossing the top never flips mid-drag',
+  },
+  // Across turns it about the screen's vertical, up and down about the
+  // screen's horizontal, whatever way round it is (as two fingers on a
+  // phone screen spin it).
+  screen: { name: 'Screen axes', about: 'Turns about the screen\u2019s own axes, whatever way round the puzzle is' },
 } as const;
 export type OrbitMode = keyof typeof ORBIT_MODES;
-
-// For the puzzle's own axes: every choice of one to spin it about and
-// another to roll it over, as places in AXES; and how well a choice fits a
-// view, which is how nearly the first stands upright on the screen and the
-// second lies level. (A view's columns are where the axes point: its top
-// row how far to the right, its middle row how far up.)
-type Grip = readonly [spin: number, roll: number];
-const GRIPS: readonly Grip[] = [[0, 1], [0, 2], [1, 0], [1, 2], [2, 0], [2, 1]];
-const GRIP_HOLDS = 0.15;         // how much better another two axes must fit before a drag changes to them
-const fit = (view: Mat3, [spin, roll]: Grip): number => Math.abs(view[3 + spin]) + Math.abs(view[roll]);
 
 // Arrow keys: the screen axis to roll about, and which way.
 const ROLLS: Record<string, Vec2> = {
@@ -111,13 +101,13 @@ function fromTrackpad(event: WheelEvent): boolean {
 // (for fingers on a screen) whether it has begun to zoom and to twist.
 type Pinch = { scale: number; angle: number; middle: Vec2; zooming: boolean; twisting: boolean };
 
-export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode = 'screen' as OrbitMode } = {}): { orbitMode: OrbitMode } {
+export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode = 'latched' as OrbitMode } = {}): { orbitMode: OrbitMode } {
   let press: Press | null = null;
   let spinning = false;   // whether the wheel events coming now are a trackpad's
   const settings = { orbitMode };
-  // For a two-finger drag on a trackpad about the puzzle's own axes: the two
-  // it has hold of, to spin it about and to roll it over, as places in AXES.
-  let grip: Grip | null = null;
+  // For Steady turntable: horizontal spin direction locked at the start of
+  // each trackpad drag (+1 upright, -1 upside down).
+  let latchedSign: 1 | -1 = 1;
   // And its steps since the fingers last came down, and whether they have
   // left the pad since, the puzzle gliding on.
   type Step = { t: number; dx: number; dy: number; size: number };
@@ -144,6 +134,13 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     svg.dispatchEvent(new CustomEvent(type, { detail: { moved, why, trackpad: !!why } }));
   };
 
+  const latchTurntable = () => {
+    const uy = mat3.apply(cube.view, cube.homeUp)[1];
+    // Hold the previous sign when starting nearly dead-on at a pole (~±8.5°),
+    // so pausing and resuming right on top does not flip on tiny drift.
+    if (Math.abs(uy) >= 0.15) latchedSign = uy < 0 ? -1 : 1;
+  };
+
   // A trackpad step: whether it shows the fingers coming back down (a new
   // drag) or leaving the pad (the drag ends there, though the glide goes on).
   const step = (t: number, dx: number, dy: number) => {
@@ -162,6 +159,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       }
       gliding = false;
       trail = [];
+      latchTurntable();
       spun('spinstart');
     }
     trail.push({ t, dx, dy, size });
@@ -183,6 +181,15 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     }
   };
 
+  // Steady turntable, for a drag `dx` and `dy` pixels (`dy` down): across
+  // spins the puzzle about its own top, the way latched when the drag began;
+  // up and down tips it over. One finger or the mouse on the background
+  // always spins it so, and two fingers on a trackpad do by default.
+  const steady = (dx: number, dy: number) => {
+    cube.turnAbout(cube.homeUp, latchedSign * dx * TURNTABLE_SPEED);
+    cube.orbit(0, dy * TURNTABLE_SPEED);
+  };
+
   // Two fingers moved by `dx` and `dy` pixels on a trackpad (`dy` down).
   const orbit = (dx: number, dy: number) => {
     switch (settings.orbitMode) {
@@ -192,19 +199,11 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         cube.orbit(0, dy * TURNTABLE_SPEED);
         break;
       }
-      case 'own': {
-        // Keep hold of the same two axes until another two fit clearly
-        // better, so that a puzzle sitting between them does not dither.
-        const best = GRIPS.reduce((a, b) => (fit(cube.view, b) > fit(cube.view, a) ? b : a));
-        if (!grip || fit(cube.view, best) > fit(cube.view, grip) + GRIP_HOLDS) grip = best;
-        const [spin, roll] = grip;
-        // Each as it points now: the one up the screen, the other to the right.
-        cube.turnAbout(AXES[spin], Math.sign(cube.view[3 + spin]) * dx * TURNTABLE_SPEED);
-        cube.turnAbout(AXES[roll], Math.sign(cube.view[roll]) * dy * TURNTABLE_SPEED);
+      case 'latched':
+        steady(dx, dy);
         break;
-      }
       case 'screen':
-        cube.orbit(dx * ORBIT_SPEED, dy * ORBIT_SPEED);   // as a one-finger drag on the background
+        cube.orbit(dx * ORBIT_SPEED, dy * ORBIT_SPEED);
         break;
     }
   };
@@ -223,6 +222,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         if (cube.celebrating) return;     // celebration plays uninterrupted
         const at = local(xy);
         press = { start: at, mode: 'orbit', background: true };
+        latchTurntable();
         spun('spinstart');
         const target = event.target instanceof Element ? event.target.closest<SVGElement>('[data-p]') : null;
         if (target && !cube.busy) {
@@ -248,7 +248,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       } else if (press.mode === 'twist') {
         cube.moveDrag(movement);
       } else if (press.mode === 'orbit') {
-        cube.orbit(delta[0] * ORBIT_SPEED, delta[1] * ORBIT_SPEED);
+        steady(delta[0], delta[1]);
       }
     },
 
@@ -283,8 +283,10 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       // The finger left down, if it is the first one, spins the puzzle from
       // where it is now, and the drag ends when that one lifts too.
       if (last && type !== 'wheel') {
-        if (press?.mode === 'pinched') press = { start: press.start, mode: 'orbit', background: true };
-        else spun('spinend', true);
+        if (press?.mode === 'pinched') {
+          press = { start: press.start, mode: 'orbit', background: true };
+          latchTurntable();
+        } else spun('spinend', true);
       }
       return { scale, angle, middle, zooming, twisting } satisfies Pinch;
     },
@@ -302,7 +304,6 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     onWheel: ({ event, first, last }) => {
       if (first) {
         spinning = false;
-        grip = null;
       }
       if (last) {
         // The steps stopped: the fingers lifted still, or the glide ran out.
@@ -316,7 +317,8 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         spinning = true;
         trail = [];
         gliding = false;
-        spun('spinstart');
+        latchTurntable();
+          spun('spinstart');
       }
       if (spinning) {
         step(event.timeStamp, event.deltaX, event.deltaY);
