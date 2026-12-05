@@ -35,7 +35,7 @@ type Queued =
   | { kind: 'shuffle'; count: number }
   | { kind: 'undo' }
   | { kind: 'rewind'; resetView: boolean }
-  | { kind: 'back'; twist: Twist }   // a turn of a reset, played as quickly as a shuffle's
+  | { kind: 'back'; twist: Twist; pace: number }   // a turn of a reset, played as a shuffle's, in `pace` of its time
   | { kind: 'home' };                 // the end of a reset: the view and size back home
 
 // A multi-move rewind driven by one continuous easeInOutCubic curve.
@@ -51,11 +51,44 @@ interface Batch {
 }
 
 const REWIND_CAP_MOVES = 24;
-const REWIND_SOLVE_AFTER = 80;
+const REWIND_SOLVE_AFTER = 24;   // turns, a shuffle's worth: past it, solve rather than play back
 // Expected weight sum of 24 random moves (avg quarters^0.7 ≈ 1.21) + 1 align shift.
 const REWIND_MAX_WEIGHT = REWIND_CAP_MOVES * 1.21 + 0.62;
 const moveWeight = (twist: Twist): number => Math.max(0.5, Math.abs(twist.angle) / QUARTER) ** 0.7;
 const isLayerTurn = (twist: Twist): boolean => twist.signs.some(Boolean) && Math.abs(twist.angle) >= QUARTER - 0.1;
+// How quickly a reset plays its turns, in parts of the time a shuffle gives
+// each. One of fewer than RESET_STEADY turns plays them as a shuffle does.
+// A longer one holds a steady pace for its first RESET_STEADY turns, then
+// speeds up, each turn taking RESET_RAMP of the time of the one before, down
+// to RESET_FLOOR of the steady pace.
+const RESET_STEADY = 12;
+const RESET_RAMP = 0.88;
+const RESET_FLOOR = 0.3 / 0.55;
+const resetShape = (turn: number): number =>
+  turn < RESET_STEADY ? 1 : Math.max(RESET_FLOOR, RESET_RAMP ** (turn - RESET_STEADY + 1));
+// The steady pace is RESET_PACE from RESET_FULL turns on. Between, it eases
+// in from a shuffle's, so that a turn more never makes a reset end sooner:
+// on average each adds a few milliseconds, from the time 11 turns take at a
+// shuffle's pace to the time RESET_FULL take at RESET_PACE. Reckoned in
+// quarter turns of a shuffle's time, for its usual two quarter turns to one
+// half, and a frame or so between one turn and the next.
+const RESET_PACE = 0.55;
+const RESET_FULL = 24;
+const AVERAGE_TURN = (2 + 2 ** 0.7) / 3;
+const BETWEEN_TURNS = 0.08;
+const shapeOf = (turns: number): number => {
+  let sum = 0;
+  for (let i = 0; i < turns; i++) sum += resetShape(i);
+  return sum;
+};
+const resetSteady = (turns: number): number => {
+  if (turns < RESET_STEADY) return 1;
+  if (turns >= RESET_FULL) return RESET_PACE;
+  const short = (RESET_STEADY - 1) * (AVERAGE_TURN + BETWEEN_TURNS);
+  const full = RESET_PACE * AVERAGE_TURN * shapeOf(RESET_FULL) + BETWEEN_TURNS * RESET_FULL;
+  const target = short + (full - short) * (turns - RESET_STEADY + 1) / (RESET_FULL - RESET_STEADY + 1);
+  return (target - BETWEEN_TURNS * turns) / (AVERAGE_TURN * shapeOf(turns));
+};
 
 // The twist being dragged or animated; `perPixel` maps a drag to an angle.
 interface Active extends Twist {
@@ -331,11 +364,12 @@ export class GhostCube extends EventTarget {
     return this;
   }
 
-  // Play everything backwards to solved using easeInOutCubic. Over 24 moves
-  // speeds up to stay within 24-move duration; over 80 moves solves via a
-  // shortest Ghost Cube algorithm instead. With `resetView` it is a reset: each
-  // turn plays on its own, timed as a shuffle's, the view and size then glide
-  // back home, and nothing interrupts it. With `interrupt`, cancels
+  // Play everything backwards to solved using easeInOutCubic, quickened to
+  // take no longer than 24 moves would; over 24 moves it solves via a
+  // shortest Ghost Cube algorithm instead. With `resetView` it is a reset:
+  // each turn plays on its own, timed as a shuffle's (from 12 turns, easing
+  // quicker and speeding up after the 12th), the view and size then glide
+  // home, and nothing interrupts it. With `interrupt`, cancels
   // queued/in-flight moves first.
   rewind({ resetView = false, interrupt = false } = {}): this {
     if (this.#celebrating || this.#resetting) return this;
@@ -585,6 +619,11 @@ export class GhostCube extends EventTarget {
   }
   // Ease to a zoom, rather than jump to it.
   zoomTo(zoom: number, duration = 600): void {
+    // Already there: nothing to ease, and nothing (a reset) to wait on it.
+    if (Math.abs(this.renderer.zoom - zoom) < 1e-4) {
+      this.#zooming = null;
+      return;
+    }
     this.#zooming = { from: this.renderer.zoom, to: zoom, start: performance.now(), duration };
   }
 
@@ -635,7 +674,9 @@ export class GhostCube extends EventTarget {
   //          where the point is as far from one face as the other, a line
   //          down the middle of the row. Should the turn chosen hardly follow
   //          the drag as the puzzle is seen now, the other one of the two is
-  //          taken, and failing that the closest match.
+  //          taken, and failing that the closest match. A face the offset
+  //          layers block strains against them, rather than giving way to
+  //          the other.
   // `row` is the axis of the row the drag ran along, for the far side.
   turnFor(piece: number, point: Vec3, drag: Vec2, rule: DragRule = 'far'): { axis: number; speed: Vec2; size: number; blocked: boolean; row: number | null } | null {
     const travel = Math.hypot(...drag);
@@ -652,6 +693,7 @@ export class GhostCube extends EventTarget {
     const usable = options.filter((o) => o.size > reach).sort((a, b) => b.match - a.match);
     let pick = usable.at(0);
     let rowAxis: number | null = null;
+    let chosen = false;   // whether Far side chose between the row's two faces
     if (rule === 'far') {
       const { pos } = this.puzzle.pieces[piece];
       // An outer Y layer at the ghost offset sits turned, its rows with it.
@@ -668,13 +710,18 @@ export class GhostCube extends EventTarget {
       // Turning about one of the two carries the point along the row as fast
       // as the point is far along the other: so the further one first.
       const order = Math.abs(cell[b]) >= Math.abs(cell[a]) ? [a, b] : [b, a];
-      pick = order.map((axis) => options[axis]).find((o) => o.size > reach && o.match > FAR_MATCH) ?? pick;
+      const face = order.map((axis) => options[axis]).find((o) => o.size > reach && o.match > FAR_MATCH);
+      chosen = !!face;
+      pick = face ?? pick;
     }
     if (pick && !this.puzzle.canTurn(pick.axis)) {
       // The layers are offset, so only the Y axis is free. Take it if the
       // drag plausibly meant that; otherwise engage blocked-layer tension so
       // the pushed cubies visibly stress and shift against the jammed cut.
-      const free = usable.find((o) => o.axis === 1 && o.match > 0.5);
+      // Not once Far side has chosen its face: the other face of the row is
+      // the one the press was nearer, and turning it instead would hide that
+      // the layers are what is stopping the face asked for.
+      const free = chosen ? undefined : usable.find((o) => o.axis === 1 && o.match > 0.5);
       if (!free) return { axis: pick.axis, speed: pick.speed, size: pick.size, blocked: true, row: rowAxis };
       pick = free;
     }
@@ -868,8 +915,8 @@ export class GhostCube extends EventTarget {
     const turnCount = all.filter(isLayerTurn).length;
     let moves: Twist[];
     if (turnCount > REWIND_SOLVE_AFTER || !all.length) {
-      // Over 80 moves: compute a short Ghost Cube super-cube solution instead of
-      // rewinding every move in history.
+      // Past REWIND_SOLVE_AFTER turns: compute a Ghost Cube super-cube
+      // solution instead of rewinding every move in history.
       moves = [];
       if (!this.puzzle.aligned) moves.push(this.#shiftTwist());
       moves.push(...solveGhostCube(this.puzzle));
@@ -879,9 +926,13 @@ export class GhostCube extends EventTarget {
       moves = relevant.reverse().map((tw) => ({ ...tw, angle: -tw.angle }));
     }
     if (resetView) {
-      // A reset plays its turns one by one, timed as a shuffle's are, then
-      // brings the view home.
-      this.#queue.unshift(...moves.map((twist): Queued => ({ kind: 'back', twist })), { kind: 'home' });
+      // A reset plays its turns one by one, timed as a shuffle's are (a
+      // long one quicker, and quicker still after the first few: see
+      // resetSteady), then brings the view home.
+      const turns = moves.filter(isLayerTurn).length;
+      const steady = resetSteady(turns);
+      const pace = (i: number) => (turns < RESET_STEADY ? 1 : steady * resetShape(i));
+      this.#queue.unshift(...moves.map((twist, i): Queued => ({ kind: 'back', twist, pace: pace(i) })), { kind: 'home' });
       this.#changed('undo');
       return;
     }
@@ -892,7 +943,7 @@ export class GhostCube extends EventTarget {
   #next(now: number): void {
     const item = this.#queue.shift();
     if (!item) return;
-    let twist: Twist, fast = false, scramble = false, undo = false;
+    let twist: Twist, fast = false, scramble = false, undo = false, pace = 1;
     switch (item.kind) {
       case 'shuffle':
         this.#startShuffle(item.count);
@@ -903,6 +954,7 @@ export class GhostCube extends EventTarget {
       case 'back':
         twist = item.twist;
         fast = undo = true;
+        pace = item.pace;
         break;
       case 'home':
         this.#home();
@@ -941,7 +993,7 @@ export class GhostCube extends EventTarget {
     this.#motion = {
       from: 0, to: twist.angle, start: now, easing: express ? ease.whip : ease.inOut,
       record: undo ? null : scramble ? this.#earlier : this.history,
-      duration: (fast ? 0.44 : 1) * this.speed * quarters ** 0.7,
+      duration: (fast ? 0.44 : 1) * pace * this.speed * quarters ** 0.7,
       flair: express,
       source: undo ? 'undo' : scramble ? 'scramble' : 'player',
     };

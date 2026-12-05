@@ -31,6 +31,26 @@ if (import.meta.env.DEV) void import('./dev').then(({ devPanel }) => devPanel(in
 window.cube = cube;
 welcome();
 
+// ───── Focus ring ─────
+
+// Which way the page was last used, kept on <html> as `data-modality`: a key,
+// or the mouse (a trackpad too), or a finger. Using the puzzle leaves the
+// focus where it was, on the button a key last reached, say, and with the
+// mouse or a finger the stylesheet hides that button's ring until a key is
+// pressed again. Watched on the way down, before anything can stop them, and
+// by `pointerdown` rather than `mousedown`: a press on the puzzle is cancelled,
+// to keep it from selecting the page's text, and so brings no `mousedown`.
+const usedBy = (modality: 'keyboard' | 'mouse' | 'touch') => { document.documentElement.dataset.modality = modality; };
+const HELD_KEYS = ['Shift', 'Meta', 'Control', 'Alt', 'CapsLock'];
+document.addEventListener('keydown', (event) => {
+  // Not a key held for the mouse's sake (Shift to turn the puzzle on the
+  // screen, ⌘ to zoom), nor a shortcut such as ⌘Z.
+  if (HELD_KEYS.includes(event.key) || event.metaKey || event.ctrlKey || event.altKey) return;
+  usedBy('keyboard');
+}, { capture: true });
+document.addEventListener('pointerdown', (event) => usedBy(event.pointerType === 'touch' ? 'touch' : 'mouse'), { capture: true });
+document.addEventListener('wheel', () => usedBy('mouse'), { capture: true, passive: true });
+
 // ───── Status ─────
 
 const toast = $('#toast');

@@ -229,6 +229,12 @@ button {
   svg { width: 16px; height: 16px; }
 }
 
+/* Used with the mouse or a finger since the last key (see src/main.ts), the
+   focus stays where it was, but without its ring. */
+:root[data-modality="mouse"], :root[data-modality="touch"] {
+  & :focus-visible { outline: none; }
+}
+
 #shift {
   position: relative;
   z-index: 1;
