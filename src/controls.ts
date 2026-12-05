@@ -2,6 +2,7 @@
 //   drag a piece        twist the layer you grabbed (snaps to the nearest rest), which layer
 //                       being chosen in one of PICK_MODES
 //   drag the background spin the whole puzzle (Steady turntable)
+//   wheel button        held down, drag anywhere to spin it the same way, pieces too
 //   two fingers         pinch to zoom, turn to turn the puzzle on the screen, drag to spin it
 //   trackpad            drag two fingers to orbit the puzzle (in one of ORBIT_MODES), with Shift
 //                       to turn it on the screen, pinch to zoom
@@ -16,6 +17,9 @@ import { mat3 } from './math';
 import type { Vec2, Vec3 } from './math';
 
 const DRAG_THRESHOLD = 6;        // pixels before a press becomes a drag
+const LINE = 40;                 // pixels a browser scrolls for a line of a mouse wheel
+const WHEEL_BUTTON = 1;          // the wheel pressed, as a press's `button` says it
+const WHEEL_BUTTONS = 4;         // ...and as `buttons`, the ones held down, does
 const ORBIT_SPEED = 0.0075;      // radians per pixel
 // Two fingers dragged together on a screen never keep quite the same gap or
 // angle between them. They zoom only once the gap has changed this much,
@@ -100,13 +104,26 @@ type Press = { start: Vec2; background?: boolean } & (
 // Moving sideways gives it away, as a wheel only turns up and down; and the
 // browsers that still give the old `wheelDeltaY` give it as exactly three
 // times the delta, the other way, for smooth scrolling, and not for a wheel.
-function fromTrackpad(event: WheelEvent): boolean {
-  if (event.deltaX) return true;
-  if (event.deltaMode !== WheelEvent.DOM_DELTA_PIXEL) return false;
+// Except for a wheel turned exactly one line or a few at a time, which comes
+// as 40 pixels a line, `wheelDeltaY` 120: macOS's own wheel steps are
+// fractions of a line, but a tool such as Scroll Reverser, with its step
+// size set, sets each notch to whole lines. A trackpad's steps are rarely
+// that, and never so first, before its fingers have got going.
+// `wheelGuess` also says what gave it away, for the dev panel.
+export function wheelGuess(event: WheelEvent): { trackpad: boolean; why: string } {
+  if (event.deltaX) return { trackpad: true, why: 'it moved sideways' };
+  if (event.deltaMode !== WheelEvent.DOM_DELTA_PIXEL) return { trackpad: false, why: 'it came in lines or pages' };
+  if (event.deltaY && event.deltaY % LINE === 0) return { trackpad: false, why: 'it came in whole lines of 40 pixels' };
   const old = (event as WheelEvent & { wheelDeltaY?: number }).wheelDeltaY;
-  if (old) return old === -3 * event.deltaY;
-  return Math.abs(event.deltaY) < 50;   // without it: a wheel's steps are big
+  if (old) {
+    return old === -3 * event.deltaY
+      ? { trackpad: true, why: 'wheelDeltaY was −3 × deltaY' }
+      : { trackpad: false, why: 'wheelDeltaY was not −3 × deltaY' };
+  }
+  // Without it: a wheel's steps are big.
+  return Math.abs(event.deltaY) < 50 ? { trackpad: true, why: 'a small step' } : { trackpad: false, why: 'a big step' };
 }
+const fromTrackpad = (event: WheelEvent): boolean => wheelGuess(event).trackpad;
 
 // How a pinch stood at its last step: its scale and angle (in degrees) as
 // the gesture library keeps them, the point between the two fingers, and
@@ -239,7 +256,9 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         press = { start: at, mode: 'orbit', background: true };
         latchTurntable();
         spun('spinstart');
-        const target = event.target instanceof Element ? event.target.closest<SVGElement>('[data-p]') : null;
+        // Pressed with the wheel, a piece spins the puzzle as the background does.
+        const wheelButton = 'button' in event && event.button === WHEEL_BUTTON;
+        const target = event.target instanceof Element && !wheelButton ? event.target.closest<SVGElement>('[data-p]') : null;
         if (target && !cube.busy) {
           const piece = Number(target.dataset.p);
           const point = cube.renderer.hitPoint(piece, Number(target.dataset.f), at[0], at[1]);
@@ -351,8 +370,13 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     },
   }, {
     eventOptions: { passive: false },
-    drag: { pointer: { touch: true, capture: false, keys: false } },
+    drag: { pointer: { touch: true, capture: false, keys: false, buttons: [1, WHEEL_BUTTONS] } },
     pinch: { pointer: { touch: true }, modifierKey: ['ctrlKey', 'metaKey'], scaleBounds: { min: 1e-3, max: 1e3 } },
+  });
+
+  // Elsewhere than a Mac, pressing the wheel begins the browser's own scrolling.
+  svg.addEventListener('mousedown', (event) => {
+    if (event.button === WHEEL_BUTTON) event.preventDefault();
   });
 
   window.addEventListener('keydown', (event) => {

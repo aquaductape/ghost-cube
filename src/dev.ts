@@ -3,7 +3,7 @@
 // leaves it out entirely.
 
 import '../styles/dev.css';
-import { ORBIT_MODES, PICK_MODES } from './controls';
+import { ORBIT_MODES, PICK_MODES, wheelGuess } from './controls';
 import type { ControlSettings } from './controls';
 import type { GhostCube } from './cube';
 import { add, mat3, scale, sub } from './math';
@@ -13,6 +13,12 @@ const ORBIT_KEY = 'ghost-cube-dev-orbit';
 const PICK_KEY = 'ghost-cube-dev-pick';
 const AXES_KEY = 'ghost-cube-dev-axes';
 const PAINT_KEY = 'ghost-cube-dev-paint';
+const WHEEL_ID = 'ghost-cube-dev-wheel';
+// The Scroll wheel section, kept for when a scroll needs looking into: set
+// this to show it, and its log, again.
+const SHOW_WHEEL = false;
+const WHEEL_GAP = 250;     // ms without a step that ends a scroll, for the readout
+const WHEEL_KEEP = 3000;   // steps kept for copying
 const AXIS_REACH = 2.7;   // cubies from the centre each way, the puzzle being 1.5
 // On a phone, or a window as narrow as one, the sections start closed.
 const SMALL = '(pointer: coarse), (max-width: 600px)';
@@ -121,7 +127,22 @@ export function devPanel(settings: ControlSettings, cube: GhostCube): void {
     ...picker(PICK_KEY, PICK_KEY, PICK_MODES, () => settings.pickMode, (mode) => { settings.pickMode = mode; paint(); }),
     paintToggle);
 
-  panel.append(orbit, pick);
+  // Scroll wheel: what the last scroll was taken for, a trackpad or a mouse
+  // wheel, and why; and every step since Clear, to copy and send.
+  const seen = document.createElement('p');
+  seen.className = 'dev-about';
+  seen.textContent = 'Scroll over the puzzle to see what it is taken for.';
+  const actions = document.createElement('div');
+  actions.className = 'dev-choices';
+  const copy = document.createElement('button');
+  copy.type = 'button';
+  const clear = document.createElement('button');
+  clear.type = 'button';
+  clear.textContent = 'Clear';
+  actions.append(copy, clear);
+  const wheel = section('Scroll wheel', WHEEL_ID, seen, actions);
+
+  panel.append(orbit, pick, ...(SHOW_WHEEL ? [wheel] : []));
   document.body.append(panel);
 
   const NS = 'http://www.w3.org/2000/svg';
@@ -244,7 +265,7 @@ export function devPanel(settings: ControlSettings, cube: GhostCube): void {
   };
   svg?.addEventListener('pointermove', (event) => { if (event.pointerType !== 'touch' && !event.buttons) pointed = centreUnder(event); });
   svg?.addEventListener('pointerleave', () => { pointed = null; });
-  svg?.addEventListener('pointerdown', (event) => { held = centreUnder(event); });
+  svg?.addEventListener('pointerdown', (event) => { held = event.button === 0 ? centreUnder(event) : null; });
   window.addEventListener('pointerup', () => { held = null; });
   window.addEventListener('pointercancel', () => { held = null; });
 
@@ -300,4 +321,62 @@ export function devPanel(settings: ControlSettings, cube: GhostCube): void {
     }
   }
   paint();
+  // ───── Scroll wheel ─────
+
+  if (!SHOW_WHEEL) return;
+  type Step = { t: number; dx: number; dy: number; mode: number; wx?: number; wy?: number; keys?: string; trackpad: boolean };
+  let log: Step[] = [];
+  let run: Step[] = [];
+  let wheelWhy = '', padWhy = '';   // what the scroll's first step, and its first like a trackpad's, gave away
+  const showCount = () => { copy.textContent = `Copy log (${log.length} steps)`; };
+  showCount();
+  svg?.addEventListener('wheel', (event) => {
+    const old = event as WheelEvent & { wheelDeltaX?: number; wheelDeltaY?: number };
+    const keys = [event.ctrlKey && 'ctrl', event.metaKey && 'cmd', event.shiftKey && 'shift', event.altKey && 'alt'].filter(Boolean).join('+');
+    const guess = wheelGuess(event);
+    const step: Step = {
+      t: Math.round(event.timeStamp * 10) / 10, dx: event.deltaX, dy: event.deltaY, mode: event.deltaMode,
+      ...(old.wheelDeltaX !== undefined ? { wx: old.wheelDeltaX, wy: old.wheelDeltaY } : {}),
+      ...(keys ? { keys } : {}),
+      trackpad: guess.trackpad,
+    };
+    log.push(step);
+    if (log.length > WHEEL_KEEP) log = log.slice(-WHEEL_KEEP);
+    showCount();
+    // A new scroll after a pause. As the controls do, a scroll counts as a
+    // trackpad's from its first step that looks like one.
+    const last = run[run.length - 1];
+    if (!last || step.t - last.t > WHEEL_GAP) {
+      run = [];
+      wheelWhy = guess.why;
+      padWhy = '';
+    }
+    run.push(step);
+    if (guess.trackpad && !padWhy) padWhy = guess.why;
+    if (keys === 'ctrl' || keys === 'cmd') {
+      seen.textContent = `Last scroll: a pinch or ${keys}-scroll, which zooms (${run.length} steps)`;
+      return;
+    }
+    const from = run.findIndex((s) => s.trackpad);
+    seen.textContent = from < 0
+      ? `Last scroll: a mouse wheel, which zooms, as ${wheelWhy} (${run.length} steps)`
+      : `Last scroll: a trackpad, which spins it, as ${padWhy}${from ? ` from step ${from + 1}` : ''} (${run.length} steps)`;
+  }, { passive: true });
+  clear.addEventListener('click', () => { log = []; run = []; showCount(); });
+  copy.addEventListener('click', async () => {
+    const text = JSON.stringify({ browser: navigator.userAgent, pixelRatio: devicePixelRatio, steps: log.map(({ trackpad, ...rest }) => ({ ...rest, seenAs: trackpad ? 'trackpad' : 'wheel' })) });
+    try {
+      await navigator.clipboard.writeText(text);
+      copy.textContent = `Copied ${log.length} steps`;
+      setTimeout(showCount, 1500);
+    } catch {
+      // No clipboard here: hand it over in a box to copy by hand.
+      const box = document.createElement('textarea');
+      box.className = 'dev-log';
+      box.value = text;
+      box.readOnly = true;
+      wheel.append(box);
+      box.select();
+    }
+  });
 }
