@@ -1,8 +1,10 @@
 // Pointer and keyboard input.
-//   drag a piece        twist the layer you grabbed (snaps to the nearest rest)
+//   drag a piece        twist the layer you grabbed (snaps to the nearest rest), which layer
+//                       being chosen in one of PICK_MODES
 //   drag the background spin the whole puzzle (Steady turntable)
 //   two fingers         pinch to zoom, turn to turn the puzzle on the screen, drag to spin it
-//   trackpad            drag two fingers to orbit the puzzle (in one of ORBIT_MODES), pinch to zoom
+//   trackpad            drag two fingers to orbit the puzzle (in one of ORBIT_MODES), with Shift
+//                       to turn it on the screen, pinch to zoom
 //   mouse wheel         zoom
 //   R L U D F B M E S   turn a layer clockwise, Shift for anticlockwise
 //   x y z, arrow keys   turn the whole puzzle
@@ -67,6 +69,17 @@ export const ORBIT_MODES = {
 } as const;
 export type OrbitMode = keyof typeof ORBIT_MODES;
 
+// The ways a drag on a piece can choose which layer it turns (see
+// GhostCube.turnFor).
+export const PICK_MODES = {
+  far: {
+    name: 'Far side',
+    about: 'Of the two faces sharing the row you drag along, turns the one further from the spot you pressed',
+  },
+  match: { name: 'Closest path', about: 'Turns the layer that would carry the spot you pressed most nearly along your drag' },
+} as const;
+export type PickMode = keyof typeof PICK_MODES;
+
 // Arrow keys: the screen axis to roll about, and which way.
 const ROLLS: Record<string, Vec2> = {
   ArrowLeft: [1, -1], ArrowRight: [1, 1], ArrowUp: [0, -1], ArrowDown: [0, 1],
@@ -100,10 +113,12 @@ function fromTrackpad(event: WheelEvent): boolean {
 // (for fingers on a screen) whether it has begun to zoom and to twist.
 type Pinch = { scale: number; angle: number; middle: Vec2; zooming: boolean; twisting: boolean };
 
-export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode = 'latched' as OrbitMode } = {}): { orbitMode: OrbitMode } {
+export interface ControlSettings { orbitMode: OrbitMode; pickMode: PickMode }
+
+export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode = 'latched', pickMode = 'far' }: Partial<ControlSettings> = {}): ControlSettings {
   let press: Press | null = null;
   let spinning = false;   // whether the wheel events coming now are a trackpad's
-  const settings = { orbitMode };
+  const settings: ControlSettings = { orbitMode, pickMode };
   // For Steady turntable: horizontal spin direction locked at the start of
   // each trackpad drag (+1 upright, -1 upside down).
   let latchedSign: 1 | -1 = 1;
@@ -243,7 +258,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       if (pinching || press.mode === 'pinched') return;
       if (press.mode === 'pending') {
         if (Math.hypot(...movement) > DRAG_THRESHOLD) {
-          press = { start: press.start, mode: cube.beginDrag(press.piece, press.point, movement) ? 'twist' : 'idle' };
+          press = { start: press.start, mode: cube.beginDrag(press.piece, press.point, movement, settings.pickMode) ? 'twist' : 'idle' };
         }
       } else if (press.mode === 'twist') {
         cube.moveDrag(movement);
@@ -325,7 +340,13 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         step(event.timeStamp, event.deltaX, event.deltaY);
         const inverted = (event as WheelEvent & { webkitDirectionInvertedFromDevice?: boolean }).webkitDirectionInvertedFromDevice ?? true;
         const fingers = inverted ? -1 : 1;
-        orbit(fingers * event.deltaX, fingers * event.deltaY);
+        const [dx, dy] = [fingers * event.deltaX, fingers * event.deltaY];
+        // With Shift held they turn it on the screen instead, as turning two
+        // fingers on a phone does: right or down clockwise, left or up
+        // anticlockwise. (Some browsers hand a scroll with Shift held on as
+        // sideways, which turns it the same way.)
+        if (event.shiftKey) cube.turnView((dx + dy) * TURNTABLE_SPEED);
+        else orbit(dx, dy);
       } else cube.zoomBy(Math.exp(-event.deltaY * 0.0012));
     },
   }, {

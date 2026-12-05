@@ -34,7 +34,9 @@ type Queued =
   | { kind: 'shift' }
   | { kind: 'shuffle'; count: number }
   | { kind: 'undo' }
-  | { kind: 'rewind'; resetView: boolean };
+  | { kind: 'rewind'; resetView: boolean }
+  | { kind: 'back'; twist: Twist }   // a turn of a reset, played as quickly as a shuffle's
+  | { kind: 'home' };                 // the end of a reset: the view and size back home
 
 // A multi-move rewind driven by one continuous easeInOutCubic curve.
 interface Batch {
@@ -101,6 +103,12 @@ interface Strain {
 
 const STRAIN_MAX = 5.5 * DEG;
 const STRAIN_SHIFT = 0.055;
+
+// How a drag on a piece chooses the layer it turns (see turnFor).
+export type DragRule = 'match' | 'far';
+// The far side's turn is taken only if it follows the drag at least this
+// nearly as the puzzle is seen (1 is exactly along it).
+const FAR_MATCH = 0.3;
 
 // A number on its way from one value to another.
 interface Tween {
@@ -193,6 +201,9 @@ export class GhostCube extends EventTarget {
   #motion: Motion | null = null;
   #viewMotion: ViewMotion | null = null;
   #dragging = false;
+  // What the drag going on grabbed: the piece, the axis of the layer it
+  // turns (or strains), and the row it was dragged along (Far side only).
+  #grab: { piece: number; axis: number; row: number | null; blocked: boolean } | null = null;
   #dirty = true;
   #wasSolved = true;
   // Armed after a shuffle action (or enough manual multi-axis scrambling)
@@ -235,6 +246,10 @@ export class GhostCube extends EventTarget {
     requestAnimationFrame(frame);
   }
 
+  // The drag going on, if a piece is being dragged: see #grab.
+  get grab(): { readonly piece: number; readonly axis: number; readonly row: number | null; readonly blocked: boolean } | null {
+    return this.#dragging ? this.#grab : null;
+  }
   get busy(): boolean { return !!(this.#opening || this.#celebrating || this.#resetting || this.#batch || this.#active || this.#queue.length); }
   get opening(): boolean { return !!this.#opening; }
   get celebrating(): boolean { return !!this.#celebrating; }
@@ -318,9 +333,10 @@ export class GhostCube extends EventTarget {
 
   // Play everything backwards to solved using easeInOutCubic. Over 24 moves
   // speeds up to stay within 24-move duration; over 80 moves solves via a
-  // shortest Ghost Cube algorithm instead. With `resetView`, also glides the
-  // view and size back to home, uninterrupted (a reset); with `interrupt`,
-  // cancels queued/in-flight moves first.
+  // shortest Ghost Cube algorithm instead. With `resetView` it is a reset: each
+  // turn plays on its own, timed as a shuffle's, the view and size then glide
+  // back home, and nothing interrupts it. With `interrupt`, cancels
+  // queued/in-flight moves first.
   rewind({ resetView = false, interrupt = false } = {}): this {
     if (this.#celebrating || this.#resetting) return this;
     // Back to the view as well: that is a reset, and plays through.
@@ -575,34 +591,20 @@ export class GhostCube extends EventTarget {
   // ───── Dragging a layer ─────
 
   // `piece` and `point` come from the renderer's hit test; `drag` is the
-  // pointer's travel so far in pixels. Returns false if nothing can respond.
-  beginDrag(piece: number, point: Vec3, drag: Vec2): boolean {
+  // pointer's travel so far in pixels; `rule` is how the layer to turn is
+  // chosen (see turnFor). Returns false if nothing can respond.
+  beginDrag(piece: number, point: Vec3, drag: Vec2, rule: DragRule = 'far'): boolean {
     if (this.busy) return false;
     this.#strain = null;
-    const travel = Math.hypot(...drag);
-    const options = [0, 1, 2].map((axis) => {
-      const speed = this.renderer.screenVelocity(point, axis);
-      const size = Math.hypot(...speed);
-      return { axis, speed, size, match: size ? Math.abs(drag[0] * speed[0] + drag[1] * speed[1]) / (size * travel) : 0 };
-    });
-    const reach = Math.max(...options.map((o) => o.size)) * 0.2;
-    const usable = options.filter((o) => o.size > reach).sort((a, b) => b.match - a.match);
-    let pick = usable.at(0);
-    if (pick && !this.puzzle.canTurn(pick.axis)) {
-      // The layers are offset, so only the Y axis is free. Take it if the
-      // drag plausibly meant that; otherwise engage blocked-layer tension so
-      // the pushed cubies visibly stress and shift against the jammed cut.
-      const free = usable.find((o) => o.axis === 1 && o.match > 0.5);
-      if (free) {
-        pick = free;
-      } else {
-        this.#beginStrain(piece, pick.axis, pick.speed, pick.size, drag);
-        return true;
-      }
-    }
-    if (!pick) return false;
+    const turn = this.turnFor(piece, point, drag, rule);
+    if (!turn) return false;
 
-    const { axis, speed, size } = pick;
+    const { axis, speed, size } = turn;
+    this.#grab = { piece, axis, row: turn.row, blocked: turn.blocked };
+    if (turn.blocked) {
+      this.#beginStrain(piece, axis, speed, size, drag);
+      return true;
+    }
     const layer = this.puzzle.pieces[piece].pos[axis];
     this.#active = {
       axis,
@@ -614,6 +616,69 @@ export class GhostCube extends EventTarget {
     this.#dragging = true;
     this.moveDrag(drag);
     return true;
+  }
+
+  // The turn a drag on a piece asks for: the axis of the layer the piece is
+  // in, how the grabbed point crosses the screen as it turns (`speed`, pixels
+  // per radian, and its `size`), and whether the layers being out of
+  // alignment blocks it. Nothing is changed. The rules it can go by:
+  //
+  //   match  The turn that would carry the point most nearly along the drag.
+  //
+  //   far    First the row the drag runs along, of the three through the
+  //          piece (one along each axis, as the piece's layer sits). That row
+  //          is in two layers, and it is the one further from the point that
+  //          turns. Pressing a row's near half to one face turns the other
+  //          face, as on an ordinary cube the sticker pressed says which: a
+  //          drag along the front's top row turns the top, and the same drag
+  //          on that row's top stickers turns the front. The halves meet
+  //          where the point is as far from one face as the other, a line
+  //          down the middle of the row. Should the turn chosen hardly follow
+  //          the drag as the puzzle is seen now, the other one of the two is
+  //          taken, and failing that the closest match.
+  // `row` is the axis of the row the drag ran along, for the far side.
+  turnFor(piece: number, point: Vec3, drag: Vec2, rule: DragRule = 'far'): { axis: number; speed: Vec2; size: number; blocked: boolean; row: number | null } | null {
+    const travel = Math.hypot(...drag);
+    // How nearly a movement across the screen lies along the drag, either way: 1 is along it.
+    const along = (v: Vec2): number => {
+      const size = Math.hypot(...v);
+      return size && travel ? Math.abs(drag[0] * v[0] + drag[1] * v[1]) / (size * travel) : 0;
+    };
+    const options = [0, 1, 2].map((axis) => {
+      const speed = this.renderer.screenVelocity(point, axis);
+      return { axis, speed, size: Math.hypot(...speed), match: along(speed) };
+    });
+    const reach = Math.max(...options.map((o) => o.size)) * 0.2;
+    const usable = options.filter((o) => o.size > reach).sort((a, b) => b.match - a.match);
+    let pick = usable.at(0);
+    let rowAxis: number | null = null;
+    if (rule === 'far') {
+      const { pos } = this.puzzle.pieces[piece];
+      // An outer Y layer at the ghost offset sits turned, its rows with it.
+      const sits = mat3.rotation(AXES[1], this.puzzle.baseAngle(1, pos[1]));
+      const cell = mat3.apply(mat3.transpose(sits), point);
+      const rows = [0, 1, 2].map((axis) => {
+        const run = this.renderer.screenTravel(point, mat3.apply(sits, AXES[axis]));
+        return { axis, size: Math.hypot(...run), match: along(run) };
+      });
+      const seen = Math.max(...rows.map((r) => r.size)) * 0.2;   // a row pointing at the eye has no direction to drag along
+      const row = rows.filter((r) => r.size > seen).sort((a, b) => b.match - a.match)[0];
+      rowAxis = row.axis;
+      const [a, b] = [0, 1, 2].filter((axis) => axis !== row.axis);
+      // Turning about one of the two carries the point along the row as fast
+      // as the point is far along the other: so the further one first.
+      const order = Math.abs(cell[b]) >= Math.abs(cell[a]) ? [a, b] : [b, a];
+      pick = order.map((axis) => options[axis]).find((o) => o.size > reach && o.match > FAR_MATCH) ?? pick;
+    }
+    if (pick && !this.puzzle.canTurn(pick.axis)) {
+      // The layers are offset, so only the Y axis is free. Take it if the
+      // drag plausibly meant that; otherwise engage blocked-layer tension so
+      // the pushed cubies visibly stress and shift against the jammed cut.
+      const free = usable.find((o) => o.axis === 1 && o.match > 0.5);
+      if (!free) return { axis: pick.axis, speed: pick.speed, size: pick.size, blocked: true, row: rowAxis };
+      pick = free;
+    }
+    return pick ? { axis: pick.axis, speed: pick.speed, size: pick.size, blocked: false, row: rowAxis } : null;
   }
 
   #beginStrain(grabbed: number, axis: number, speed: Vec2, size: number, drag: Vec2): void {
@@ -813,7 +878,14 @@ export class GhostCube extends EventTarget {
       const relevant = resetView ? all.filter((tw) => tw.signs.some(Boolean)) : all;
       moves = relevant.reverse().map((tw) => ({ ...tw, angle: -tw.angle }));
     }
-    this.#startBatch(now, moves, null, 'undo', resetView, true);
+    if (resetView) {
+      // A reset plays its turns one by one, timed as a shuffle's are, then
+      // brings the view home.
+      this.#queue.unshift(...moves.map((twist): Queued => ({ kind: 'back', twist })), { kind: 'home' });
+      this.#changed('undo');
+      return;
+    }
+    this.#startBatch(now, moves, null, 'undo', false, true);
   }
 
   // Start playing the next thing in the queue.
@@ -827,6 +899,14 @@ export class GhostCube extends EventTarget {
         return;
       case 'rewind':
         this.#startRewind(now, item.resetView);
+        return;
+      case 'back':
+        twist = item.twist;
+        fast = undo = true;
+        break;
+      case 'home':
+        this.#home();
+        this.#changed('undo');
         return;
       case 'undo': {
         const last = this.history.pop();

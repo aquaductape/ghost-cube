@@ -1437,6 +1437,18 @@ export class Renderer {
     }
   }
 
+  // For tools that draw over the pieces: the element a piece is drawn in, and
+  // where points on its face `f` (in the piece's own coordinates) land on the
+  // screen as it was drawn last, or null while that face is turned away.
+  pieceGroup(p: number): SVGGElement { return this.#nodes[p].group; }
+  onFace(p: number, f: number, points: readonly Vec3[]): Vec2[] | null {
+    const piece = this.#puzzle.pieces[p], face = piece.faces[f];
+    const { world, shift } = this.#placement(piece, p);
+    const anchor = add(mat3.apply(world, face.verts[0]), shift);
+    if (dot(mat3.apply(world, face.normal), sub(EYE, anchor)) <= 0) return null;
+    return points.map((v) => this.project(add(mat3.apply(world, v), shift)));
+  }
+
   // Where a screen point lands on a given face, in grid coordinates as drawn.
   hitPoint(p: number, f: number, x: number, y: number): Vec3 {
     const piece = this.#puzzle.pieces[p], face = piece.faces[f];
@@ -1450,10 +1462,15 @@ export class Renderer {
 
   // Screen velocity (pixels per radian) of a grid point turning about an axis.
   screenVelocity(point: Vec3, axis: number): Vec2 {
+    return this.screenTravel(point, cross(AXES[axis], point));
+  }
+
+  // How far across the screen (pixels per cubie) a grid point goes, moved along `along`.
+  screenTravel(point: Vec3, along: Vec3): Vec2 {
     const { toView } = this.#last;
     const step = 1e-3;
     const a = this.project(mat3.apply(toView, point));
-    const b = this.project(mat3.apply(toView, add(point, scale(cross(AXES[axis], point), step))));
+    const b = this.project(mat3.apply(toView, add(point, scale(along, step))));
     return [(b[0] - a[0]) / step, (b[1] - a[1]) / step];
   }
 }

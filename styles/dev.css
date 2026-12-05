@@ -13,7 +13,34 @@
   color: var(--ink);
   font-size: 0.78rem;
 
-  .dev-head { display: flex; align-items: center; gap: 7px; margin-bottom: 6px; color: var(--muted); }
+  /* Each section folds away under its name. */
+  .dev-section + .dev-section { margin-top: 8px; padding-top: 7px; border-top: 1px dashed var(--line); }
+  .dev-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    color: var(--muted);
+    list-style: none;
+    cursor: pointer;
+    user-select: none;
+  }
+  .dev-head::-webkit-details-marker { display: none; }
+  /* A chevron: pointing down while open, to the right while folded. */
+  .dev-head::after {
+    content: '';
+    flex: none;
+    width: 5px;
+    height: 5px;
+    margin: 0 3px 2px auto;
+    padding: 0;
+    border: solid currentColor;
+    border-width: 0 1.5px 1.5px 0;
+    rotate: 45deg;
+    transition: rotate 0.15s;
+  }
+  .dev-section:not([open]) > .dev-head::after { rotate: -45deg; margin-bottom: 0; }
+  .dev-head > span:last-of-type { margin-right: 10px; }
+  .dev-section[open] > .dev-head { margin-bottom: 6px; }
   .dev-tag {
     padding: 1px 5px;
     border-radius: 4px;
@@ -57,4 +84,15 @@
   line.back { stroke-dasharray: 5 5; opacity: 0.6; }
   circle, text { fill: currentColor; }
   text { stroke: rgb(0 0 0 / 0.55); stroke-width: 3px; paint-order: stroke; }
+}
+
+/* Painted areas, drawn inside each piece's own group (see src/dev.ts). Each
+   strength is see-through as a whole, so parts overlapping on a face do not
+   darken each other. */
+.dev-paint {
+  pointer-events: none;
+
+  polygon { fill: #ff2bd6; stroke: none; }
+  .owned { opacity: 0.45; }
+  .owner { opacity: 0.8; }
 }
