@@ -114,7 +114,8 @@ export interface Moment {
 }
 
 // What to draw `seconds` into the opening of a puzzle that will come to rest
-// in the view `rest`, a cube, with its outer layers offset.
+// in the view `rest`: a cube, with its outer layers offset, unless it was
+// brought back shuffled.
 export function openingAt(seconds: number, puzzle: Puzzle, rest: Mat3): Moment {
   // The spin, lost about the screen's own axes on the way to the view at rest.
   const left = 1 - spinCurve(seconds / SPIN);
@@ -125,11 +126,14 @@ export function openingAt(seconds: number, puzzle: Puzzle, rest: Mat3): Moment {
 
   // The shift. The outer layers stay where they will rest and the middle
   // turns smoothly under them, easing cleanly out of alignment and settling
-  // gently into the ghost offset to form the cube.
+  // gently into the ghost offset to form the cube. A puzzle brought back
+  // shuffled with its layers lined up, or only one of them offset, has no
+  // shift to make: its layers come in as they rest.
+  const shifts = puzzle.offset[0] === 1 && puzzle.offset[1] === 1;
   const shifted = clamp((seconds - SHIFT.at) / SHIFT.for, 0, 1);
-  const reached = puzzle.ghost * ease.smooth(shifted);
+  const reached = shifts ? puzzle.ghost * ease.smooth(shifted) : 0;
   const { frame } = puzzle;
-  const owed = mat3.mul(mat3.mul(frame, mat3.rotation(AXES[1], puzzle.ghost - reached)), mat3.transpose(frame));
+  const owed = shifts ? mat3.mul(mat3.mul(frame, mat3.rotation(AXES[1], puzzle.ghost - reached)), mat3.transpose(frame)) : mat3.identity();
   const view = mat3.orthonormalize(mat3.mul(mat3.mul(spin, rest), owed));
 
   const risen = riseCurve(seconds / RISE);
@@ -152,7 +156,7 @@ export function openingAt(seconds: number, puzzle: Puzzle, rest: Mat3): Moment {
 
   return {
     view,
-    angles: [reached, 0, reached],
+    angles: shifts ? [reached, 0, reached] : [puzzle.baseAngle(1, -1), 0, puzzle.baseAngle(1, 1)],
     staged,
     offset: [0, -BELOW * (1 - risen), -AWAY * (1 - riseCurve(seconds / (RISE * 1.1)))],
     // The shadow comes in smoothly under the puzzle as the pieces gather and it lands.

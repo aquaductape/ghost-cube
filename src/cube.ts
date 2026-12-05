@@ -17,7 +17,7 @@ import { BURST, BURST_SECONDS, KICK, KICK_AXIS, OPENING_SECONDS, SNAP, burstAt, 
 import { CELEBRATE_ECHOES, CELEBRATE_SECONDS, celebrateAt } from './celebration';
 import { CubeletView, SliceView, inspectCube } from './console';
 import type { Facing, FacingFrame } from './console';
-import { solveGhostCube } from './solver';
+import { randomStateScramble, solveGhostCube } from './solver';
 
 export interface Twist {
   axis: number;       // the mechanism axis the layers turn about: 0, 1 or 2
@@ -32,7 +32,7 @@ type Queued =
   | { kind: 'move'; letter: string; turns: number; fast: boolean; scramble: boolean }   // notation, read against the view when played
   | { kind: 'twist'; twist: Twist; fast: boolean; scramble: boolean }
   | { kind: 'shift' }
-  | { kind: 'shuffle'; count: number }
+  | { kind: 'shuffle' }
   | { kind: 'undo' }
   | { kind: 'rewind'; resetView: boolean }
   | { kind: 'back'; twist: Twist; pace: number }   // a turn of a reset, played as a shuffle's, in `pace` of its time
@@ -51,7 +51,7 @@ interface Batch {
 }
 
 const REWIND_CAP_MOVES = 24;
-const REWIND_SOLVE_AFTER = 24;   // turns, a shuffle's worth: past it, solve rather than play back
+const REWIND_SOLVE_AFTER = 24;   // turns: past it, solve rather than play back
 // Expected weight sum of 24 random moves (avg quarters^0.7 ≈ 1.21) + 1 align shift.
 const REWIND_MAX_WEIGHT = REWIND_CAP_MOVES * 1.21 + 0.62;
 const moveWeight = (twist: Twist): number => Math.max(0.5, Math.abs(twist.angle) / QUARTER) ** 0.7;
@@ -161,6 +161,19 @@ export interface Look {
 }
 
 export type ViewName = 'cube' | 'mechanism';
+
+// A shuffled puzzle as it stands, to pick up again when the page is loaded
+// afresh (see main.ts): where each piece is (by the cell it belongs in) and
+// how it is turned, how the outer layers sit, the moves that led there, for
+// Undo and Reset, and the view it is at home in.
+export interface Saved {
+  version: 1;
+  pieces: { home: Vec3; pos: Vec3; rot: number[] }[];
+  offset: [number, number];
+  history: Twist[];
+  earlier: Twist[];
+  home: number[];
+}
 
 const rotX = (a: number): Mat3 => mat3.rotation(AXES[0], a);
 const rotY = (a: number): Mat3 => mat3.rotation(AXES[1], a);
@@ -294,6 +307,70 @@ export class GhostCube extends EventTarget {
   get straining(): boolean { return !!this.#strain?.dragging; }
   get moveCount(): number { return this.history.filter((twist) => twist.signs.some(Boolean)).length; }
   get canRewind(): boolean { return this.history.length + this.#earlier.length > 0; }
+  // Whether the puzzle has been shuffled, by Shuffle or thoroughly by hand,
+  // and not yet solved or reset.
+  get shuffled(): boolean { return this.#shuffled; }
+
+  save(): Saved {
+    const twists = (list: readonly Twist[]): Twist[] => list.map(({ axis, signs, viewSign, angle }) => ({ axis, signs: [...signs], viewSign, angle }));
+    return {
+      version: 1,
+      pieces: this.puzzle.pieces.map(({ home, pos, rot }) => ({ home, pos, rot: [...rot] })),
+      offset: [...this.puzzle.offset],
+      history: twists(this.history),
+      earlier: twists(this.#earlier),
+      home: [...this.#homeView],
+    };
+  }
+
+  // Pick up a shuffle saved earlier, before the page's first frame: the
+  // entrance then brings in the puzzle as it was left. Says whether it could;
+  // anything that does not fit this puzzle, or is already solved, is left be.
+  restore(saved: unknown): boolean {
+    if (this.#celebrating || this.#resetting || this.#queue.length || this.#active) return false;
+    const unit = (v: unknown) => v === -1 || v === 0 || v === 1;
+    const finite = (v: unknown) => typeof v === 'number' && Number.isFinite(v);
+    const twist = (t: unknown): t is Twist => {
+      const { axis, signs, viewSign, angle } = (t ?? {}) as Partial<Twist>;
+      return (axis === 0 || axis === 1 || axis === 2) && Array.isArray(signs) && signs.length === 2
+        && signs.every(unit) && finite(viewSign) && finite(angle);
+    };
+    const data = saved as Partial<Saved> | null;
+    const { pieces } = this.puzzle;
+    if (data?.version !== 1 || !Array.isArray(data.pieces) || data.pieces.length !== pieces.length) return false;
+    const fits = data.pieces.every((kept, i) =>
+      Array.isArray(kept?.home) && kept.home.every((v, j) => v === pieces[i].home[j])
+      && Array.isArray(kept.pos) && kept.pos.length === 3 && kept.pos.every(unit)
+      && Array.isArray(kept.rot) && kept.rot.length === 9 && kept.rot.every(unit));
+    if (!fits) return false;
+    // Every cell filled, once.
+    const cells = new Set(data.pieces.map((kept) => kept.pos.join()));
+    if (cells.size !== pieces.length || !pieces.every((piece) => cells.has(piece.home.join()))) return false;
+    if (!Array.isArray(data.offset) || data.offset.length !== 2 || !data.offset.every((v) => v === 0 || v === 1)) return false;
+    if (!Array.isArray(data.history) || !data.history.every(twist) || !Array.isArray(data.earlier) || !data.earlier.every(twist)) return false;
+    if (!Array.isArray(data.home) || data.home.length !== 9 || !data.home.every(finite)) return false;
+
+    data.pieces.forEach((kept, i) => {
+      pieces[i].pos = [kept.pos[0], kept.pos[1], kept.pos[2]];
+      pieces[i].rot = [...kept.rot];
+    });
+    this.puzzle.offset = [data.offset[0], data.offset[1]];
+    if (this.puzzle.isSolved()) {
+      this.puzzle.reset();
+      return false;
+    }
+    this.history.splice(0, this.history.length, ...data.history);
+    this.#earlier.splice(0, this.#earlier.length, ...data.earlier);
+    this.#homeView = mat3.orthonormalize(data.home);
+    this.view = this.#homeView;
+    // The way up it spins about, pointing on the screen as it does at the start.
+    this.spinUp = normalize(mat3.apply(mat3.transpose(this.view), mat3.apply(this.views.cube, this.homeUp)));
+    this.#shuffled = true;
+    this.#wasSolved = false;
+    this.#dirty = true;
+    this.#emit('change', { solved: false });
+    return true;
+  }
   get cubelets(): CubeletView[] {
     return this.puzzle.pieces.map((p) => new CubeletView(this, p)).sort((a, b) => a.id - b.id);
   }
@@ -347,12 +424,12 @@ export class GhostCube extends EventTarget {
     return this;
   }
 
-  // Scramble with random face turns as one easeInOutCubic sequence. This starts
-  // a fresh attempt: the move count restarts at zero and undo cannot reach back
-  // into the shuffle.
-  shuffle(count = 24): this {
+  // Scramble to a random state, as a WCA competition's scrambles do. This
+  // starts a fresh attempt: the move count restarts at zero and undo cannot
+  // reach back into the shuffle.
+  shuffle(): this {
     if (this.#celebrating || this.#resetting) return this;
-    this.#queue.push({ kind: 'shuffle', count });
+    this.#queue.push({ kind: 'shuffle' });
     return this;
   }
 
@@ -882,21 +959,16 @@ export class GhostCube extends EventTarget {
   }
 
   // Each turn of a shuffle plays on its own, quickly, eased in and out.
-  #startShuffle(count: number): void {
+  // A shuffle plays a random-state scramble (see randomStateScramble): the
+  // corners and edges end in a state drawn at random, every one alike
+  // likely, as a WCA competition's scrambles leave a 3x3x3, wherever they
+  // started.
+  #startShuffle(): void {
     this.#clearShuffle();
     this.#earlier.push(...this.history.splice(0));
     const moves: Twist[] = [];
     if (!this.puzzle.aligned) moves.push(this.#shiftTwist());
-    let lastFace = -1;
-    for (let i = 0; i < count; i++) {
-      let face: number;
-      do { face = Math.floor(Math.random() * 6); } while (face === lastFace);
-      lastFace = face;
-      const axis = Math.floor(face / 2);
-      const top = face % 2 === 1;
-      const turns = [1, -1, 2][Math.floor(Math.random() * 3)];
-      moves.push({ axis, signs: [top ? 0 : 1, top ? 1 : 0], viewSign: 0, angle: turns * QUARTER });
-    }
+    moves.push(...randomStateScramble(this.puzzle));
     this.#queue.unshift(...moves.map((twist): Queued => ({ kind: 'twist', twist, fast: true, scramble: true })));
     this.#changed('scramble');
   }
@@ -946,7 +1018,7 @@ export class GhostCube extends EventTarget {
     let twist: Twist, fast = false, scramble = false, undo = false, pace = 1;
     switch (item.kind) {
       case 'shuffle':
-        this.#startShuffle(item.count);
+        this.#startShuffle();
         return;
       case 'rewind':
         this.#startRewind(now, item.resetView);
@@ -1085,7 +1157,7 @@ export class GhostCube extends EventTarget {
       this.#endOpening(true);
       return false;
     }
-    const { view, angles, staged, offset, shadow } = openingAt(seconds, this.puzzle, this.views.cube);
+    const { view, angles, staged, offset, shadow } = openingAt(seconds, this.puzzle, this.#homeView);
     this.renderer.render({ view, axis: 1, angles, explode: 0, staged, offset, shadow });
     return true;
   }

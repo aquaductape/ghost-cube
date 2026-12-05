@@ -591,8 +591,71 @@ function centerFixTwists(table: CenterTable, code: number): SolverTwist[] {
 // of mechanism-space twists that puts every piece home with identity rotation
 // (all corners, edges, and all 6 Ghost Cube center orientations).
 export function solveGhostCube(puzzle: Puzzle, timeBudgetMs = 40): SolverTwist[] {
+  return solveCubie(readPuzzle(puzzle), timeBudgetMs);
+}
+
+// A random-state scramble, as the WCA requires of its scrambles (Regulation
+// 4b3): twists that take the puzzle, from wherever it is now, to a state
+// drawn at random from every state, each as likely as any other, but never
+// one a single turn would solve. Found as the official scrambler finds
+// them: draw the state, solve it, and play the solution backwards. As for a
+// 3x3x3, whose centres look alike however they turn, the state is where
+// the corners and edges are and how they are turned; the centres end up
+// however the moves leave them.
+export function randomStateScramble(puzzle: Puzzle, timeBudgetMs = 40): SolverTwist[] {
   const T = getTables();
-  const start = readPuzzle(puzzle);
+  const now = readPuzzle(puzzle);
+  for (;;) {
+    // Drawn as a turn of the puzzle from where it is, which leaves the
+    // state it ends in just as evenly drawn.
+    const turn = randomCubie();
+    const end = mulCubie(now, turn);
+    if (sameCubie(end, identityCubie()) || T.moves.some((move) => sameCubie(end, move))) continue;
+    // `turn` solved, backwards, is `turn` itself.
+    return solveCubie(turn, timeBudgetMs, false).reverse().map((t) => ({ ...t, angle: -t.angle }));
+  }
+}
+
+// The corners and edges in a state drawn at random, every reachable one
+// alike likely: anywhere, any way round, as far as the mechanism allows.
+// The corners' twists add up to whole turns, the edges' flips pair up, and
+// corners and edges are permuted with the same parity. Each fix-up maps the
+// draws that break a rule one to one onto those that keep it, so what is
+// left stays even. The centres are left as they are.
+function randomCubie(random: () => number = Math.random): Cubie {
+  const below = (n: number) => Math.floor(random() * n);
+  const shuffled = (n: number) => {
+    const a = Uint8Array.from({ length: n }, (_, i) => i);
+    for (let i = n - 1; i > 0; i--) {
+      const j = below(i + 1);
+      [a[i], a[j]] = [a[j], a[i]];
+    }
+    return a;
+  };
+  const parity = (a: Uint8Array) => {
+    let odd = 0;
+    for (let i = 0; i < a.length; i++) for (let j = i + 1; j < a.length; j++) if (a[i] > a[j]) odd ^= 1;
+    return odd;
+  };
+  const cp = shuffled(8), ep = shuffled(12);
+  if (parity(ep) !== parity(cp)) [ep[0], ep[1]] = [ep[1], ep[0]];
+  const co = new Uint8Array(8), eo = new Uint8Array(12);
+  let twist = 0, flip = 0;
+  for (let i = 0; i < 7; i++) twist += co[i] = below(3);
+  co[7] = (3 - (twist % 3)) % 3;
+  for (let i = 0; i < 11; i++) flip += eo[i] = below(2);
+  eo[11] = flip & 1;
+  return { cp, co, ep, eo, cent: new Uint8Array(6) };
+}
+
+// Whether two states put the corners and edges alike, whatever their centres.
+const sameCubie = (a: Cubie, b: Cubie): boolean =>
+  (['cp', 'co', 'ep', 'eo'] as const).every((key) => a[key].every((v, i) => v === b[key][i]));
+
+// Moves that solve `start`: its centres turned home too, unless `centres` is
+// false, as for a 3x3x3, when they are left however the moves leave them.
+function solveCubie(start: Cubie, timeBudgetMs: number, centres = true): SolverTwist[] {
+  const T = getTables();
 
   const twist0 = encodeTwist(start.co);
   const flip0 = encodeFlip(start.eo);
@@ -603,7 +666,7 @@ export function solveGhostCube(puzzle: Puzzle, timeBudgetMs = 40): SolverTwist[]
   // Already solved in aligned space?
   if (twist0 === 0 && flip0 === 0 && slice0 === 0 && cp0 === 0
     && encodePerm(start.ep, 0, 8) === 0 && encodePerm(start.ep, 8, 4) === 0) {
-    return cent0 === 0 ? [] : centerFixTwists(T.centers, cent0);
+    return cent0 === 0 || !centres ? [] : centerFixTwists(T.centers, cent0);
   }
 
   let bestMoves: number[] | null = null;
@@ -670,7 +733,7 @@ export function solveGhostCube(puzzle: Puzzle, timeBudgetMs = 40): SolverTwist[]
       else if (f === 5) c5 += p;
     }
     const oddSides = (c1 & 1) + (c2 & 1) + (c4 & 1) + (c5 & 1);
-    const minCenterCost = oddSides >= 3 ? 16 : oddSides >= 1 ? 8 : 0;
+    const minCenterCost = !centres ? 0 : oddSides >= 3 ? 16 : oddSides >= 1 ? 8 : 0;
     const maxD2 = Math.min(p2Cap, bestTotal - d1 - minCenterCost - 1);
     if (maxD2 < 0) return;
 
@@ -693,7 +756,7 @@ export function solveGhostCube(puzzle: Puzzle, timeBudgetMs = 40): SolverTwist[]
           cent[f] = (cent[f] + (m % 3) + 1) & 3;
         }
         const centCode = encodeCent(cent);
-        const cCost = T.centers.dist[centCode];
+        const cCost = centres ? T.centers.dist[centCode] : 0;
         const total = d1 + d2 + cCost;
         if (total < bestTotal) {
           bestTotal = total;
@@ -766,6 +829,6 @@ export function solveGhostCube(puzzle: Puzzle, timeBudgetMs = 40): SolverTwist[]
   const chosen: number[] = bestMoves;
   return [
     ...chosen.map(moveToTwist),
-    ...centerFixTwists(T.centers, bestCent),
+    ...(centres ? centerFixTwists(T.centers, bestCent) : []),
   ];
 }

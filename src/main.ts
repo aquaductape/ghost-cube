@@ -218,6 +218,30 @@ function hold(held: boolean): void {
 }
 
 const story = new Story(cube, { root: $('#story'), left: $('#story .left'), right: $('#story .right') });
+
+// A shuffle is kept over a reload. Until it is solved or reset, a new visit
+// picks the puzzle up where it was left (its entrance brings it in as it is),
+// and goes straight to it rather than into the story.
+const SAVED_KEY = 'ghost-cube-shuffle';
+let resumed = false;
+try {
+  const kept = localStorage.getItem(SAVED_KEY);
+  if (kept) {
+    try { resumed = cube.restore(JSON.parse(kept)); } catch { /* not a shuffle this page can read */ }
+    if (!resumed) localStorage.removeItem(SAVED_KEY);
+  }
+} catch { /* nothing kept, or nowhere to keep it */ }
+cube.addEventListener('change', () => {
+  try {
+    if (cube.shuffled && !cube.puzzle.isSolved()) localStorage.setItem(SAVED_KEY, JSON.stringify(cube.save()));
+    else localStorage.removeItem(SAVED_KEY);
+  } catch { /* not kept, but still played */ }
+});
+// Once in: the bar is in its compact form, Undo and Reset to hand.
+function resume(): void {
+  if (resumed && moved()) setEngaged(true);
+  resumed = false;
+}
 // Which telling is the latest. One that ends after another opening has begun
 // must not let the page in while that opening is still playing.
 let latest = 0;
@@ -232,6 +256,7 @@ async function tell(): Promise<void> {
 
 cube.addEventListener('opening', () => {
   latest++;
+  resumed = false;   // an entrance played again begins from solved
   story.stop();
   setCubelet(null, false);
   setEngaged(false);
@@ -242,9 +267,11 @@ cube.addEventListener('opening', () => {
   hold(true);
 });
 cube.addEventListener('opened', (event) => {
-  // An entrance played to the end leads into the story; one cut short goes straight to the puzzle.
-  if (event instanceof CustomEvent && event.detail?.finished) void tell();
+  // An entrance played to the end leads into the story; one cut short, or
+  // one that brought back a shuffle, goes straight to the puzzle.
+  if (event instanceof CustomEvent && event.detail?.finished && !resumed) void tell();
   else hold(false);
+  resume();
 });
 // Ahead of every other handler, so that the key or press that ends the story does nothing else.
 for (const type of ['pointerdown', 'keydown'] as const) {
@@ -256,6 +283,7 @@ for (const type of ['pointerdown', 'keydown'] as const) {
   }, { capture: true });
 }
 hold(cube.opening);
+if (!cube.opening) resume();
 
 // ───── Buttons ─────
 
