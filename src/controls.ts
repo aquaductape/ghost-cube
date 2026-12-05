@@ -62,8 +62,7 @@ export const ORBIT_MODES = {
     about: 'Turntable that locks its spin direction for each drag, so hovering at or crossing the top never flips mid-drag',
   },
   // Across turns it about the screen's vertical, up and down about the
-  // screen's horizontal, whatever way round it is (as two fingers on a
-  // phone screen spin it).
+  // screen's horizontal, whatever way round it is.
   screen: { name: 'Screen axes', about: 'Turns about the screen\u2019s own axes, whatever way round the puzzle is' },
 } as const;
 export type OrbitMode = keyof typeof ORBIT_MODES;
@@ -184,7 +183,8 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
   // Steady turntable, for a drag `dx` and `dy` pixels (`dy` down): across
   // spins the puzzle about its own top, the way latched when the drag began;
   // up and down tips it over. One finger or the mouse on the background
-  // always spins it so, and two fingers on a trackpad do by default.
+  // and two fingers on a screen always spin it so, and two fingers on a
+  // trackpad do by default.
   const steady = (dx: number, dy: number) => {
     cube.turnAbout(cube.homeUp, latchedSign * dx * TURNTABLE_SPEED);
     cube.orbit(0, dy * TURNTABLE_SPEED);
@@ -265,6 +265,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
           if (press?.mode === 'twist') cube.endDrag();
           if (press) press = { start: press.start, mode: 'pinched' };
           else spun('spinstart');
+          latchTurntable();
         }
         // Where it stood before this first step, which for the wheel has
         // already moved it.
@@ -278,7 +279,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       if (was.zooming && was.scale > 0 && scale > 0) cube.zoomBy(scale / was.scale);
       if (type !== 'wheel') {
         if (was.twisting) cube.turnView((angle - was.angle) * Math.PI / 180);
-        cube.orbit((middle[0] - was.middle[0]) * ORBIT_SPEED, (middle[1] - was.middle[1]) * ORBIT_SPEED);
+        steady(middle[0] - was.middle[0], middle[1] - was.middle[1]);
       }
       // The finger left down, if it is the first one, spins the puzzle from
       // where it is now, and the drag ends when that one lifts too.
