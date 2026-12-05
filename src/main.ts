@@ -220,8 +220,9 @@ function hold(held: boolean): void {
 const story = new Story(cube, { root: $('#story'), left: $('#story .left'), right: $('#story .right') });
 
 // A shuffle is kept over a reload. Until it is solved or reset, a new visit
-// picks the puzzle up where it was left (its entrance brings it in as it is),
-// and goes straight to it rather than into the story.
+// picks the puzzle up where it was left, looked at as it was, with no
+// entrance, no story, and the controls simply there (index.html holds back
+// every transition while that happens: see `data-resumed`).
 const SAVED_KEY = 'ghost-cube-shuffle';
 let resumed = false;
 try {
@@ -231,12 +232,20 @@ try {
     if (!resumed) localStorage.removeItem(SAVED_KEY);
   }
 } catch { /* nothing kept, or nowhere to keep it */ }
-cube.addEventListener('change', () => {
+function keep(): void {
   try {
     if (cube.shuffled && !cube.puzzle.isSolved()) localStorage.setItem(SAVED_KEY, JSON.stringify(cube.save()));
     else localStorage.removeItem(SAVED_KEY);
   } catch { /* not kept, but still played */ }
-});
+}
+cube.addEventListener('change', keep);
+// The view and the size change without a 'change': kept as the page goes.
+window.addEventListener('pagehide', keep);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') keep(); });
+// Transitions come back once the page has been drawn as it was left.
+if ('resumed' in page.dataset) {
+  requestAnimationFrame(() => requestAnimationFrame(() => { delete page.dataset.resumed; }));
+}
 // Once in: the bar is in its compact form, Undo and Reset to hand.
 function resume(): void {
   if (resumed && moved()) setEngaged(true);
@@ -267,8 +276,8 @@ cube.addEventListener('opening', () => {
   hold(true);
 });
 cube.addEventListener('opened', (event) => {
-  // An entrance played to the end leads into the story; one cut short, or
-  // one that brought back a shuffle, goes straight to the puzzle.
+  // An entrance played to the end leads into the story; one cut short goes
+  // straight to the puzzle.
   if (event instanceof CustomEvent && event.detail?.finished && !resumed) void tell();
   else hold(false);
   resume();

@@ -13,6 +13,11 @@
       const scheme = localStorage.getItem('ghost-cube-scheme');
       if (scheme === 'light' || scheme === 'dark') document.documentElement.dataset.scheme = scheme;
     } catch { /* storage unavailable: follow the system setting */ }
+    // A shuffle left on the page comes back as it was, with nothing gliding
+    // in: no transitions until the page's script has drawn it (see main.ts).
+    try {
+      if (localStorage.getItem('ghost-cube-shuffle')) document.documentElement.dataset.resumed = '';
+    } catch { /* storage unavailable: nothing kept */ }
     // Hold the page's controls back while the puzzle makes its entrance.
     // The page's script lets them in; should it never run, so does this timer.
     if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {

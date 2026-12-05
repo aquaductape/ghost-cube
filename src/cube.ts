@@ -165,7 +165,8 @@ export type ViewName = 'cube' | 'mechanism';
 // A shuffled puzzle as it stands, to pick up again when the page is loaded
 // afresh (see main.ts): where each piece is (by the cell it belongs in) and
 // how it is turned, how the outer layers sit, the moves that led there, for
-// Undo and Reset, and the view it is at home in.
+// Undo and Reset, the view it is at home in, and how it was being looked at:
+// the view, the size, and the way up it spins about.
 export interface Saved {
   version: 1;
   pieces: { home: Vec3; pos: Vec3; rot: number[] }[];
@@ -173,6 +174,9 @@ export interface Saved {
   history: Twist[];
   earlier: Twist[];
   home: number[];
+  view?: number[];
+  zoom?: number;
+  spinUp?: number[];
 }
 
 const rotX = (a: number): Mat3 => mat3.rotation(AXES[0], a);
@@ -313,6 +317,10 @@ export class GhostCube extends EventTarget {
 
   save(): Saved {
     const twists = (list: readonly Twist[]): Twist[] => list.map(({ axis, signs, viewSign, angle }) => ({ axis, signs: [...signs], viewSign, angle }));
+    // A glide or a zoom under way is kept as it will end.
+    const motion = this.#viewMotion;
+    const view = motion ? mat3.orthonormalize(this.#viewAt(motion, 1)) : this.view;
+    const spinUp = motion?.spinOnScreen ? normalize(mat3.apply(mat3.transpose(view), motion.spinOnScreen)) : this.spinUp;
     return {
       version: 1,
       pieces: this.puzzle.pieces.map(({ home, pos, rot }) => ({ home, pos, rot: [...rot] })),
@@ -320,12 +328,16 @@ export class GhostCube extends EventTarget {
       history: twists(this.history),
       earlier: twists(this.#earlier),
       home: [...this.#homeView],
+      view: [...view],
+      zoom: this.#zooming?.to ?? this.renderer.zoom,
+      spinUp: [...spinUp],
     };
   }
 
   // Pick up a shuffle saved earlier, before the page's first frame: the
-  // entrance then brings in the puzzle as it was left. Says whether it could;
-  // anything that does not fit this puzzle, or is already solved, is left be.
+  // puzzle is there at once as it was left, looked at as it was, with no
+  // entrance. Says whether it could; anything that does not fit this puzzle,
+  // or is already solved, is left be.
   restore(saved: unknown): boolean {
     if (this.#celebrating || this.#resetting || this.#queue.length || this.#active) return false;
     const unit = (v: unknown) => v === -1 || v === 0 || v === 1;
@@ -362,9 +374,19 @@ export class GhostCube extends EventTarget {
     this.history.splice(0, this.history.length, ...data.history);
     this.#earlier.splice(0, this.#earlier.length, ...data.earlier);
     this.#homeView = mat3.orthonormalize(data.home);
-    this.view = this.#homeView;
-    // The way up it spins about, pointing on the screen as it does at the start.
-    this.spinUp = normalize(mat3.apply(mat3.transpose(this.view), mat3.apply(this.views.cube, this.homeUp)));
+    // The view and size it was left at, if they were kept (and make sense);
+    // otherwise home.
+    const view = Array.isArray(data.view) && data.view.length === 9 && data.view.every(finite) ? mat3.orthonormalize(data.view) : null;
+    this.view = view && view.every(Number.isFinite) ? view : this.#homeView;
+    this.renderer.setZoom(finite(data.zoom) ? data.zoom as number : 1);
+    // The way up it spins about: as it was, or else pointing on the screen as
+    // it does at the start.
+    const kept = Array.isArray(data.spinUp) && data.spinUp.length === 3 && data.spinUp.every(finite) && Math.hypot(...data.spinUp) > 1e-6
+      ? normalize([data.spinUp[0], data.spinUp[1], data.spinUp[2]]) : null;
+    this.spinUp = kept ?? normalize(mat3.apply(mat3.transpose(this.view), mat3.apply(this.views.cube, this.homeUp)));
+    // No entrance: it was already in when it was left. Nothing is told the
+    // opening is over, as nothing has yet been told it began.
+    this.#opening = null;
     this.#shuffled = true;
     this.#wasSolved = false;
     this.#dirty = true;

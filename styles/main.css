@@ -93,6 +93,13 @@ body {
 .tools { transition-delay: 0.08s; }
 nav { transition-delay: 0.16s; }
 
+/* A shuffle brought back over a reload: everything is simply where it was
+   left, the controls included (see main.ts). */
+:root[data-resumed] *, :root[data-resumed] *::before, :root[data-resumed] *::after {
+  transition: none !important;
+  animation: none !important;
+}
+
 :root[data-opening] {
   .tools, nav { opacity: 0; transition: none; }
   .tools { translate: 0 -10px; }
