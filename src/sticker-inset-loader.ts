@@ -1,0 +1,48 @@
+// Lightweight constants/helpers and on-demand async loader for per-sticker
+// concentric inset geometry and CSS linear-gradient contours (`./sticker-inset`).
+// Keeps default sessions free of the inset polygon engine until Inset is used.
+
+import type { Edge2d, LinearGradientSpec, StickerInsetArt, StickerInsetGeometry } from './sticker-inset';
+
+export type { Edge2d, LinearGradientSpec, StickerInsetArt, StickerInsetGeometry };
+
+export type StickerInsetModule = typeof import('./sticker-inset');
+
+export const INSET_SVG_SCALE = 100;
+
+export function defaultInsetCss(outerHex: string, innerHex: string): string {
+  const outer = outerHex.toLowerCase();
+  const inner = innerHex.toLowerCase() === outer ? '#1a1c20' : innerHex.toLowerCase();
+  return `linear-gradient(${outer} 0px, ${outer} 10px, ${inner} 10px, ${inner} 48px)`;
+}
+
+let cached: StickerInsetModule | null = null;
+let loading: Promise<StickerInsetModule> | null = null;
+const loadedListeners = new Set<() => void>();
+
+export function getStickerInset(): StickerInsetModule | null {
+  return cached;
+}
+
+export function onStickerInsetLoaded(fn: () => void): void {
+  if (cached) return;
+  loadedListeners.add(fn);
+}
+
+export function loadStickerInset(): Promise<StickerInsetModule> {
+  if (cached) return Promise.resolve(cached);
+  if (!loading) {
+    loading = import('./sticker-inset')
+      .then((mod) => {
+        cached = mod;
+        for (const fn of loadedListeners) fn();
+        loadedListeners.clear();
+        return mod;
+      })
+      .catch((err) => {
+        loading = null;
+        throw err;
+      });
+  }
+  return loading;
+}

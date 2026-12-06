@@ -136,6 +136,8 @@ interface Facet {
 export interface Tile {
   base: Vec3[];
   top: Vec3[];
+  sharp?: Vec3[];        // unrounded sharp convex outline at `top` height (for exact per-sticker inset contours)
+  cornerRadius?: number; // outer corner rounding radius in cubies
 }
 
 // One curved fillet strip around a plated face (straight edge or corner arc).
@@ -290,20 +292,26 @@ function within({ verts, normal }: Facet, lines: readonly EdgeLine[], extra: num
     (poly.length ? clipPolygon(poly, scale(inward, -1), -(k + extra)) : poly), plane);
 }
 
+interface TileOutlineResult {
+  outline: Vec3[];
+  sharp: Vec3[];
+  cornerRadius: number;
+}
+
 // The outline left when every edge of a convex face is moved inward by its
 // own margin (outward, if negative), with the corners rounded. Null if what
 // is left has an area under `smallest`.
-function tileOutline(facet: Facet, margins: readonly number[], radius: number, smallest: number): Vec3[] | null {
+function tileOutline(facet: Facet, margins: readonly number[], radius: number, smallest: number): TileOutlineResult | null {
   const lines = edgeLines(facet, margins);
-  const outline = within(facet, lines, 0);
-  if (!outline.length || length(newell(outline)) / 2 < smallest) return null;
+  const sharp = within(facet, lines, 0);
+  if (!sharp.length || length(newell(sharp)) / 2 < smallest) return null;
   // Round the corners: pull the outline in by the corner radius, then grow
   // it back out with arcs. Halve the radius until the outline survives.
   for (let r = radius; r > 0.004; r /= 2) {
     const core = within(facet, lines, r);
-    if (core.length) return roundCorners(core, facet.normal, r);
+    if (core.length) return { outline: roundCorners(core, facet.normal, r), sharp, cornerRadius: r };
   }
-  return outline;
+  return { outline: sharp, sharp, cornerRadius: 0 };
 }
 
 // A face for a plated finish. An outer face gets a flat top standing proud
@@ -442,7 +450,7 @@ function bevelledFace(facet: Facet, onShellEdge: readonly boolean[], { chrome }:
 // The plastic plate on a face. Along cuts it stops short, leaving a groove
 // between pieces. Along the shell's own edges it runs on past the edge by its
 // own thickness, so that the plates of two faces meet in a solid corner.
-function plateOutline(facet: Facet, onShellEdge: readonly boolean[], { plate }: GhostConfig): Vec3[] | null {
+function plateOutline(facet: Facet, onShellEdge: readonly boolean[], { plate }: GhostConfig): TileOutlineResult | null {
   const outer = facet.shell >= 0;
   return tileOutline(facet, onShellEdge.map((edge) => (outer && edge ? -plate.raise : plate.groove)), plate.radius, 1e-4);
 }
@@ -451,7 +459,7 @@ function plateOutline(facet: Facet, onShellEdge: readonly boolean[], { plate }: 
 // smaller margin than edges along a cut, as on the real puzzle. Small faces
 // get proportionally tighter margins so the little corner triangles keep a
 // sticker you can see; slivers too thin to hold one get none.
-function stickerOutline(facet: Facet, onShellEdge: readonly boolean[], { inset }: GhostConfig): Vec3[] | null {
+function stickerOutline(facet: Facet, onShellEdge: readonly boolean[], { inset }: GhostConfig): TileOutlineResult | null {
   const count = facet.verts.length;
   const perimeter = facet.verts.reduce((sum, a, i) => sum + length(sub(facet.verts[(i + 1) % count], a)), 0);
   const inradius = length(newell(facet.verts)) / perimeter;   // 2 · area / perimeter
@@ -524,9 +532,11 @@ export function buildPieces(frame: Mat3, config: GhostConfig = GHOST): PieceShap
     const faces = facets.map((facet): Face => {
       const outer = facet.shell >= 0;
       const onShellEdge = shellEdges(facet, shellNormals, half);
-      const tile = (outline: Vec3[] | null, from: number, to: number): Tile | null => outline && {
-        base: outline.map((v) => add(v, scale(facet.normal, from))),
-        top: outline.map((v) => add(v, scale(facet.normal, to))),
+      const tile = (res: TileOutlineResult | null, from: number, to: number): Tile | null => res && {
+        base: res.outline.map((v) => add(v, scale(facet.normal, from))),
+        top: res.outline.map((v) => add(v, scale(facet.normal, to))),
+        sharp: res.sharp.map((v) => add(v, scale(facet.normal, to))),
+        cornerRadius: res.cornerRadius,
       };
       const height = outer ? plate.raise : 0;
       const plastic = tile(plateOutline(facet, onShellEdge, config), 0, height);

@@ -167,16 +167,22 @@
         </button>
 
         <div class="group color-pickers" role="group" aria-label="Custom cube colors">
-          <button type="button" class="color-pick" id="stickers-pick" aria-haspopup="dialog" aria-expanded="false" title="Choose sticker color">
+          <button type="button" class="color-pick nav-pick" id="stickers-pick" title="Edit stickers color or pattern">
             <span class="pick-dot" id="stickers-dot" aria-hidden="true"></span>
             <span class="pick-label swap-label" id="stickers-label" data-alt="false">
               <span class="swap-a">Stickers</span>
               <span class="swap-b" aria-hidden="true">Finish</span>
             </span>
+            <svg class="nav-chevron" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4.5 2.5L8 6l-3.5 3.5"/>
+            </svg>
           </button>
-          <button type="button" class="color-pick" id="body-pick" aria-haspopup="dialog" aria-expanded="false" title="Choose body plastic color">
+          <button type="button" class="color-pick nav-pick" id="body-pick" title="Edit body color or pattern">
             <span class="pick-dot" id="plastic-dot" aria-hidden="true"></span>
             <span class="pick-label">Body</span>
+            <svg class="nav-chevron" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4.5 2.5L8 6l-3.5 3.5"/>
+            </svg>
           </button>
           <button id="custom-metallic" class="pill" aria-pressed="false" title="Toggle mirror-plated metallic finish">Metallic</button>
         </div>
@@ -198,6 +204,37 @@
             </svg>
             <svg class="icon-check" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M4.5 10.5l3.6 3.6 7.4-7.8"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div class="menu-view menu-surface" hidden inert>
+      <div class="surface-head">
+        <button id="surface-back" class="icon" aria-label="Back to color editor" title="Back (Esc)">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12.5 5L7.5 10l5 5"/>
+          </svg>
+        </button>
+        <span class="surface-title" id="surface-title">Stickers</span>
+        <button type="button" class="color-pick" id="surface-color-btn" aria-haspopup="dialog" aria-expanded="false" title="Choose color">
+          <span class="pick-dot" id="surface-dot" aria-hidden="true"></span>
+          <span class="pick-label">Color</span>
+        </button>
+        <button type="button" id="surface-inset" class="pill" aria-pressed="false" hidden title="Inset CSS/SVG pattern per sticker">Inset</button>
+        <button type="button" id="surface-align" class="pill" aria-pressed="false" hidden title="Line up pattern seamlessly across adjacent cube faces">Align faces</button>
+      </div>
+
+      <div class="surface-grad-form" id="surface-grad-form" hidden aria-label="Linear gradient inset controls"></div>
+
+      <div class="surface-code-row">
+        <div class="surface-input-wrap" id="surface-input-wrap">
+          <textarea id="surface-paste" class="surface-paste" rows="1" wrap="off" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" placeholder="Paste color, CSS, or <svg>..." aria-label="Paste color, CSS background, or SVG code"></textarea>
+          <span class="surface-tag" id="surface-tag" hidden></span>
+          <button type="button" id="surface-clear" class="surface-clear" hidden aria-label="Clear pattern" title="Clear pattern">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>
             </svg>
           </button>
         </div>

@@ -10,8 +10,19 @@ import { AXES, DEG, add, sub, scale, dot, cross, normalize, clamp, mat3 } from '
 import type { Mat3, Vec2, Vec3 } from './math';
 import { chromaForLightness, hexToOklch, isDarkHex, oklchCss, oklchToRgb, parseHex } from './color';
 import type { Oklch } from './color';
-import { cssToSvg } from './css-to-svg';
-import type { CssToSvgResult, ImageSize } from './css-to-svg';
+import { getCssToSvg, loadCssToSvg } from './css-svg-loader';
+import type { CssToSvgResult, ImageSize } from './css-svg-loader';
+import {
+  INSET_SVG_SCALE,
+  getStickerInset,
+  loadStickerInset,
+} from './sticker-inset-loader';
+import type {
+  LinearGradientSpec,
+  StickerInsetArt,
+  StickerInsetGeometry,
+  StickerInsetModule,
+} from './sticker-inset-loader';
 import { GHOST } from './geometry';
 import type { Decal, Face, Tile } from './geometry';
 import type { Piece, Puzzle } from './puzzle';
@@ -159,7 +170,7 @@ export const STICKER_TEX_SIZE = 240;
 
 // 2D texture orientation for each of the 6 shell faces (+x, -x, +y, -y, +z, -z),
 // right-handed and upright in the default marks-in-front cube view (+Y = front).
-const SHELL_UV: readonly { across: Vec3; down: Vec3 }[] = [
+const SHELL_UV_UPRIGHT: readonly { across: Vec3; down: Vec3 }[] = [
   { across: [0, -1, 0], down: [0, 0, 1] },  // 0: +X (Right)
   { across: [0, 1, 0], down: [0, 0, 1] },   // 1: -X (Left)
   { across: [1, 0, 0], down: [0, 0, 1] },   // 2: +Y (Front)
@@ -168,13 +179,29 @@ const SHELL_UV: readonly { across: Vec3; down: Vec3 }[] = [
   { across: [1, 0, 0], down: [0, 1, 0] },   // 5: -Z (Up)
 ];
 
+// Seam-aligned (mirrored) UV orientation: lines up adjacent faces 1:1 across
+// shared edges around Front (+Y) and the equator, placing Top, Left, and Front
+// origins (0, 0) together at the Front-Top-Left corner (-1, +1, -1).
+const SHELL_UV_ALIGNED: readonly { across: Vec3; down: Vec3 }[] = [
+  { across: [0, 1, 0], down: [0, 0, 1] },   // 0: +X (Right)
+  { across: [0, -1, 0], down: [0, 0, 1] },  // 1: -X (Left)
+  { across: [1, 0, 0], down: [0, 0, 1] },   // 2: +Y (Front)
+  { across: [-1, 0, 0], down: [0, 0, 1] },  // 3: -Y (Back)
+  { across: [1, 0, 0], down: [0, 1, 0] },   // 4: +Z (Down)
+  { across: [1, 0, 0], down: [0, -1, 0] },  // 5: -Z (Up)
+];
+
 export interface CustomTheme {
-  stickers: string;           // #rrggbb (solid color, or backing under CSS pattern)
-  plastic: string;            // #rrggbb
+  stickers: string;             // #rrggbb (solid color, or backing under CSS pattern)
+  plastic: string;              // #rrggbb (solid color, or backing under CSS pattern)
   metallic: boolean;
   logo: boolean;
-  logoColor: string | null;   // null = automatic contrast against stickers
-  stickerCss?: string | null; // optional CSS background/gradient/image translated to SVG
+  logoColor: string | null;     // null = automatic contrast against stickers
+  stickerCss?: string | null;   // optional CSS background/gradient/image or <svg> for stickers
+  stickerAlign?: boolean;       // line up sticker pattern seamlessly across adjacent cube faces
+  stickerInset?: boolean;       // inset CSS/SVG pattern per individual sticker polygon
+  plasticCss?: string | null;   // optional CSS background/gradient/image or <svg> for body plastic
+  plasticAlign?: boolean;       // line up body pattern seamlessly across adjacent cube faces
 }
 
 export const DEFAULT_CUSTOM_THEME: CustomTheme = {
@@ -184,18 +211,33 @@ export const DEFAULT_CUSTOM_THEME: CustomTheme = {
   logo: true,
   logoColor: null,
   stickerCss: null,
+  stickerAlign: false,
+  stickerInset: false,
+  plasticCss: null,
+  plasticAlign: false,
 };
 
 // Custom-theme equivalents of each built-in finish, used to seed the color
 // editor from whichever built-in finish was active when entering Customize.
 export const BUILTIN_CUSTOM_BASES: Record<keyof typeof THEMES, CustomTheme> = {
-  black: { stickers: '#1a1c20', plastic: '#f7f6f3', metallic: false, logo: true, logoColor: null, stickerCss: null },
-  white: { stickers: '#e7e4dc', plastic: '#15171c', metallic: false, logo: true, logoColor: null, stickerCss: null },
-  silver: { stickers: '#f4f5f7', plastic: '#15171c', metallic: true, logo: true, logoColor: null, stickerCss: null },
+  black: { stickers: '#1a1c20', plastic: '#f7f6f3', metallic: false, logo: true, logoColor: null, stickerCss: null, stickerAlign: false, stickerInset: false, plasticCss: null, plasticAlign: false },
+  white: { stickers: '#e7e4dc', plastic: '#15171c', metallic: false, logo: true, logoColor: null, stickerCss: null, stickerAlign: false, stickerInset: false, plasticCss: null, plasticAlign: false },
+  silver: { stickers: '#f4f5f7', plastic: '#15171c', metallic: true, logo: true, logoColor: null, stickerCss: null, stickerAlign: false, stickerInset: false, plasticCss: null, plasticAlign: false },
 };
 
 export function autoLogoColor(stickersHex: string): string {
   return isDarkHex(stickersHex) ? '#ebe9e4' : '#14161b';
+}
+
+export function autoLogoColorForCustom(custom: CustomTheme): string {
+  if (!custom.metallic && custom.stickerInset && custom.stickerCss) {
+    const insetMod = getStickerInset();
+    if (insetMod) {
+      const spec = insetMod.parseLinearGradientSpec(custom.stickerCss);
+      if (spec) return autoLogoColor(insetMod.insetCenterHex(spec, custom.plastic));
+    }
+  }
+  return autoLogoColor(custom.stickers);
 }
 
 function encodeBase64Url(text: string): string {
@@ -217,38 +259,64 @@ function decodeBase64Url(encoded: string): string | null {
   }
 }
 
-// Compact shareable code: "<stickers>-<plastic>[-<logoColor>]-<m|p><1|0>[~<base64url(css)>]"
-// Omits <logoColor> when using automatic contrast and omits ~<css> for solid colours.
+// Compact shareable code:
+//   "<stickers>-<plastic>[-<logoColor>]-<m|p><1|0>[a|i][b][~<b64(stickerCss)>][~<b64(plasticCss)>]"
+// Omits <logoColor> when using automatic contrast, omits align/inset flags when off,
+// and omits ~<css> segments for solid colours (100% backward-compatible).
 export function encodeCustomTheme(custom: CustomTheme): string {
   const s = custom.stickers.replace(/^#/, '').toLowerCase();
   const p = custom.plastic.replace(/^#/, '').toLowerCase();
-  const mode = `${custom.metallic ? 'm' : 'p'}${custom.logo ? '1' : '0'}`;
+  const sCss = custom.stickerCss?.trim() || '';
+  const pCss = custom.plasticCss?.trim() || '';
+  const stickerFlag = sCss ? (custom.stickerInset ? 'i' : custom.stickerAlign ? 'a' : '') : '';
+  const plasticFlag = pCss && custom.plasticAlign ? 'b' : '';
+  const mode = `${custom.metallic ? 'm' : 'p'}${custom.logo ? '1' : '0'}${stickerFlag}${plasticFlag}`;
   const base = custom.logoColor
     ? `${s}-${p}-${custom.logoColor.replace(/^#/, '').toLowerCase()}-${mode}`
     : `${s}-${p}-${mode}`;
-  const css = custom.stickerCss?.trim();
-  return css ? `${base}~${encodeBase64Url(css)}` : base;
+  if (pCss) {
+    return `${base}~${sCss ? encodeBase64Url(sCss) : ''}~${encodeBase64Url(pCss)}`;
+  }
+  return sCss ? `${base}~${encodeBase64Url(sCss)}` : base;
 }
 
 export function decodeCustomTheme(code: string): CustomTheme | null {
   const trimmed = code.trim();
-  const tilde = trimmed.indexOf('~');
-  const basePart = tilde === -1 ? trimmed : trimmed.slice(0, tilde);
-  const cssPart = tilde === -1 ? null : trimmed.slice(tilde + 1);
-  const m = /^([0-9a-f]{6})-([0-9a-f]{6})(?:-([0-9a-f]{6}|auto))?(?:-([mp])([01])?)?$/i.exec(basePart);
+  const parts = trimmed.split('~');
+  if (parts.length > 3) return null;
+  const basePart = parts[0];
+  const m = /^([0-9a-f]{6})-([0-9a-f]{6})(?:-([0-9a-f]{6}|auto))?(?:-([mp])([01])?([ai])?(b)?)?$/i.exec(basePart);
   if (!m) return null;
+
   let stickerCss: string | null = null;
-  if (cssPart !== null) {
-    const decoded = decodeBase64Url(cssPart);
+  let plasticCss: string | null = null;
+  if (parts.length === 2) {
+    if (!parts[1]) return null;
+    const decoded = decodeBase64Url(parts[1]);
     if (!decoded) return null;
     stickerCss = decoded;
+  } else if (parts.length === 3) {
+    if (parts[1]) {
+      const decoded = decodeBase64Url(parts[1]);
+      if (!decoded) return null;
+      stickerCss = decoded;
+    }
+    if (!parts[2]) return null;
+    const decodedPlastic = decodeBase64Url(parts[2]);
+    if (!decodedPlastic) return null;
+    plasticCss = decodedPlastic;
   }
+
   const stickers = `#${m[1].toLowerCase()}`;
   const plastic = `#${m[2].toLowerCase()}`;
   const logoColor = m[3] && m[3].toLowerCase() !== 'auto' ? `#${m[3].toLowerCase()}` : null;
   const metallic = m[4]?.toLowerCase() === 'm';
   const logo = m[5] !== '0';
-  return { stickers, plastic, metallic, logo, logoColor, stickerCss };
+  const sFlag = m[6]?.toLowerCase() ?? '';
+  const stickerAlign = Boolean(stickerCss && sFlag === 'a');
+  const stickerInset = Boolean(stickerCss && sFlag === 'i');
+  const plasticAlign = Boolean(plasticCss && m[7]);
+  return { stickers, plastic, metallic, logo, logoColor, stickerCss, stickerAlign, stickerInset, plasticCss, plasticAlign };
 }
 
 export type ThemeName = keyof typeof THEMES | 'custom';
@@ -410,26 +478,87 @@ type Projector = (v: Vec3) => Vec2;
 
 type TileMode = 'front' | 'back' | 'hidden';
 
-// Piece-local 3D basis mapping a sticker's face onto its solved 240×240 CSS canvas.
+// Piece-local 3D basis mapping an outer tile onto a 2D SVG canvas.
 interface StickerFrame {
   origin: Vec3;
   across: Vec3;
   down: Vec3;
   u0: number;
   v0: number;
+  pxPerCubie: number;
 }
 
-// Clipped SVG texture + 3D lighting overlay lazily attached to a sticker when a
-// CSS pattern is active.
+type TileTexMode = 'slot' | 'inset';
+
+// Clipped SVG texture + 3D lighting overlay lazily attached to an outer tile
+// (sticker or plastic plate) when a CSS/SVG pattern or per-sticker inset is active.
 interface StickerTex {
+  mode: TileTexMode;
   group: SVGGElement;
   content: SVGGElement;
-  shade: SVGRectElement;
+  shade: SVGElement;
   clip: SVGClipPathElement;
   clipPoly: SVGPolygonElement;
   shown: boolean;
   shadeFill: string;
   shadeOp: string;
+  insetVersion: number;
+}
+
+type SurfaceSlot = 'sticker' | 'plastic';
+
+export const TEX_INSTANCE_MODES = {
+  auto: {
+    name: 'Auto',
+    about: 'Uses <use> for SVG/CSS patterns and direct DOM cloning only for <foreignObject>',
+  },
+  use: {
+    name: '<use>',
+    about: 'Always instances tile textures via shared <use href="#..."> (browsers ignore <foreignObject> inside <use>)',
+  },
+  clone: {
+    name: 'Clone',
+    about: 'Always clones the texture DOM directly into each visible tile instead of <use>',
+  },
+} as const;
+export type TexInstanceMode = keyof typeof TEX_INSTANCE_MODES;
+
+interface CssTexSlot {
+  readonly kind: SurfaceSlot;
+  readonly artId: string;
+  readonly idPrefix: string;
+  readonly clipPrefix: string;
+  nodes: Element[];
+  animPatterns: SVGPatternElement[];
+  animDrivers: HTMLImageElement[];
+  hasAnimatedImage: boolean;
+  useDirectClone: boolean;
+  artNode: Element | null;
+  bakeId: number;
+  bakedUrl: string | null;
+  compiledCss: string | null;
+  result: CssToSvgResult | null;
+  active: boolean;
+}
+
+function makeCssTexSlot(kind: SurfaceSlot): CssTexSlot {
+  return {
+    kind,
+    artId: kind === 'sticker' ? 'cube-css-art' : 'cube-body-css-art',
+    idPrefix: kind === 'sticker' ? 'cube-css' : 'cube-body-css',
+    clipPrefix: kind === 'sticker' ? 'st-clip' : 'pl-clip',
+    nodes: [],
+    animPatterns: [],
+    animDrivers: [],
+    hasAnimatedImage: false,
+    useDirectClone: false,
+    artNode: null,
+    bakeId: 0,
+    bakedUrl: null,
+    compiledCss: null,
+    result: null,
+    active: false,
+  };
 }
 
 // The SVG for one raised tile, be it a plastic plate or a sticker.
@@ -452,8 +581,12 @@ interface TileNode {
   lean: Vec3;
   pieceIndex: number;
   faceIndex: number;
-  frame: StickerFrame | null;      // only outer stickers
-  tex: StickerTex | null;          // created lazily on first CSS pattern render
+  frames: readonly [StickerFrame, StickerFrame] | null; // [upright, aligned] for outer tiles
+  insetGeom: StickerInsetGeometry | null;               // per-sticker inset contour geometry (outer stickers only)
+  insetFrame: StickerFrame | null;                      // 2D local frame for concentric inset SVG (scale = INSET_SVG_SCALE)
+  localFrame: StickerFrame | null;                      // 2D local bbox frame for non-linear CSS/SVG per-sticker inset
+  insetArt: StickerInsetArt | null;                     // compiled per-sticker inset contours for current LinearGradientSpec
+  tex: StickerTex | null;          // created lazily on first CSS/SVG pattern render
 }
 
 // Clear die-cut vinyl film behind a mark.
@@ -736,18 +869,16 @@ export class Renderer {
   #custom: CustomTheme = { ...DEFAULT_CUSTOM_THEME };
   #customBuilt: Theme = buildCustomTheme(DEFAULT_CUSTOM_THEME);
   #customKey = encodeCustomTheme(DEFAULT_CUSTOM_THEME);
-  #cssNodes: Element[] = [];
-  #cssAnimPatterns: SVGPatternElement[] = [];
-  #cssAnimDrivers: HTMLImageElement[] = [];
-  #cssHasAnimatedImage = false;
+  readonly #stickerSlot = makeCssTexSlot('sticker');
+  readonly #plasticSlot = makeCssTexSlot('plastic');
+  #stickerInsetDefs: Element[] = [];
+  #stickerInsetSpec: LinearGradientSpec | null = null;
+  #stickerInsetCompiledCss: string | null = null;
+  #stickerInsetVersion = 0;
   #cssLastAnimTick = 0;
   #cssAnimParity = false;
-  #cssBakeId = 0;
-  #cssBakedUrl: string | null = null;
-  #cssCompiledCss: string | null = null;
-  #cssResult: CssToSvgResult | null = null;
-  #cssPatternActive = false;
   #cssRevision = 0;
+  #texInstanceMode: TexInstanceMode = 'auto';
   readonly #imageSizes: Record<string, ImageSize> = {};
   readonly #imageLoading = new Set<string>();
   readonly #imageFailed = new Set<string>();
@@ -848,39 +979,71 @@ export class Renderer {
       const theta = piece.home[1] ? puzzle.ghost : 0;
       const toShell = mat3.mul(puzzle.frame, mat3.rotation([0, 1, 0], theta));
       const toLocal = mat3.transpose(toShell);
-      const tile = (name: string, f: number, withFrame: boolean): TileNode => {
+      const tile = (name: string, f: number, sourceTile: Tile | null): TileNode => {
         const face = piece.faces[f];
         const { verts, normal } = face;
         const along = normalize(sub(verts[1], verts[0])), across = cross(normal, along);
         const turn = ((p * 7 + f * 13) % 17) / 17 * Math.PI * 2;
         const lean = scale(add(scale(along, Math.cos(turn)), scale(across, Math.sin(turn))), MIRROR_LEAN);
-        let frame: StickerFrame | null = null;
-        if (withFrame && face.shell >= 0 && face.sticker) {
-          const topVerts = face.sticker.top;
+        let frames: readonly [StickerFrame, StickerFrame] | null = null;
+        let insetGeom: StickerInsetGeometry | null = null;
+        let insetFrame: StickerFrame | null = null;
+        let localFrame: StickerFrame | null = null;
+        if (sourceTile && face.shell >= 0) {
+          const topVerts = sourceTile.top;
           const origin = scale(topVerts.reduce(add), 1 / topVerts.length);
           const originShell = mat3.apply(toShell, origin);
-          const uv = SHELL_UV[face.shell];
           const span = GHOST.half * 2;
-          frame = {
+          const facePxPerCubie = STICKER_TEX_SIZE / span;
+          const makeFrame = (uv: { across: Vec3; down: Vec3 }): StickerFrame => ({
             origin,
             across: mat3.apply(toLocal, uv.across),
             down: mat3.apply(toLocal, uv.down),
-            u0: ((dot(originShell, uv.across) + GHOST.half) / span) * STICKER_TEX_SIZE,
-            v0: ((dot(originShell, uv.down) + GHOST.half) / span) * STICKER_TEX_SIZE,
-          };
+            u0: (dot(originShell, uv.across) + GHOST.half) * facePxPerCubie,
+            v0: (dot(originShell, uv.down) + GHOST.half) * facePxPerCubie,
+            pxPerCubie: facePxPerCubie,
+          });
+          frames = [makeFrame(SHELL_UV_UPRIGHT[face.shell]), makeFrame(SHELL_UV_ALIGNED[face.shell])];
+          if (name === 'sticker') {
+            const uv = SHELL_UV_UPRIGHT[face.shell];
+            const uAxis = mat3.apply(toLocal, uv.across);
+            const vAxis = mat3.apply(toLocal, uv.down);
+            let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+            for (const v of topVerts) {
+              const rel = sub(v, origin);
+              const u = dot(rel, uAxis);
+              const w = dot(rel, vAxis);
+              if (u < minU) minU = u;
+              if (u > maxU) maxU = u;
+              if (w < minV) minV = w;
+              if (w > maxV) maxV = w;
+            }
+            const localSpan = Math.max(maxU - minU, maxV - minV, 1e-3);
+            const localPxPerCubie = STICKER_TEX_SIZE / localSpan;
+            const midU = (minU + maxU) * 0.5;
+            const midV = (minV + maxV) * 0.5;
+            localFrame = {
+              origin,
+              across: uAxis,
+              down: vAxis,
+              u0: STICKER_TEX_SIZE * 0.5 - midU * localPxPerCubie,
+              v0: STICKER_TEX_SIZE * 0.5 - midV * localPxPerCubie,
+              pxPerCubie: localPxPerCubie,
+            };
+          }
         }
         return {
           under: part('rim', f), side: part('rim', f), top: part(name, f),
           mode: '', fill: '', sideRim: '', underRim: '', across: null, reflection: null, lean,
-          pieceIndex: p, faceIndex: f, frame, tex: null,
+          pieceIndex: p, faceIndex: f, frames, insetGeom, insetFrame, localFrame, insetArt: null, tex: null,
         };
       };
       const faces = piece.faces.map((face, f): FaceNode => ({
         body: part('body', f),
         shown: true,
         fill: '',
-        plate: face.plate && tile('plate', f, false),
-        sticker: face.sticker && tile('sticker', f, true),
+        plate: face.plate && tile('plate', f, face.shell >= 0 ? face.plate : null),
+        sticker: face.sticker && tile('sticker', f, face.shell >= 0 ? face.sticker : null),
         bevels: (face.bevelled?.bevels ?? []).map(({ cut }): BevelNode => {
           // Across a fillet the surface turns from the face's own way to 45° off
           // it on a shell edge, where the next face carries on to 90°, or to 82°
@@ -914,16 +1077,56 @@ export class Renderer {
 
   get theme(): ThemeName { return this.#theme; }
   get customTheme(): CustomTheme { return { ...this.#custom }; }
-  get customCssResult(): CssToSvgResult | null { return this.#hasActiveCssPattern ? this.#cssResult : null; }
-  get customCssSvg(): string | null { return this.#hasActiveCssPattern ? (this.#cssResult?.svg ?? null) : null; }
+  get customCssResult(): CssToSvgResult | null { return this.#hasActiveStickerCss ? this.#stickerSlot.result : null; }
+  get customCssSvg(): string | null { return this.#hasActiveStickerCss ? (this.#stickerSlot.result?.svg ?? null) : null; }
+  get customPlasticCssResult(): CssToSvgResult | null { return this.#hasActivePlasticCss ? this.#plasticSlot.result : null; }
+  get customPlasticCssSvg(): string | null { return this.#hasActivePlasticCss ? (this.#plasticSlot.result?.svg ?? null) : null; }
   get customImageSizes(): Readonly<Record<string, ImageSize>> { return this.#imageSizes; }
-  get hasAnimatedTexture(): boolean { return this.#hasActiveCssPattern && this.#cssHasAnimatedImage; }
+  get texInstanceMode(): TexInstanceMode { return this.#texInstanceMode; }
+  set texInstanceMode(mode: TexInstanceMode) {
+    if (mode === this.#texInstanceMode) return;
+    this.#texInstanceMode = mode;
+    if (this.#theme !== 'custom' || this.#custom.metallic) return;
+    let updated = false;
+    const sCss = this.#custom.stickerCss?.trim() ?? '';
+    const pCss = this.#custom.plasticCss?.trim() ?? '';
+    if (sCss && !this.#hasActiveStickerInsetContour) {
+      this.#compileCssSlot(this.#stickerSlot, sCss, true);
+      updated = true;
+    } else if (this.#hasActiveStickerInsetContour) {
+      this.#destroySlotTextures('sticker');
+      this.#cssRevision++;
+      this.#drawn.fill(null);
+      updated = true;
+    }
+    if (pCss) {
+      this.#compileCssSlot(this.#plasticSlot, pCss, true);
+      updated = true;
+    }
+    if (updated) this.onPatternUpdate?.(false);
+  }
+  get hasAnimatedTexture(): boolean {
+    return (this.#hasActiveStickerCss && this.#stickerSlot.hasAnimatedImage)
+      || (this.#hasActivePlasticCss && this.#plasticSlot.hasAnimatedImage);
+  }
   get isPlated(): boolean { return this.#theme === 'silver' || (this.#theme === 'custom' && this.#custom.metallic); }
   get isDarkSurface(): boolean {
-    return this.#theme === 'black' || (this.#theme === 'custom' && isDarkHex(this.#custom.stickers));
+    if (this.#theme === 'black') return true;
+    if (this.#theme !== 'custom') return false;
+    if (!this.#custom.metallic && this.#custom.stickerInset && this.#stickerInsetSpec) {
+      const insetMod = getStickerInset();
+      if (insetMod) return isDarkHex(insetMod.insetCenterHex(this.#stickerInsetSpec, this.#custom.plastic));
+    }
+    return isDarkHex(this.#custom.stickers);
   }
-  get #hasActiveCssPattern(): boolean {
-    return this.#theme === 'custom' && !this.#custom.metallic && this.#cssPatternActive;
+  get #hasActiveStickerCss(): boolean {
+    return this.#theme === 'custom' && !this.#custom.metallic && this.#stickerSlot.active;
+  }
+  get #hasActiveStickerInsetContour(): boolean {
+    return this.#theme === 'custom' && !this.#custom.metallic && Boolean(this.#custom.stickerInset) && this.#stickerInsetSpec !== null;
+  }
+  get #hasActivePlasticCss(): boolean {
+    return this.#theme === 'custom' && !this.#custom.metallic && this.#plasticSlot.active;
   }
   // How many pixels a cubie is across, at the middle of the picture.
   get unit(): number { return this.focal / CAMERA; }
@@ -952,31 +1155,36 @@ export class Renderer {
     }
   }
 
-  #destroyTextures(): void {
+  #destroySlotTextures(kind: SurfaceSlot): void {
     for (const { faces } of this.#nodes) {
       for (const node of faces) {
-        const tex = node.sticker?.tex;
+        const tile = kind === 'sticker' ? node.sticker : node.plate;
+        const tex = tile?.tex;
         if (!tex) continue;
         tex.group.remove();
         tex.clip.remove();
-        node.sticker!.tex = null;
+        tile!.tex = null;
       }
     }
   }
 
-  #clearAnimDrivers(): void {
-    for (const img of this.#cssAnimDrivers) img.remove();
-    this.#cssAnimDrivers = [];
+  #clearAnimDrivers(slot: CssTexSlot): void {
+    for (const img of slot.animDrivers) img.remove();
+    slot.animDrivers = [];
   }
 
-  #syncAnimDrivers(): void {
-    this.#clearAnimDrivers();
-    if (!this.#hasActiveCssPattern || !this.#cssHasAnimatedImage || !this.#cssResult) return;
+  #isSlotActive(slot: CssTexSlot): boolean {
+    return slot.kind === 'sticker' ? this.#hasActiveStickerCss : this.#hasActivePlasticCss;
+  }
+
+  #syncAnimDrivers(slot: CssTexSlot): void {
+    this.#clearAnimDrivers(slot);
+    if (!this.#isSlotActive(slot) || !slot.hasAnimatedImage || !slot.result) return;
     if (typeof document === 'undefined' || !document.body) return;
     // Browsers pause animated GIF/WebP decoders when referenced only inside
     // SVG <defs>/<pattern>. Keeping a near-invisible 2×2 <img> in the viewport
     // drives the shared BitmapImage frame clock natively without visual impact.
-    for (const url of this.#cssResult.imageUrls) {
+    for (const url of slot.result.imageUrls) {
       if (!isAnimatedImageUrl(url)) continue;
       const img = document.createElement('img');
       img.src = url;
@@ -984,24 +1192,26 @@ export class Renderer {
       img.setAttribute('aria-hidden', 'true');
       img.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.002;pointer-events:none;z-index:-1;';
       document.body.append(img);
-      this.#cssAnimDrivers.push(img);
+      slot.animDrivers.push(img);
     }
   }
 
-  #clearCssNodes(): void {
-    this.#cssBakeId++;
-    if (this.#cssBakedUrl) {
-      URL.revokeObjectURL(this.#cssBakedUrl);
-      this.#cssBakedUrl = null;
+  #clearCssSlot(slot: CssTexSlot): void {
+    slot.bakeId++;
+    if (slot.bakedUrl) {
+      URL.revokeObjectURL(slot.bakedUrl);
+      slot.bakedUrl = null;
     }
-    for (const node of this.#cssNodes) node.remove();
-    this.#cssNodes = [];
-    this.#cssAnimPatterns = [];
-    this.#cssHasAnimatedImage = false;
-    this.#clearAnimDrivers();
-    this.#cssCompiledCss = null;
-    this.#cssResult = null;
-    this.#cssPatternActive = false;
+    for (const node of slot.nodes) node.remove();
+    slot.nodes = [];
+    slot.animPatterns = [];
+    slot.hasAnimatedImage = false;
+    slot.useDirectClone = false;
+    slot.artNode = null;
+    this.#clearAnimDrivers(slot);
+    slot.compiledCss = null;
+    slot.result = null;
+    slot.active = false;
   }
 
   // Flush SVG <pattern> / <use> paint caches while an animated GIF/WebP texture
@@ -1013,30 +1223,37 @@ export class Renderer {
     this.#cssLastAnimTick = now;
     this.#cssAnimParity = !this.#cssAnimParity;
     const tx = this.#cssAnimParity ? 'translate(0 0.0001)' : 'translate(0 0)';
-    for (const pat of this.#cssAnimPatterns) {
-      pat.setAttribute('patternTransform', tx);
-    }
-    // Also nudge visible sticker wrappers when untiled <image> (no <pattern>) is used.
-    if (!this.#cssAnimPatterns.length) {
-      const op = this.#cssAnimParity ? '0.9999' : '1';
-      for (const { faces } of this.#nodes) {
-        for (const node of faces) {
-          if (node.sticker?.tex?.shown) {
-            node.sticker.tex.group.setAttribute('opacity', op);
+    const op = this.#cssAnimParity ? '0.9999' : '1';
+    for (const slot of [this.#stickerSlot, this.#plasticSlot]) {
+      if (!this.#isSlotActive(slot) || !slot.hasAnimatedImage) continue;
+      for (const pat of slot.animPatterns) {
+        pat.setAttribute('patternTransform', tx);
+      }
+      // Also nudge visible tile wrappers when untiled <image> (no <pattern>) is used.
+      if (!slot.animPatterns.length) {
+        for (const { faces } of this.#nodes) {
+          for (const node of faces) {
+            const tile = slot.kind === 'sticker' ? node.sticker : node.plate;
+            if (tile?.tex?.shown) tile.tex.group.setAttribute('opacity', op);
           }
         }
       }
     }
   }
 
-  // Mount parsed SVG nodes into `#gradients` as `#cube-css-art`.
-  #mountSvgMarkup(svgMarkup: string): { imported: Element[]; animPatterns: SVGPatternElement[] } | null {
+  // Mount parsed SVG nodes into `#gradients` under the slot's art ID.
+  #mountSvgMarkup(
+    slot: CssTexSlot,
+    svgMarkup: string,
+    useDirectClone = false,
+  ): { imported: Element[]; animPatterns: SVGPatternElement[]; artNode: Element | null } | null {
     const doc = new DOMParser().parseFromString(svgMarkup, 'image/svg+xml');
     const root = doc.documentElement;
     if (root.querySelector('parsererror')) return null;
 
     const imported: Element[] = [];
     const animPatterns: SVGPatternElement[] = [];
+    let artNode: Element | null = null;
     for (const child of [...root.children]) {
       if (child.localName === 'defs') {
         for (const defChild of [...child.children]) {
@@ -1049,24 +1266,35 @@ export class Renderer {
         }
       } else {
         const art = document.importNode(child, true);
-        art.setAttribute('id', 'cube-css-art');
-        this.#gradients.append(art);
-        imported.push(art);
+        if (useDirectClone) {
+          // Lift embedded <style> blocks once into <defs> so per-tile clones
+          // don't duplicate stylesheets, and keep `art` as a detached template.
+          for (const st of [...art.querySelectorAll('style')]) {
+            this.#gradients.append(st);
+            imported.push(st);
+          }
+          artNode = art;
+        } else {
+          art.setAttribute('id', slot.artId);
+          this.#gradients.append(art);
+          imported.push(art);
+          artNode = art;
+        }
       }
     }
-    return { imported, animPatterns };
+    return { imported, animPatterns, artNode };
   }
 
   // Bake heavy pure-vector SVG artwork (e.g. smooth conic gradients with hundreds
-  // of wedges) once to a 2x Retina 512×512 PNG texture so all 54 stickers share
+  // of wedges) once to a 2x Retina 512×512 PNG texture so all 54 tiles share
   // a single GPU-accelerated <image> instead of cloning thousands of shadow DOM nodes.
-  #bakeHeavySvg(fullSvg: string, bakeId: number): void {
+  #bakeHeavySvg(slot: CssTexSlot, fullSvg: string, bakeId: number): void {
     if (typeof URL === 'undefined' || typeof Blob === 'undefined' || typeof document === 'undefined') return;
     const svgBlobUrl = URL.createObjectURL(new Blob([fullSvg], { type: 'image/svg+xml;charset=utf-8' }));
     const img = new Image();
     img.onload = () => {
       URL.revokeObjectURL(svgBlobUrl);
-      if (bakeId !== this.#cssBakeId || !this.#hasActiveCssPattern) return;
+      if (bakeId !== slot.bakeId || !this.#isSlotActive(slot)) return;
       const dim = 512;
       const canvas = document.createElement('canvas');
       canvas.width = dim;
@@ -1075,12 +1303,12 @@ export class Renderer {
       if (!ctx) return;
       ctx.drawImage(img, 0, 0, dim, dim);
       canvas.toBlob((blob) => {
-        if (!blob || bakeId !== this.#cssBakeId || !this.#hasActiveCssPattern) return;
+        if (!blob || bakeId !== slot.bakeId || !this.#isSlotActive(slot)) return;
         const pngUrl = URL.createObjectURL(blob);
-        if (this.#cssBakedUrl) URL.revokeObjectURL(this.#cssBakedUrl);
-        this.#cssBakedUrl = pngUrl;
-        for (const node of this.#cssNodes) node.remove();
-        const art = el('g', { id: 'cube-css-art' });
+        if (slot.bakedUrl) URL.revokeObjectURL(slot.bakedUrl);
+        slot.bakedUrl = pngUrl;
+        for (const node of slot.nodes) node.remove();
+        const art = el('g', { id: slot.artId });
         art.append(el('image', {
           href: pngUrl,
           width: STICKER_TEX_SIZE,
@@ -1088,8 +1316,8 @@ export class Renderer {
           preserveAspectRatio: 'none',
         }));
         this.#gradients.append(art);
-        this.#cssNodes = [art];
-        this.#cssAnimPatterns = [];
+        slot.nodes = [art];
+        slot.animPatterns = [];
         this.#cssRevision++;
         this.#drawn.fill(null);
         this.onPatternUpdate?.(false);
@@ -1099,59 +1327,80 @@ export class Renderer {
     img.src = svgBlobUrl;
   }
 
-  #compileCssPattern(cssText: string, force = false): void {
+  #compileCssSlot(slot: CssTexSlot, cssText: string, force = false): void {
     const trimmed = cssText.trim();
     if (!trimmed) {
-      this.#clearCssNodes();
-      this.#destroyTextures();
+      this.#clearCssSlot(slot);
+      this.#destroySlotTextures(slot.kind);
       return;
     }
-    if (!force && trimmed === this.#cssCompiledCss && this.#cssPatternActive) return;
+    if (!force && trimmed === slot.compiledCss && slot.active) return;
 
-    const result = cssToSvg(trimmed, {
+    const compile = getCssToSvg();
+    if (!compile) {
+      void loadCssToSvg().then(() => {
+        if (this.#theme === 'custom' && !this.#custom.metallic) {
+          this.#syncCssPattern();
+          this.onPatternUpdate?.(false);
+        }
+      });
+      return;
+    }
+
+    const result = compile(trimmed, {
       width: STICKER_TEX_SIZE,
       height: STICKER_TEX_SIZE,
-      idPrefix: 'cube-css',
+      idPrefix: slot.idPrefix,
       imageSizes: this.#imageSizes,
     });
-    this.#clearCssNodes();
-    this.#cssCompiledCss = trimmed;
-    this.#cssResult = result;
+    const hadDirectClone = slot.useDirectClone;
+    this.#clearCssSlot(slot);
+    slot.compiledCss = trimmed;
+    slot.result = result;
 
     if (result.layers.length === 0 && !result.backgroundColor) {
-      this.#destroyTextures();
+      this.#destroySlotTextures(slot.kind);
       return;
     }
 
+    const hasForeignObject = /<foreignObject\b/i.test(result.svg);
+    const useDirectClone = this.#texInstanceMode === 'clone'
+      || (this.#texInstanceMode === 'auto' && hasForeignObject);
     // Count vector primitives; heavy pure-vector SVGs (e.g. smooth conic gradients)
     // mount a lightweight preview immediately and swap to a baked 512×512 PNG texture.
+    // Skip baking for direct-cloned or <foreignObject> SVGs.
     const shapeMatches = result.svg.match(/<(?:polygon|path|circle|ellipse|rect|polyline|line)\b/gi);
-    const heavyVector = (shapeMatches?.length ?? 0) > 40 && result.imageUrls.length === 0;
+    const heavyVector = !useDirectClone && !hasForeignObject && (shapeMatches?.length ?? 0) > 40 && result.imageUrls.length === 0;
     const immediateSvg = heavyVector
-      ? cssToSvg(trimmed, {
+      ? compile(trimmed, {
         width: STICKER_TEX_SIZE,
         height: STICKER_TEX_SIZE,
-        idPrefix: 'cube-css',
+        idPrefix: slot.idPrefix,
         imageSizes: this.#imageSizes,
         quality: 'preview',
       }).svg
       : result.svg;
 
-    const mounted = this.#mountSvgMarkup(immediateSvg);
+    const mounted = this.#mountSvgMarkup(slot, immediateSvg, useDirectClone);
     if (!mounted) {
-      this.#destroyTextures();
+      this.#destroySlotTextures(slot.kind);
       return;
     }
-    this.#cssNodes = mounted.imported;
-    this.#cssAnimPatterns = mounted.animPatterns;
-    this.#cssHasAnimatedImage = result.imageUrls.some(isAnimatedImageUrl);
-    this.#cssPatternActive = mounted.imported.length > 0;
-    this.#syncAnimDrivers();
+    slot.nodes = mounted.imported;
+    slot.animPatterns = mounted.animPatterns;
+    slot.useDirectClone = useDirectClone;
+    slot.artNode = mounted.artNode;
+    slot.hasAnimatedImage = result.imageUrls.some(isAnimatedImageUrl);
+    slot.active = mounted.imported.length > 0 || mounted.artNode !== null;
+    if (hadDirectClone || useDirectClone) {
+      this.#destroySlotTextures(slot.kind);
+    }
+    this.#syncAnimDrivers(slot);
     this.#cssRevision++;
     this.#drawn.fill(null);
 
     if (heavyVector) {
-      this.#bakeHeavySvg(result.svg, this.#cssBakeId);
+      this.#bakeHeavySvg(slot, result.svg, slot.bakeId);
     }
 
     // Probe any referenced url(...) images for their intrinsic pixel dimensions.
@@ -1164,9 +1413,19 @@ export class Renderer {
         if (img.naturalWidth > 0 && img.naturalHeight > 0) {
           this.#imageSizes[url] = { width: img.naturalWidth, height: img.naturalHeight };
         }
-        if (this.#custom.stickerCss?.trim() === trimmed && this.#theme === 'custom' && !this.#custom.metallic) {
-          this.#compileCssPattern(trimmed, true);
-          this.onPatternUpdate?.(true);
+        if (this.#theme === 'custom' && !this.#custom.metallic) {
+          let updated = false;
+          const sCss = this.#custom.stickerCss?.trim() ?? '';
+          const pCss = this.#custom.plasticCss?.trim() ?? '';
+          if (sCss && this.#stickerSlot.result?.imageUrls.includes(url)) {
+            this.#compileCssSlot(this.#stickerSlot, sCss, true);
+            updated = true;
+          }
+          if (pCss && this.#plasticSlot.result?.imageUrls.includes(url)) {
+            this.#compileCssSlot(this.#plasticSlot, pCss, true);
+            updated = true;
+          }
+          if (updated) this.onPatternUpdate?.(true);
         }
       };
       img.onerror = () => {
@@ -1178,48 +1437,212 @@ export class Renderer {
     }
   }
 
-  #syncCssPattern(): void {
-    const css = this.#custom.stickerCss?.trim() ?? '';
-    if (this.#theme === 'custom' && !this.#custom.metallic && css) {
-      this.#compileCssPattern(css);
-      this.#syncAnimDrivers();
-    } else {
-      // Tear down all texture <use>/<clipPath> and <defs> nodes completely so
-      // built-in and solid finishes run with zero leftover SVG/Shadow DOM overhead.
-      this.#destroyTextures();
-      this.#clearCssNodes();
+  #clearStickerInsetDefs(): void {
+    for (const node of this.#stickerInsetDefs) node.remove();
+    this.#stickerInsetDefs = [];
+    this.#stickerInsetSpec = null;
+    this.#stickerInsetCompiledCss = null;
+    for (const { faces } of this.#nodes) {
+      for (const face of faces) {
+        if (face.sticker) face.sticker.insetArt = null;
+      }
     }
   }
 
-  #createStickerTex(node: TileNode): StickerTex {
-    const clipId = `st-clip-${node.pieceIndex}-${node.faceIndex}`;
+  #compileStickerInset(cssText: string, spec: LinearGradientSpec, insetMod: StickerInsetModule): void {
+    const trimmed = cssText.trim();
+    if (trimmed === this.#stickerInsetCompiledCss && this.#stickerInsetSpec !== null) return;
+    this.#clearCssSlot(this.#stickerSlot);
+    for (const node of this.#stickerInsetDefs) node.remove();
+    this.#stickerInsetDefs = [];
+    this.#stickerInsetSpec = spec;
+    this.#stickerInsetCompiledCss = trimmed;
+
+    for (const { faces } of this.#nodes) {
+      for (const face of faces) {
+        const st = face.sticker;
+        if (!st) continue;
+        // Lazily compute each sticker's 2D inset polygon geometry on first Inset use.
+        if (!st.insetGeom && st.localFrame) {
+          const sourceTile = this.#puzzle.pieces[st.pieceIndex].faces[st.faceIndex].sticker;
+          if (sourceTile) {
+            st.insetGeom = insetMod.buildStickerInsetGeometry(
+              sourceTile.sharp ?? sourceTile.top,
+              sourceTile.top,
+              st.localFrame.across,
+              st.localFrame.down,
+              sourceTile.cornerRadius ?? 0,
+            );
+            if (st.insetGeom) {
+              st.insetFrame = {
+                origin: st.insetGeom.origin,
+                across: st.insetGeom.uAxis,
+                down: st.insetGeom.vAxis,
+                u0: 0,
+                v0: 0,
+                pxPerCubie: INSET_SVG_SCALE,
+              };
+            }
+          }
+        }
+        if (!st.insetGeom) continue;
+        const art = insetMod.buildStickerInsetArt(st.insetGeom, spec);
+        st.insetArt = art;
+        const g = el('g', { id: `st-inset-${st.pieceIndex}-${st.faceIndex}` });
+        for (const band of art.bands) {
+          const attrs: Record<string, string | number> = {
+            d: band.d,
+            fill: band.fill,
+          };
+          if (band.opacity < 0.996) attrs['fill-opacity'] = band.opacity.toFixed(3);
+          if (band.evenOdd) attrs['fill-rule'] = 'evenodd';
+          g.append(el('path', attrs));
+        }
+        this.#gradients.append(g);
+        this.#stickerInsetDefs.push(g);
+      }
+    }
+    this.#stickerInsetVersion++;
+    if (this.#texInstanceMode === 'clone') {
+      this.#destroySlotTextures('sticker');
+    }
+    this.#cssRevision++;
+    this.#drawn.fill(null);
+  }
+
+  #syncCssPattern(): void {
+    const activeCustom = this.#theme === 'custom' && !this.#custom.metallic;
+    const stickerCss = activeCustom ? (this.#custom.stickerCss?.trim() ?? '') : '';
+    const plasticCss = activeCustom ? (this.#custom.plasticCss?.trim() ?? '') : '';
+
+    if (stickerCss) {
+      if (this.#custom.stickerInset) {
+        const insetMod = getStickerInset();
+        if (!insetMod) {
+          void loadStickerInset().then(() => {
+            if (this.#theme === 'custom' && !this.#custom.metallic) {
+              this.#syncCssPattern();
+              this.#syncSurface();
+              this.onPatternUpdate?.(false);
+            }
+          });
+        } else {
+          const insetSpec = insetMod.parseLinearGradientSpec(stickerCss);
+          if (insetSpec) {
+            this.#compileStickerInset(stickerCss, insetSpec, insetMod);
+          } else {
+            this.#clearStickerInsetDefs();
+            this.#compileCssSlot(this.#stickerSlot, stickerCss);
+            this.#syncAnimDrivers(this.#stickerSlot);
+          }
+        }
+      } else {
+        this.#clearStickerInsetDefs();
+        this.#compileCssSlot(this.#stickerSlot, stickerCss);
+        this.#syncAnimDrivers(this.#stickerSlot);
+      }
+    } else {
+      // Tear down texture <use>/<clipPath> and <defs> nodes completely so
+      // built-in and solid finishes run with zero leftover SVG/Shadow DOM overhead.
+      this.#destroySlotTextures('sticker');
+      this.#clearStickerInsetDefs();
+      this.#clearCssSlot(this.#stickerSlot);
+    }
+
+    if (plasticCss) {
+      this.#compileCssSlot(this.#plasticSlot, plasticCss);
+      this.#syncAnimDrivers(this.#plasticSlot);
+    } else {
+      this.#destroySlotTextures('plastic');
+      this.#clearCssSlot(this.#plasticSlot);
+    }
+  }
+
+  #insetShadePathD(node: TileNode): string {
+    const art = node.insetArt;
+    if (art?.hasTransparency) return art.shadePath ?? '';
+    const g = node.insetGeom;
+    if (!g) return '';
+    const pad = 4;
+    const x0 = (g.minU * INSET_SVG_SCALE - pad).toFixed(1);
+    const y0 = (g.minV * INSET_SVG_SCALE - pad).toFixed(1);
+    const x1 = (g.maxU * INSET_SVG_SCALE + pad).toFixed(1);
+    const y1 = (g.maxV * INSET_SVG_SCALE + pad).toFixed(1);
+    return `M${x0} ${y0}H${x1}V${y1}H${x0}Z`;
+  }
+
+  #createTileTex(node: TileNode, slot: CssTexSlot | null, mode: TileTexMode): StickerTex {
+    const clipPrefix = mode === 'inset' ? 'st-clip' : slot!.clipPrefix;
+    const clipId = `${clipPrefix}-${node.pieceIndex}-${node.faceIndex}`;
     const clip = el('clipPath', { id: clipId });
     const clipPoly = el('polygon');
     clip.append(clipPoly);
     this.#gradients.append(clip);
 
-    const group = el('g', { class: 'sticker-tex', 'clip-path': `url(#${clipId})` });
+    const groupClass = mode === 'inset' || slot?.kind === 'sticker' ? 'sticker-tex' : 'plate-tex';
+    const group = el('g', { class: groupClass, 'clip-path': `url(#${clipId})` });
     const content = el('g');
-    const use = el('use', { href: '#cube-css-art' });
-    const shade = el('rect', {
-      x: -24, y: -24,
-      width: STICKER_TEX_SIZE + 48,
-      height: STICKER_TEX_SIZE + 48,
-      fill: '#000',
-      'fill-opacity': '0',
-    });
-    content.append(use, shade);
+    let artEl: Element;
+    if (mode === 'slot' && slot?.useDirectClone && slot.artNode) {
+      const clone = slot.artNode.cloneNode(true) as Element;
+      clone.removeAttribute('id');
+      for (const withId of clone.querySelectorAll('[id]')) {
+        withId.removeAttribute('id');
+      }
+      artEl = clone;
+    } else if (mode === 'inset' && this.#texInstanceMode === 'clone') {
+      const def = this.#gradients.querySelector(`#st-inset-${node.pieceIndex}-${node.faceIndex}`);
+      if (def) {
+        const clone = def.cloneNode(true) as Element;
+        clone.removeAttribute('id');
+        artEl = clone;
+      } else {
+        artEl = el('use', { href: `#st-inset-${node.pieceIndex}-${node.faceIndex}` });
+      }
+    } else {
+      const href = mode === 'inset' ? `#st-inset-${node.pieceIndex}-${node.faceIndex}` : `#${slot!.artId}`;
+      artEl = el('use', { href });
+    }
+    let shade: SVGElement;
+    if (mode === 'inset') {
+      shade = el('path', {
+        d: this.#insetShadePathD(node),
+        fill: '#000',
+        'fill-opacity': '0',
+        'fill-rule': 'evenodd',
+      });
+    } else {
+      shade = el('rect', {
+        x: -24, y: -24,
+        width: STICKER_TEX_SIZE + 48,
+        height: STICKER_TEX_SIZE + 48,
+        fill: '#000',
+        'fill-opacity': '0',
+      });
+    }
+    content.append(artEl, shade);
     group.append(content);
     node.top.after(group);
-    return { group, content, shade, clip, clipPoly, shown: true, shadeFill: '#000', shadeOp: '0' };
+    return {
+      mode,
+      group,
+      content,
+      shade,
+      clip,
+      clipPoly,
+      shown: true,
+      shadeFill: '#000',
+      shadeOp: '0',
+      insetVersion: this.#stickerInsetVersion,
+    };
   }
 
   // The finish is also written on the <svg>, for the stylesheet to key off.
   setTheme(name: ThemeName): void {
     this.#theme = name;
-    this.#syncSurface();
     this.#hideBevels();
     this.#syncCssPattern();
+    this.#syncSurface();
   }
 
   setCustomTheme(next: Partial<CustomTheme>): void {
@@ -1234,9 +1657,9 @@ export class Renderer {
     this.#customKey = key;
     if (paintChanged) this.#customBuilt = buildCustomTheme(merged);
     if (this.#theme === 'custom') {
-      this.#syncSurface();
       if (metallicChanged) this.#hideBevels();
       this.#syncCssPattern();
+      this.#syncSurface();
     }
   }
 
@@ -1491,10 +1914,24 @@ export class Renderer {
     }
 
     if (node.plate && face.plate) {
-      this.#drawTile(node.plate, face.plate, face.shell < 0, facing, lit, theme.plastic, world, shift);
+      this.#drawTile(
+        node.plate, face.plate, face.shell < 0, facing, lit, theme.plastic, world, shift,
+        this.#hasActivePlasticCss ? this.#plasticSlot : null,
+        Boolean(this.#custom.plasticAlign),
+        false,
+        false,
+      );
     }
+    const stickerInsetContour = this.#hasActiveStickerInsetContour;
+    const stickerInsetLocal = Boolean(this.#custom.stickerInset) && !stickerInsetContour && this.#hasActiveStickerCss;
     return !!node.sticker && !!face.sticker
-      && this.#drawTile(node.sticker, face.sticker, false, facing, lit, theme.stickers, world, shift) === 'front';
+      && this.#drawTile(
+        node.sticker, face.sticker, false, facing, lit, theme.stickers, world, shift,
+        this.#hasActiveStickerCss ? this.#stickerSlot : null,
+        Boolean(this.#custom.stickerAlign),
+        stickerInsetContour,
+        stickerInsetLocal,
+      ) === 'front';
   }
 
   // A tile is a thin raised slab. Facing you, it is its top plus whatever
@@ -1502,16 +1939,30 @@ export class Renderer {
   // piece. A `flat` tile has no height, so it is only ever its top.
   #drawTile(
     node: TileNode, tile: Tile, flat: boolean, facing: number, lit: number, shades: { top: Shade; edge: Shade },
-    world: Mat3, shift: Vec3,
+    world: Mat3, shift: Vec3, texSlot: CssTexSlot | null, aligned: boolean,
+    insetContour: boolean, insetLocal: boolean,
   ): TileMode {
     const mode: TileMode = facing > 1e-6 ? 'front' : !flat && facing > -RIM_LIMIT ? 'back' : 'hidden';
+    const wantTexMode: TileTexMode | null = insetContour && node.insetFrame && node.insetArt
+      ? 'inset'
+      : texSlot !== null
+        ? 'slot'
+        : null;
+    const hollowCutout = wantTexMode === 'inset' && Boolean(node.insetArt?.hasTransparency);
     if (mode !== node.mode) {
       node.mode = mode;
       node.top.style.display = mode === 'front' ? '' : 'none';
-      node.side.style.display = mode === 'front' && !flat ? '' : 'none';
+      node.side.style.display = mode === 'front' && !flat && !hollowCutout ? '' : 'none';
       node.under.style.display = mode === 'back' ? '' : 'none';
+    } else if (mode === 'front' && !flat) {
+      show(node.side, !hollowCutout);
     }
-    const useTex = mode === 'front' && !flat && node.frame !== null && this.#hasActiveCssPattern;
+    const frame = wantTexMode === 'inset'
+      ? node.insetFrame
+      : insetLocal && node.localFrame
+        ? node.localFrame
+        : (node.frames ? node.frames[aligned ? 1 : 0] : null);
+    const useTex = mode === 'front' && !flat && frame !== null && wantTexMode !== null;
     if (!useTex && node.tex?.shown) {
       node.tex.shown = false;
       show(node.tex.group, false);
@@ -1527,8 +1978,17 @@ export class Renderer {
     // Its top: where its corners land, and its outline if it is in view.
     const { top, base } = tile;
     let tex: StickerTex | null = null;
-    if (useTex) {
-      tex = node.tex ??= this.#createStickerTex(node);
+    if (useTex && wantTexMode) {
+      if (node.tex && node.tex.mode !== wantTexMode) {
+        node.tex.group.remove();
+        node.tex.clip.remove();
+        node.tex = null;
+      }
+      tex = node.tex ??= this.#createTileTex(node, texSlot, wantTexMode);
+      if (wantTexMode === 'inset' && tex.insetVersion !== this.#stickerInsetVersion) {
+        tex.insetVersion = this.#stickerInsetVersion;
+        tex.shade.setAttribute('d', this.#insetShadePathD(node));
+      }
       if (!tex.shown) {
         tex.shown = true;
         show(tex.group, true);
@@ -1543,17 +2003,19 @@ export class Renderer {
       if (mode === 'front') this.#point(spots[j], spots[j + 1]);
     }
     if (mode === 'front') {
-      const fill = shades.top(lit);
+      // Hollow/translucent per-sticker inset lets the plastic plate show cleanly
+      // through the center while keeping `transparent` fill for layer-twist hit-testing.
+      const fill = wantTexMode === 'inset' && node.insetArt?.hasTransparency ? 'transparent' : shades.top(lit);
       if (fill !== node.fill) {
         node.fill = fill;
         node.top.setAttribute('fill', fill);
       }
-      if (tex && node.frame) {
-        // Project the sticker's local UV tangent frame into screen space and apply
+      if (tex && frame) {
+        // Project the tile's local UV tangent frame into screen space and apply
         // subtle 3D Lambertian shading over the clipped CSS->SVG artwork.
-        const { origin, across, down, u0, v0 } = node.frame;
+        const { origin, across, down, u0, v0, pxPerCubie } = frame;
         const step = 0.25;
-        const pxPerStep = (step / (GHOST.half * 2)) * STICKER_TEX_SIZE;
+        const pxPerStep = step * pxPerCubie;
         const ox = origin[0], oy = origin[1], oz = origin[2];
         const os = focal / (CAMERA - (m6 * ox + m7 * oy + m8 * oz + sz));
         const opx = (m0 * ox + m1 * oy + m2 * oz + sx) * os;
@@ -1598,7 +2060,7 @@ export class Renderer {
         }
       }
     }
-    if (flat) return mode;
+    if (flat || (mode === 'front' && hollowCutout)) return mode;
 
     // Its edge, on whichever of its two polygons is in view: seen from in
     // front or from behind, the slab's silhouette is the hull of its top and

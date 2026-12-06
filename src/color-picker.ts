@@ -829,7 +829,7 @@ function onOutsidePointerDown(event: PointerEvent): void {
   if (!target) return;
   if (hostEl.contains(target) || activeSession.anchor.contains(target)) return;
   // Let clicks on another colour trigger switch targets cleanly without double-toggling.
-  if (target instanceof Element && target.closest('.color-pick, .pe-swatch')) return;
+  if (target instanceof Element && target.closest('.color-pick, .pe-swatch, .lg-swatch')) return;
   closeColorPicker();
 }
 

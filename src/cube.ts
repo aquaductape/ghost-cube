@@ -276,6 +276,7 @@ export class GhostCube extends EventTarget {
   #liveRaw = 0;
   #livePhase = 0;
   #lastTick = 0;
+  #bootHold = false;
 
   // `opening` plays the puzzle's entrance before anything else. It is left
   // out for anyone who has asked their system for less motion.
@@ -313,6 +314,14 @@ export class GhostCube extends EventTarget {
     return Math.abs(this.renderer.zoom - 1) < 1e-6 && this.view.every((v, i) => Math.abs(v - this.#homeView[i]) < 1e-6);
   }
   get straining(): boolean { return !!this.#strain?.dragging; }
+
+  // Briefly pause first-frame rendering while an initial ?color= / saved pattern
+  // chunk finishes loading (capped in main.ts so slow networks never stall).
+  setBootHold(held: boolean): void {
+    if (this.#bootHold === held) return;
+    this.#bootHold = held;
+    if (!held) this.#dirty = true;
+  }
   get moveCount(): number { return this.history.filter((twist) => twist.signs.some(Boolean)).length; }
   get canRewind(): boolean { return this.history.length + this.#earlier.length > 0; }
   // Whether the puzzle has been shuffled, by Shuffle or thoroughly by hand,
@@ -1193,6 +1202,7 @@ export class GhostCube extends EventTarget {
   }
 
   #tick(now: number): void {
+    if (this.#bootHold) return;
     const dt = this.#lastTick ? clamp((now - this.#lastTick) / 1000, 0, 0.05) : 0;
     this.#lastTick = now;
 

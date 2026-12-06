@@ -157,41 +157,6 @@ export function cloneModel(m: PatternModel): PatternModel {
   };
 }
 
-// Extract unique editable hex/rgba colors across base + all layers for quick palette recoloring.
-function extractPalette(model: PatternModel): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  const add = (c: string) => {
-    const k = c.trim().toLowerCase();
-    if (!k || k === 'transparent' || seen.has(k)) return;
-    seen.add(k);
-    out.push(c);
-  };
-  if (!model.baseTransparent) add(model.baseColor);
-  for (const l of model.layers) {
-    for (const s of l.stops) {
-      if (!s.transparent) add(s.color);
-    }
-  }
-  return out;
-}
-
-function replacePaletteColor(model: PatternModel, fromColor: string, toColor: string, toTransparent = false): void {
-  const target = fromColor.trim().toLowerCase();
-  if (!model.baseTransparent && model.baseColor.trim().toLowerCase() === target) {
-    model.baseColor = toColor;
-    model.baseTransparent = toTransparent;
-  }
-  for (const l of model.layers) {
-    for (const s of l.stops) {
-      if (!s.transparent && s.color.trim().toLowerCase() === target) {
-        s.color = toColor;
-        s.transparent = toTransparent;
-      }
-    }
-  }
-}
-
 function splitColorWithAlpha(raw: string, transparent = false): { hex: string; alpha: number } {
   const s = raw.trim();
   const h8 = /^#([0-9a-f]{6})([0-9a-f]{2})$/i.exec(s);
@@ -731,7 +696,7 @@ export function createPatternEditor({ root, initial, onChange }: PatternEditorOp
   sizeControls.append(tileWInput, timesSpan, tileHInput, lockBtn);
   tileSizeRow.append(sizeControls);
 
-  // Base fill + Palette row
+  // Base fill row
   const baseRow = el('div', 'pe-kv-row');
   baseRow.append(el('span', 'pe-kv-label', 'Base'));
   const baseControls = el('div', 'pe-inline');
@@ -744,12 +709,7 @@ export function createPatternEditor({ root, initial, onChange }: PatternEditorOp
   baseControls.append(baseSwatch);
   baseRow.append(baseControls);
 
-  const paletteRow = el('div', 'pe-kv-row');
-  paletteRow.append(el('span', 'pe-kv-label', 'Colors'));
-  const paletteList = el('div', 'pe-palette');
-  paletteRow.append(paletteList);
-
-  leftCol.append(tileHead, tileStage, tileSizeRow, baseRow, paletteRow);
+  leftCol.append(tileHead, tileStage, tileSizeRow, baseRow);
 
   // ── Right column: Layer strip + Gradient Stop Bar + Shape & Position ──
   const rightCol = el('div', 'pe-right');
@@ -1490,8 +1450,8 @@ export function createPatternEditor({ root, initial, onChange }: PatternEditorOp
     emit();
   });
 
-  // ── Render Global Palette + Tile Controls + Active Layer Geometry ──
-  function renderPaletteAndTile(): void {
+  // ── Render Tile & Base Controls + Active Layer Geometry ──
+  function renderTileControls(): void {
     soloBtn.setAttribute('aria-pressed', String(soloMode));
     guideBtn.setAttribute('aria-pressed', String(showGuide));
 
@@ -1503,49 +1463,6 @@ export function createPatternEditor({ root, initial, onChange }: PatternEditorOp
     if (pickerModule?.getActivePickerTarget() === 'pe-base') {
       const { hex, alpha } = splitColorWithAlpha(model.baseColor, model.baseTransparent);
       pickerModule.syncColorPicker(hex, 'Base Color', alpha);
-    }
-
-    paletteList.replaceChildren();
-    const palette = extractPalette(model);
-    if (!palette.length) {
-      paletteList.append(el('span', 'pe-dim', 'None'));
-    } else {
-      palette.forEach((col, palIdx) => {
-        const sw = el('button', 'pe-swatch');
-        sw.type = 'button';
-        sw.setAttribute('aria-haspopup', 'dialog');
-        sw.setAttribute('aria-expanded', 'false');
-        sw.style.setProperty('--swatch', col);
-        sw.title = `Recolor all ${col}`;
-        sw.setAttribute('aria-label', `Recolor ${col}`);
-        let currentKey = col;
-        sw.addEventListener('click', () => {
-          const { hex, alpha } = splitColorWithAlpha(currentKey, false);
-          openAlphaPicker({
-            target: `pe-pal-${palIdx}`,
-            anchor: sw,
-            label: 'Palette Color',
-            hex,
-            alphaValue: alpha,
-            onChange: (nextHex, nextAlpha) => {
-              const formatted = formatColorWithAlpha(nextHex, nextAlpha);
-              replacePaletteColor(model, currentKey, formatted.color, formatted.transparent);
-              currentKey = formatted.transparent ? currentKey : formatted.color;
-              sw.style.setProperty('--swatch', formatted.css);
-              baseSwatch.style.setProperty('--swatch', model.baseTransparent ? 'transparent' : model.baseColor);
-              renderTilePreview();
-              renderLayers();
-              renderStops();
-              emit();
-            },
-            onCommit: (nextHex, nextAlpha) => {
-              const formatted = formatColorWithAlpha(nextHex, nextAlpha);
-              if (formatted.transparent) renderPaletteAndTile();
-            },
-          });
-        });
-        paletteList.append(sw);
-      });
     }
   }
 
@@ -1579,7 +1496,7 @@ export function createPatternEditor({ root, initial, onChange }: PatternEditorOp
 
   function renderUI(): void {
     renderTilePreview();
-    renderPaletteAndTile();
+    renderTileControls();
     renderLayers();
     renderStops();
     renderGeometry();
@@ -1627,7 +1544,7 @@ export function createPatternEditor({ root, initial, onChange }: PatternEditorOp
         model.baseTransparent = formatted.transparent;
         baseSwatch.style.setProperty('--swatch', formatted.css);
         renderTilePreview();
-        renderPaletteAndTile();
+        renderTileControls();
         emit();
       },
     });
@@ -1716,7 +1633,7 @@ export function createPatternEditor({ root, initial, onChange }: PatternEditorOp
         cur.color = formatted.color;
         cur.transparent = formatted.transparent;
         renderTilePreview();
-        renderPaletteAndTile();
+        renderTileControls();
         renderLayers();
         renderStops();
         emit();

@@ -8,9 +8,11 @@ import type { ControlSettings } from './controls';
 import type { GhostCube } from './cube';
 import { add, mat3, scale, sub } from './math';
 import type { Vec3 } from './math';
+import { TEX_INSTANCE_MODES } from './renderer';
 
 const ORBIT_KEY = 'ghost-cube-dev-orbit';
 const PICK_KEY = 'ghost-cube-dev-pick';
+const TEX_KEY = 'ghost-cube-dev-tex';
 const AXES_KEY = 'ghost-cube-dev-axes';
 const PAINT_KEY = 'ghost-cube-dev-paint';
 const WHEEL_ID = 'ghost-cube-dev-wheel';
@@ -126,6 +128,10 @@ export function devPanel(settings: ControlSettings, cube: GhostCube): void {
   const pick = section('Selecting cubie', PICK_KEY,
     ...picker(PICK_KEY, PICK_KEY, PICK_MODES, () => settings.pickMode, (mode) => { settings.pickMode = mode; paint(); }),
     paintToggle);
+  const tex = section('SVG textures', TEX_KEY,
+    ...picker(TEX_KEY, TEX_KEY, TEX_INSTANCE_MODES, () => cube.renderer.texInstanceMode, (mode) => {
+      cube.renderer.texInstanceMode = mode;
+    }));
 
   // Scroll wheel: what the last scroll was taken for, a trackpad or a mouse
   // wheel, and why; and every step since Clear, to copy and send.
@@ -147,7 +153,7 @@ export function devPanel(settings: ControlSettings, cube: GhostCube): void {
   labLink.href = './dev-gradients.html';
   labLink.textContent = 'CSS → SVG Gradient Lab →';
 
-  panel.append(orbit, pick, ...(SHOW_WHEEL ? [wheel] : []), labLink);
+  panel.append(orbit, pick, tex, ...(SHOW_WHEEL ? [wheel] : []), labLink);
   document.body.append(panel);
 
   const NS = 'http://www.w3.org/2000/svg';

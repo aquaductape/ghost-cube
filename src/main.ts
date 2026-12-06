@@ -1,15 +1,29 @@
 import { GhostCube } from './cube';
-import { CSS_COLOR_SUPPORT } from './color';
+import { CSS_COLOR_SUPPORT, parseColorInput } from './color';
 import { welcome } from './console';
 import { createColorConsole } from './color-console';
-import type { ColorCommand, ColorConsoleApi } from './color-console';
+import type { ColorCommand, ColorConsoleApi, MenuView } from './color-console';
 import { attachControls } from './controls';
 import { setFavicon } from './favicon';
 import type { Piece } from './puzzle';
 import { Story } from './story';
-import { BUILTIN_CUSTOM_BASES, DEFAULT_CUSTOM_THEME, STICKER_TEX_SIZE, THEMES, autoLogoColor, decodeCustomTheme, encodeCustomTheme } from './renderer';
+import { BUILTIN_CUSTOM_BASES, DEFAULT_CUSTOM_THEME, STICKER_TEX_SIZE, THEMES, autoLogoColorForCustom, decodeCustomTheme, encodeCustomTheme } from './renderer';
 import type { CustomTheme, ThemeName } from './renderer';
-import { cssToSvg } from './css-to-svg';
+import {
+  getCssToSvg,
+  isCssBackgroundInput,
+  isSvgMarkup,
+  loadCssToSvg,
+  normalizeCssBackground,
+  onCssToSvgLoaded,
+} from './css-svg-loader';
+import {
+  getStickerInset,
+  loadStickerInset,
+  onStickerInsetLoaded,
+} from './sticker-inset-loader';
+import type { Edge2d, LinearGradientSpec, StickerInsetModule } from './sticker-inset-loader';
+import type { InsetGradientFormHandle } from './inset-gradient-form';
 import { ghostOrbSvg } from './swatch';
 
 type ConsoleCube = GhostCube & {
@@ -350,7 +364,7 @@ const isTheme = (name: string): name is ThemeName => name === 'custom' || isBuil
 const isHex = (value: unknown): value is string => typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value);
 
 type MainSlots = [string, string, string];
-type MenuView = 'main' | 'colors' | 'pins';
+type SurfaceTarget = 'stickers' | 'plastic';
 
 interface SavedColor extends CustomTheme {
   code: string;
@@ -359,11 +373,23 @@ interface SavedColor extends CustomTheme {
 const nav = $<HTMLElement>('nav');
 const mainMenu = $<HTMLElement>('.menu-main');
 const colorsMenu = $<HTMLElement>('.menu-colors');
+const surfaceMenu = $<HTMLElement>('.menu-surface');
 const pinsMenu = $<HTMLElement>('.menu-pins');
 const colorsBack = $<HTMLButtonElement>('#colors-back');
 const colorsShare = $<HTMLButtonElement>('#colors-share');
 const colorsSave = $<HTMLButtonElement>('#colors-save');
 const colorsPins = $<HTMLButtonElement>('#colors-pins');
+const surfaceBack = $<HTMLButtonElement>('#surface-back');
+const surfaceTitle = $<HTMLElement>('#surface-title');
+const surfaceColorBtn = $<HTMLButtonElement>('#surface-color-btn');
+const surfaceDot = $<HTMLElement>('#surface-dot');
+const surfaceInsetBtn = $<HTMLButtonElement>('#surface-inset');
+const surfaceAlignBtn = $<HTMLButtonElement>('#surface-align');
+const surfaceGradForm = $<HTMLElement>('#surface-grad-form');
+const surfaceInputWrap = $<HTMLElement>('#surface-input-wrap');
+const surfacePaste = $<HTMLTextAreaElement>('#surface-paste');
+const surfaceTag = $<HTMLElement>('#surface-tag');
+const surfaceClear = $<HTMLButtonElement>('#surface-clear');
 const pinsBack = $<HTMLButtonElement>('#pins-back');
 const pinMainRow = $<HTMLElement>('.pin-main-row');
 const pinSlotsEl = $<HTMLElement>('#pin-slots');
@@ -407,22 +433,23 @@ function closeOpenPicker(): void {
 
 function pickerMeta(target: PickerTarget): { anchor: HTMLButtonElement; label: string; hex: string } {
   if (target === 'stickers') {
-    return { anchor: stickersPick, label: custom.metallic ? 'Finish' : 'Stickers', hex: custom.stickers };
+    return { anchor: surfaceColorBtn, label: custom.metallic ? 'Finish' : 'Stickers', hex: custom.stickers };
   }
   if (target === 'plastic') {
-    return { anchor: bodyPick, label: 'Body', hex: custom.plastic };
+    return { anchor: surfaceColorBtn, label: 'Body', hex: custom.plastic };
   }
-  return { anchor: logoPick, label: 'Logo', hex: custom.logoColor ?? autoLogoColor(custom.stickers) };
+  return { anchor: logoPick, label: 'Logo', hex: custom.logoColor ?? autoLogoColorForCustom(custom) };
 }
 
 function syncOpenPicker(): void {
-  const active = pickerModule?.getActivePickerTarget() as PickerTarget | null | undefined;
-  if (!active || !pickerModule) return;
-  if ((active === 'plastic' && custom.metallic) || (active === 'logo' && !custom.logo)) {
+  const active = pickerModule?.getActivePickerTarget();
+  if (!active || !pickerModule || active === 'inset-stop') return;
+  const target = active as PickerTarget;
+  if ((target === 'plastic' && custom.metallic) || (target === 'logo' && !custom.logo)) {
     pickerModule.closeColorPicker();
     return;
   }
-  const meta = pickerMeta(active);
+  const meta = pickerMeta(target);
   pickerModule.syncColorPicker(meta.hex, meta.label);
 }
 
@@ -433,9 +460,10 @@ function toggleColorPicker(target: PickerTarget): void {
     pickerModule.closeColorPicker();
     return;
   }
+  const requiredView: MenuView = target === 'logo' ? 'colors' : 'surface';
   const seq = ++pickerRequestSeq;
   void loadColorPicker().then((mod) => {
-    if (seq !== pickerRequestSeq || currentView !== 'colors') return;
+    if (seq !== pickerRequestSeq || currentView !== requiredView) return;
     if ((target === 'plastic' && custom.metallic) || (target === 'logo' && !custom.logo)) return;
     const meta = pickerMeta(target);
     mod.openColorPicker({
@@ -445,17 +473,27 @@ function toggleColorPicker(target: PickerTarget): void {
       hex: meta.hex,
       onChange: (hex) => {
         if (cube.renderer.theme !== 'custom') applyTheme('custom');
-        if (target === 'stickers') applyCustom({ stickers: hex, stickerCss: null }, { immediateFavicon: false });
-        else if (target === 'plastic') applyCustom({ plastic: hex }, { immediateFavicon: false });
-        else applyCustom({ logoColor: hex }, { immediateFavicon: false });
+        if (target === 'stickers') {
+          clearSurfaceInvalid();
+          surfacePaste.value = '';
+          applyCustom({ stickers: hex, stickerCss: null, stickerAlign: false, stickerInset: false }, { immediateFavicon: false });
+        } else if (target === 'plastic') {
+          clearSurfaceInvalid();
+          surfacePaste.value = '';
+          applyCustom({ plastic: hex, plasticCss: null, plasticAlign: false }, { immediateFavicon: false });
+        } else {
+          applyCustom({ logoColor: hex }, { immediateFavicon: false });
+        }
       },
       onCommit: () => refreshFavicon(true),
     });
   });
 }
 
-const VIEW_ORDER: Record<MenuView, number> = { main: 0, colors: 1, pins: 2 };
+const VIEW_ORDER: Record<MenuView, number> = { main: 0, colors: 1, surface: 2, pins: 2 };
 let currentView: MenuView = 'main';
+let surfaceTarget: SurfaceTarget = 'stickers';
+let surfaceCodeTimer: number | undefined;
 let selectedSlotIndex: number | null = null;
 let selectedShelfId: string | null = null;
 
@@ -503,17 +541,33 @@ enableHorizontalScroll(savedList);
 enableHorizontalScroll(pinShelfEl);
 new ResizeObserver(() => syncPinHint()).observe(document.documentElement);
 
+let colorChunksPrefetched = false;
+function prefetchColorEditorChunks(): void {
+  if (colorChunksPrefetched) return;
+  colorChunksPrefetched = true;
+  void loadColorPicker();
+  void loadCssToSvg();
+  void loadStickerInset();
+  void loadInsetGradientForm();
+}
+
 function setMenuView(view: MenuView, animate = true): void {
   const dir = VIEW_ORDER[view] >= VIEW_ORDER[currentView] ? 'forward' : 'back';
   currentView = view;
-  if (view !== 'colors') closeOpenPicker();
+  closeOpenPicker();
   if (view !== 'pins') clearPinSelection();
+  if (view !== 'surface') {
+    clearTimeout(surfaceCodeTimer);
+    surfaceCodeTimer = undefined;
+    clearSurfaceInvalid();
+  }
   nav.dataset.view = view;
   if (animate) nav.dataset.navigated = dir;
   else delete nav.dataset.navigated;
   const views: [MenuView, HTMLElement][] = [
     ['main', mainMenu],
     ['colors', colorsMenu],
+    ['surface', surfaceMenu],
     ['pins', pinsMenu],
   ];
   for (const [name, el] of views) {
@@ -521,6 +575,10 @@ function setMenuView(view: MenuView, animate = true): void {
     el.hidden = !active;
     el.inert = !active;
   }
+  if (view === 'colors') {
+    requestAnimationFrame(() => prefetchColorEditorChunks());
+  }
+  if (view === 'surface') syncSurfaceUI({ forceInput: true });
   if (view === 'pins') renderPinsMenu();
   requestAnimationFrame(() => {
     syncScrollFade(savedList);
@@ -533,13 +591,20 @@ function sanitizeCustom(raw: unknown): CustomTheme | null {
   if (!raw || typeof raw !== 'object') return null;
   const rec = raw as Record<string, unknown>;
   if (!isHex(rec.stickers) || !isHex(rec.plastic)) return null;
+  const stickerCss = typeof rec.stickerCss === 'string' && rec.stickerCss.trim() ? rec.stickerCss.trim() : null;
+  const plasticCss = typeof rec.plasticCss === 'string' && rec.plasticCss.trim() ? rec.plasticCss.trim() : null;
+  const stickerInset = Boolean(stickerCss && rec.stickerInset === true);
   return {
     stickers: rec.stickers.toLowerCase(),
     plastic: rec.plastic.toLowerCase(),
     metallic: typeof rec.metallic === 'boolean' ? rec.metallic : false,
     logo: typeof rec.logo === 'boolean' ? rec.logo : true,
     logoColor: isHex(rec.logoColor) ? rec.logoColor.toLowerCase() : null,
-    stickerCss: typeof rec.stickerCss === 'string' && rec.stickerCss.trim() ? rec.stickerCss.trim() : null,
+    stickerCss,
+    stickerAlign: Boolean(stickerCss && !stickerInset && rec.stickerAlign === true),
+    stickerInset,
+    plasticCss,
+    plasticAlign: Boolean(plasticCss && rec.plasticAlign === true),
   };
 }
 
@@ -650,7 +715,7 @@ function labelForId(id: string): string {
   if (isBuiltinTheme(id)) return BUILTIN_LABELS[id];
   const item = savedColors.find((c) => c.code === id);
   if (!item) return shortCode(id);
-  const kind = item.metallic ? 'Metallic' : item.stickerCss ? 'Pattern' : 'Custom';
+  const kind = item.metallic ? 'Metallic' : (item.stickerCss || item.plasticCss) ? 'Pattern' : 'Custom';
   return `${kind} (${shortCode(item.code)})`;
 }
 
@@ -849,7 +914,7 @@ function renderMainSwatches(): void {
       const item = spec as CustomTheme;
       btn.dataset.code = id;
       btn.setAttribute('aria-label', `Saved custom color ${shortCode(id)}`);
-      btn.title = `${item.metallic ? 'Metallic' : item.stickerCss ? 'Pattern' : 'Custom'} (${shortCode(id)})`;
+      btn.title = `${item.metallic ? 'Metallic' : (item.stickerCss || item.plasticCss) ? 'Pattern' : 'Custom'} (${shortCode(id)})`;
       btn.addEventListener('click', () => {
         applyCustom(item);
         applyTheme('custom');
@@ -1008,7 +1073,7 @@ function renderSavedColors(): void {
       swatch.className = 'chip-swatch';
       swatch.append(ghostOrbSvg(cube.puzzle, item, cube.renderer.customImageSizes));
       swatch.setAttribute('aria-label', `Apply saved color ${shortCode(item.code)}`);
-      swatch.title = `${item.metallic ? 'Metallic' : item.stickerCss ? 'Pattern' : 'Painted'} (${shortCode(item.code)})`;
+      swatch.title = `${item.metallic ? 'Metallic' : (item.stickerCss || item.plasticCss) ? 'Pattern' : 'Painted'} (${shortCode(item.code)})`;
       swatch.addEventListener('click', () => {
         applyCustom(item);
         if (cube.renderer.theme !== 'custom') applyTheme('custom');
@@ -1034,11 +1099,16 @@ function renderSavedColors(): void {
   requestAnimationFrame(() => syncScrollFade(savedList));
 }
 
-function renderPatternDotSvg(cssPattern: string): SVGSVGElement | null {
-  const res = cssToSvg(cssPattern, {
+function renderPatternDotSvg(cssPattern: string, idPrefix: string): SVGSVGElement | null {
+  const compile = getCssToSvg();
+  if (!compile) {
+    void loadCssToSvg();
+    return null;
+  }
+  const res = compile(cssPattern, {
     width: STICKER_TEX_SIZE,
     height: STICKER_TEX_SIZE,
-    idPrefix: 'dot-css',
+    idPrefix,
     imageSizes: cube.renderer.customImageSizes,
     quality: 'preview',
   });
@@ -1053,17 +1123,326 @@ function renderPatternDotSvg(cssPattern: string): SVGSVGElement | null {
   return imported;
 }
 
-function syncCustomUI(): void {
-  const effectiveLogo = custom.logoColor ?? autoLogoColor(custom.stickers);
-  stickersDot.removeAttribute('style');
-  stickersDot.style.background = custom.stickers;
-  stickersDot.querySelector('.dot-svg')?.remove();
-  const cssPattern = !custom.metallic ? (custom.stickerCss?.trim() || null) : null;
-  if (cssPattern) {
-    const dotSvg = renderPatternDotSvg(cssPattern);
-    if (dotSvg) stickersDot.prepend(dotSvg);
+let dotSquareEdges: readonly Edge2d[] | null = null;
+
+function renderInsetDotSvg(spec: LinearGradientSpec, backingHex: string, insetMod: StickerInsetModule): SVGSVGElement {
+  dotSquareEdges ??= insetMod.edgesFromPoly2d([[-1, -1], [1, -1], [1, 1], [-1, 1]]);
+  const icon = document.createElementNS(SVG_NS, 'svg');
+  icon.setAttribute('viewBox', '-1 -1 2 2');
+  icon.setAttribute('aria-hidden', 'true');
+  icon.classList.add('dot-svg');
+  const bg = document.createElementNS(SVG_NS, 'rect');
+  bg.setAttribute('x', '-1');
+  bg.setAttribute('y', '-1');
+  bg.setAttribute('width', '2');
+  bg.setAttribute('height', '2');
+  bg.setAttribute('fill', backingHex);
+  icon.append(bg);
+  const art = insetMod.buildInsetArtFromEdges(dotSquareEdges, 0.2, 1, spec, { scale: 1, pxToUnits: 1 / 48, bleed: 0.04 });
+  for (const band of art.bands) {
+    const p = document.createElementNS(SVG_NS, 'path');
+    p.setAttribute('d', band.d);
+    p.setAttribute('fill', band.fill);
+    if (band.opacity < 0.996) p.setAttribute('fill-opacity', band.opacity.toFixed(3));
+    if (band.evenOdd) p.setAttribute('fill-rule', 'evenodd');
+    icon.append(p);
   }
-  plasticDot.style.background = custom.plastic;
+  return icon;
+}
+
+function setDotPreview(
+  dot: HTMLElement,
+  hex: string,
+  cssPattern: string | null,
+  idPrefix: string,
+  inset = false,
+): void {
+  dot.removeAttribute('style');
+  dot.style.background = hex;
+  dot.querySelector('.dot-svg')?.remove();
+  if (cssPattern) {
+    if (inset) {
+      const insetMod = getStickerInset();
+      if (!insetMod) {
+        void loadStickerInset();
+        return;
+      }
+      const insetSpec = insetMod.parseLinearGradientSpec(cssPattern);
+      const dotSvg = insetSpec
+        ? renderInsetDotSvg(insetSpec, custom.plastic, insetMod)
+        : renderPatternDotSvg(cssPattern, idPrefix);
+      if (dotSvg) dot.prepend(dotSvg);
+      return;
+    }
+    const dotSvg = renderPatternDotSvg(cssPattern, idPrefix);
+    if (dotSvg) dot.prepend(dotSvg);
+  }
+}
+
+let updatingFromInsetForm = false;
+let insetFormHandle: InsetGradientFormHandle | null = null;
+let insetFormPromise: Promise<InsetGradientFormHandle> | null = null;
+
+function loadInsetGradientForm(): Promise<InsetGradientFormHandle> {
+  if (insetFormHandle) return Promise.resolve(insetFormHandle);
+  if (!insetFormPromise) {
+    insetFormPromise = import('./inset-gradient-form')
+      .then((mod) => {
+        insetFormHandle = mod.mountInsetGradientForm({
+          container: surfaceGradForm,
+          openColorPicker: (opts) => {
+            if (pickerModule?.getActivePickerTarget() === opts.target) {
+              pickerModule.closeColorPicker();
+              return;
+            }
+            const seq = ++pickerRequestSeq;
+            void loadColorPicker().then((pMod) => {
+              if (seq !== pickerRequestSeq || currentView !== 'surface' || surfaceTarget !== 'stickers' || !custom.stickerInset) return;
+              pMod.openColorPicker({
+                target: opts.target,
+                anchor: opts.anchor,
+                label: opts.label,
+                hex: opts.hex,
+                alpha: true,
+                alphaValue: opts.alphaValue,
+                onChange: opts.onChange,
+                onCommit: opts.onCommit,
+              });
+            });
+          },
+          syncColorPicker: (target, hex, alphaValue) => {
+            if (pickerModule?.getActivePickerTarget() === target) {
+              pickerModule.syncColorPicker(hex, undefined, alphaValue);
+            }
+          },
+          onChange: (spec, css, commit) => {
+            updatingFromInsetForm = true;
+            clearSurfaceInvalid();
+            if (cube.renderer.theme !== 'custom') applyTheme('custom');
+            const outerHex = spec.stops[0]?.color ?? custom.stickers;
+            applyCustom(
+              { stickers: outerHex, stickerCss: css, stickerInset: true, stickerAlign: false, metallic: false },
+              { immediateFavicon: commit },
+            );
+            updatingFromInsetForm = false;
+          },
+        });
+        return insetFormHandle;
+      })
+      .catch((err) => {
+        insetFormPromise = null;
+        throw err;
+      });
+  }
+  return insetFormPromise;
+}
+
+function clearSurfaceInvalid(): void {
+  delete surfaceInputWrap.dataset.invalid;
+  if (surfaceTag.dataset.kind === 'invalid') {
+    delete surfaceTag.dataset.kind;
+    surfaceTag.hidden = true;
+  }
+}
+
+function syncSurfaceUI({ forceInput = false } = {}): void {
+  const isStickers = surfaceTarget === 'stickers';
+  const title = isStickers ? (custom.metallic ? 'Finish' : 'Stickers') : 'Body';
+  const hex = isStickers ? custom.stickers : custom.plastic;
+  const activeCss = !custom.metallic
+    ? ((isStickers ? custom.stickerCss : custom.plasticCss)?.trim() || null)
+    : null;
+  const showInsetToggle = isStickers && !custom.metallic;
+  const insetOn = showInsetToggle && Boolean(custom.stickerInset);
+  const insetMod = insetOn && activeCss ? getStickerInset() : null;
+  if (insetOn && activeCss && !insetMod) void loadStickerInset();
+  const parsedInsetGrad = insetMod && activeCss ? insetMod.parseLinearGradientSpec(activeCss) : null;
+  const showGradForm = Boolean(insetOn && parsedInsetGrad);
+  const aligned = isStickers ? Boolean(custom.stickerAlign && !insetOn) : Boolean(custom.plasticAlign);
+
+  surfaceTitle.textContent = title;
+  setDotPreview(surfaceDot, hex, activeCss, 'dot-sf', insetOn);
+  surfaceColorBtn.title = `Choose ${title.toLowerCase()} color`;
+  surfaceInsetBtn.hidden = !showInsetToggle;
+  surfaceInsetBtn.setAttribute('aria-pressed', String(insetOn));
+  surfaceGradForm.hidden = !showGradForm;
+  surfaceAlignBtn.hidden = !activeCss || insetOn;
+  surfaceAlignBtn.setAttribute('aria-pressed', String(aligned));
+
+  if (!showGradForm && pickerModule?.getActivePickerTarget() === 'inset-stop') {
+    pickerModule.closeColorPicker();
+  }
+  if (parsedInsetGrad && !updatingFromInsetForm) {
+    if (insetFormHandle) {
+      insetFormHandle.setSpec(parsedInsetGrad);
+    } else {
+      void loadInsetGradientForm().then((handle) => {
+        if (surfaceTarget !== 'stickers' || custom.metallic || !custom.stickerInset) return;
+        const cssNow = custom.stickerCss?.trim();
+        const modNow = getStickerInset();
+        const specNow = cssNow && modNow ? modNow.parseLinearGradientSpec(cssNow) : null;
+        if (specNow && !updatingFromInsetForm) handle.setSpec(specNow);
+      });
+    }
+  }
+
+  if (forceInput || document.activeElement !== surfacePaste) {
+    if (activeCss) {
+      surfacePaste.value = activeCss.replace(/\s+/g, ' ').trim();
+    } else if (forceInput) {
+      surfacePaste.value = '';
+    }
+  }
+
+  if (surfaceInputWrap.dataset.invalid !== 'true') {
+    if (activeCss) {
+      surfaceTag.hidden = false;
+      surfaceTag.textContent = isSvgMarkup(activeCss) ? 'SVG' : 'CSS';
+      delete surfaceTag.dataset.kind;
+    } else if (surfacePaste.value.trim()) {
+      surfaceTag.hidden = false;
+      surfaceTag.textContent = hex;
+      delete surfaceTag.dataset.kind;
+    } else {
+      surfaceTag.hidden = true;
+      delete surfaceTag.dataset.kind;
+    }
+  }
+  surfaceClear.hidden = !activeCss && !surfacePaste.value.trim();
+}
+
+function openSurfaceMenu(target: SurfaceTarget): void {
+  if (target === 'plastic' && custom.metallic) return;
+  surfaceTarget = target;
+  clearSurfaceInvalid();
+  if (target === 'stickers' && custom.stickerInset) {
+    void loadStickerInset();
+    void loadInsetGradientForm();
+  }
+  setMenuView('surface');
+}
+
+let surfaceApplySeq = 0;
+
+function applySurfaceCode(raw: string, { commit = false } = {}): void {
+  const seq = ++surfaceApplySeq;
+  const trimmed = raw.trim();
+  clearSurfaceInvalid();
+  const isStickers = surfaceTarget === 'stickers';
+
+  if (!trimmed) {
+    const hadCss = isStickers ? Boolean(custom.stickerCss) : Boolean(custom.plasticCss);
+    if (hadCss) {
+      if (cube.renderer.theme !== 'custom') applyTheme('custom');
+      applyCustom(
+        isStickers
+          ? { stickerCss: null, stickerAlign: false, stickerInset: false }
+          : { plasticCss: null, plasticAlign: false },
+        { immediateFavicon: commit },
+      );
+    } else {
+      syncSurfaceUI();
+    }
+    return;
+  }
+
+  if (isSvgMarkup(trimmed) || isCssBackgroundInput(trimmed)) {
+    const rawSvg = isSvgMarkup(trimmed);
+    const normalized = rawSvg ? trimmed : normalizeCssBackground(trimmed);
+    if (isStickers && custom.stickerInset && !rawSvg) {
+      const insetMod = getStickerInset();
+      if (!insetMod) {
+        void loadStickerInset().then(() => {
+          if (seq === surfaceApplySeq && surfacePaste.value.trim() === trimmed) {
+            applySurfaceCode(trimmed, { commit });
+          }
+        });
+        return;
+      }
+      const insetSpec = insetMod.parseLinearGradientSpec(normalized);
+      if (insetSpec) {
+        if (cube.renderer.theme !== 'custom') applyTheme('custom');
+        applyCustom({ stickers: insetSpec.stops[0].color, stickerCss: normalized, metallic: false }, { immediateFavicon: commit });
+        return;
+      }
+    }
+    const compile = getCssToSvg();
+    if (!compile) {
+      void loadCssToSvg().then(() => {
+        if (seq === surfaceApplySeq && surfacePaste.value.trim() === trimmed) {
+          applySurfaceCode(trimmed, { commit });
+        }
+      });
+      return;
+    }
+    const res = compile(normalized, {
+      width: STICKER_TEX_SIZE,
+      height: STICKER_TEX_SIZE,
+      idPrefix: isStickers ? 'cube-css' : 'cube-body-css',
+      imageSizes: cube.renderer.customImageSizes,
+    });
+    let svgParseError = false;
+    if (rawSvg) {
+      const parsed = new DOMParser().parseFromString(res.svg, 'image/svg+xml');
+      svgParseError = Boolean(parsed.documentElement.querySelector('parsererror'));
+    }
+    if (!svgParseError && res.layers.length > 0) {
+      if (cube.renderer.theme !== 'custom') applyTheme('custom');
+      if (isStickers) {
+        const insetSpec = custom.stickerInset ? getStickerInset()?.parseLinearGradientSpec(normalized) ?? null : null;
+        const stickers = insetSpec
+          ? insetSpec.stops[0].color
+          : (res.opaque && res.representativeColor ? res.representativeColor : '#ffffff');
+        applyCustom({ stickers, stickerCss: normalized, metallic: false }, { immediateFavicon: commit });
+      } else {
+        const patch: Partial<CustomTheme> = { plasticCss: normalized, metallic: false };
+        if (res.opaque && res.representativeColor) patch.plastic = res.representativeColor;
+        applyCustom(patch, { immediateFavicon: commit });
+      }
+      return;
+    }
+    if (!svgParseError && res.backgroundColor) {
+      const bgHex = parseColorInput(res.backgroundColor);
+      if (bgHex) {
+        if (cube.renderer.theme !== 'custom') applyTheme('custom');
+        applyCustom(
+          isStickers
+            ? { stickers: bgHex, stickerCss: null, stickerAlign: false, stickerInset: false }
+            : { plastic: bgHex, plasticCss: null, plasticAlign: false },
+          { immediateFavicon: commit },
+        );
+        return;
+      }
+    }
+  }
+
+  const solidHex = parseColorInput(trimmed);
+  if (solidHex) {
+    if (cube.renderer.theme !== 'custom') applyTheme('custom');
+    applyCustom(
+      isStickers
+        ? { stickers: solidHex, stickerCss: null, stickerAlign: false, stickerInset: false }
+        : { plastic: solidHex, plasticCss: null, plasticAlign: false },
+      { immediateFavicon: commit },
+    );
+    return;
+  }
+
+  if (commit) {
+    surfaceInputWrap.dataset.invalid = 'true';
+    surfaceTag.hidden = false;
+    surfaceTag.textContent = 'Invalid';
+    surfaceTag.dataset.kind = 'invalid';
+  }
+  surfaceClear.hidden = false;
+}
+
+function syncCustomUI(): void {
+  const effectiveLogo = custom.logoColor ?? autoLogoColorForCustom(custom);
+  const cssPattern = !custom.metallic ? (custom.stickerCss?.trim() || null) : null;
+  const plasticPattern = !custom.metallic ? (custom.plasticCss?.trim() || null) : null;
+  setDotPreview(stickersDot, custom.stickers, cssPattern, 'dot-st', Boolean(custom.stickerInset));
+  setDotPreview(plasticDot, custom.plastic, plasticPattern, 'dot-pl', false);
   logoDot.style.background = effectiveLogo;
   customSwatch.style.setProperty('--custom-dot', custom.stickers);
   stickersLabel.dataset.alt = String(custom.metallic);
@@ -1077,11 +1456,19 @@ function syncCustomUI(): void {
   logoPick.dataset.disabled = String(!custom.logo);
   logoPick.title = custom.logoColor ? `Logo color (${custom.logoColor})` : 'Choose logo color (auto contrast)';
   logoAutoButton.hidden = !custom.logo || custom.logoColor === null;
+  if (currentView === 'surface') syncSurfaceUI();
   syncSavedActive();
   syncOpenPicker();
 }
 
 function applyCustom(next: Partial<CustomTheme>, { save = true, immediateFavicon = true } = {}): void {
+  const stickerCss = 'stickerCss' in next
+    ? (next.stickerCss?.trim() || null)
+    : (custom.stickerCss ?? null);
+  const plasticCss = 'plasticCss' in next
+    ? (next.plasticCss?.trim() || null)
+    : (custom.plasticCss ?? null);
+  const stickerInset = Boolean(stickerCss && ('stickerInset' in next ? next.stickerInset : custom.stickerInset));
   custom = {
     stickers: next.stickers ? next.stickers.toLowerCase() : custom.stickers,
     plastic: next.plastic ? next.plastic.toLowerCase() : custom.plastic,
@@ -1090,9 +1477,11 @@ function applyCustom(next: Partial<CustomTheme>, { save = true, immediateFavicon
     logoColor: 'logoColor' in next
       ? (next.logoColor ? next.logoColor.toLowerCase() : null)
       : custom.logoColor,
-    stickerCss: 'stickerCss' in next
-      ? (next.stickerCss?.trim() || null)
-      : (custom.stickerCss ?? null),
+    stickerCss,
+    stickerAlign: Boolean(stickerCss && !stickerInset && ('stickerAlign' in next ? next.stickerAlign : custom.stickerAlign)),
+    stickerInset,
+    plasticCss,
+    plasticAlign: Boolean(plasticCss && ('plasticAlign' in next ? next.plasticAlign : custom.plasticAlign)),
   };
   cube.setCustomTheme(custom);
   if (cube.renderer.theme === 'custom') cube.toggleLogo(custom.logo);
@@ -1109,6 +1498,8 @@ function applyTheme(name: ThemeName, save = true): void {
   if (name === 'custom') syncCustomUI();
   else {
     stickersDot.querySelector('.dot-svg')?.remove();
+    plasticDot.querySelector('.dot-svg')?.remove();
+    surfaceDot.querySelector('.dot-svg')?.remove();
     syncSavedActive();
   }
   refreshFavicon(true);
@@ -1123,7 +1514,9 @@ renderSavedColors();
 // Check for a shared ?color=<code> link first; otherwise restore saved localStorage state.
 const sharedParam = new URLSearchParams(location.search).get('color');
 const sharedCustom = sharedParam ? decodeCustomTheme(sharedParam) : null;
+let initialTheme: ThemeName = cube.renderer.theme;
 if (sharedCustom) {
+  initialTheme = 'custom';
   applyCustom(sharedCustom, { save: true });
   applyTheme('custom', true);
   // Strip ?color from the URL after importing so future edits survive reloads.
@@ -1134,12 +1527,45 @@ if (sharedCustom) {
   } catch { /* ignore history restrictions */ }
 } else {
   applyCustom(custom, { save: false });
-  let initialTheme: ThemeName = cube.renderer.theme;
   try {
     const savedTheme = localStorage.getItem(THEME_KEY);
     if (savedTheme && isTheme(savedTheme)) initialTheme = savedTheme;
   } catch { /* storage unavailable */ }
   applyTheme(initialTheme, false);
+}
+
+// Capped boot gate: if the initial theme (e.g. a shared ?color= pattern URL or
+// restored custom pattern) needs an async texture chunk, briefly hold the first
+// cube paint (at most 250ms) so frame 1 arrives already textured with zero flash,
+// while never stalling on slow/offline networks.
+const BOOT_GATE_CAP_MS = 250;
+if (initialTheme === 'custom' && !custom.metallic) {
+  const sCss = custom.stickerCss?.trim() ?? '';
+  const pCss = custom.plasticCss?.trim() ?? '';
+  const needed: Promise<unknown>[] = [];
+  if (sCss && custom.stickerInset) {
+    needed.push(
+      loadStickerInset().then((mod) => (
+        mod.parseLinearGradientSpec(sCss) ? null : loadCssToSvg()
+      )),
+    );
+  } else if (sCss) {
+    needed.push(loadCssToSvg());
+  }
+  if (pCss) needed.push(loadCssToSvg());
+  if (needed.length) {
+    page.dataset.bootWait = '';
+    cube.setBootHold(true);
+    let capTimer: number | undefined;
+    const cap = new Promise<void>((resolve) => {
+      capTimer = window.setTimeout(resolve, BOOT_GATE_CAP_MS);
+    });
+    void Promise.race([Promise.allSettled(needed), cap]).then(() => {
+      clearTimeout(capTimer);
+      delete page.dataset.bootWait;
+      cube.setBootHold(false);
+    });
+  }
 }
 
 customSwatch.addEventListener('click', () => {
@@ -1158,10 +1584,11 @@ colorsSave.addEventListener('click', () => {
 
 colorsPins.addEventListener('click', () => setMenuView('pins'));
 pinsBack.addEventListener('click', () => setMenuView('colors'));
+surfaceBack.addEventListener('click', () => setMenuView('colors'));
 colorsBack.addEventListener('click', () => setMenuView('main'));
 window.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
-  if (currentView === 'pins') {
+  if (currentView === 'pins' || currentView === 'surface') {
     event.preventDefault();
     setMenuView('colors');
   } else if (currentView === 'colors') {
@@ -1170,8 +1597,127 @@ window.addEventListener('keydown', (event) => {
   }
 });
 
-stickersPick.addEventListener('click', () => toggleColorPicker('stickers'));
-bodyPick.addEventListener('click', () => toggleColorPicker('plastic'));
+stickersPick.addEventListener('click', () => openSurfaceMenu('stickers'));
+bodyPick.addEventListener('click', () => openSurfaceMenu('plastic'));
+
+surfaceColorBtn.addEventListener('click', () => toggleColorPicker(surfaceTarget));
+
+let insetToggleSeq = 0;
+
+surfaceInsetBtn.addEventListener('click', () => {
+  if (surfaceTarget !== 'stickers' || custom.metallic) return;
+  if (cube.renderer.theme !== 'custom') applyTheme('custom');
+  const seq = ++insetToggleSeq;
+  if (custom.stickerInset) {
+    applyCustom({ stickerInset: false });
+    return;
+  }
+  clearSurfaceInvalid();
+  const applyInsetOn = (insetMod: StickerInsetModule, form: InsetGradientFormHandle | null) => {
+    if (seq !== insetToggleSeq || surfaceTarget !== 'stickers' || custom.metallic) return;
+    const existing = custom.stickerCss?.trim() ?? '';
+    if (existing) {
+      const parsed = insetMod.parseLinearGradientSpec(existing);
+      if (parsed) {
+        form?.setSpec(parsed);
+        applyCustom({ stickers: parsed.stops[0].color, stickerInset: true, stickerAlign: false, metallic: false });
+      } else {
+        applyCustom({ stickerInset: true, stickerAlign: false, metallic: false });
+      }
+      return;
+    }
+    const spec = insetMod.defaultInsetSpec(custom.stickers, custom.plastic);
+    const css = insetMod.formatLinearGradientCss(spec);
+    form?.setSpec(spec);
+    applyCustom({ stickers: spec.stops[0].color, stickerCss: css, stickerInset: true, stickerAlign: false, metallic: false });
+  };
+  const insetMod = getStickerInset();
+  if (insetMod && insetFormHandle) {
+    applyInsetOn(insetMod, insetFormHandle);
+    return;
+  }
+  void Promise.all([loadStickerInset(), loadInsetGradientForm()]).then(([mod, form]) => {
+    applyInsetOn(mod, form);
+  });
+});
+
+surfacePaste.addEventListener('focus', () => {
+  void loadCssToSvg();
+});
+
+surfaceAlignBtn.addEventListener('click', () => {
+  if (cube.renderer.theme !== 'custom') applyTheme('custom');
+  if (surfaceTarget === 'stickers') {
+    applyCustom({ stickerAlign: !custom.stickerAlign }, { immediateFavicon: false });
+  } else {
+    applyCustom({ plasticAlign: !custom.plasticAlign }, { immediateFavicon: false });
+  }
+});
+
+surfacePaste.addEventListener('paste', (event) => {
+  const text = event.clipboardData?.getData('text/plain');
+  if (text === undefined) return;
+  event.preventDefault();
+  clearTimeout(surfaceCodeTimer);
+  surfaceCodeTimer = undefined;
+  const compact = text.replace(/\r?\n\s*/g, ' ').trim();
+  const start = surfacePaste.selectionStart ?? surfacePaste.value.length;
+  const end = surfacePaste.selectionEnd ?? surfacePaste.value.length;
+  const nextVal = surfacePaste.value.slice(0, start) + compact + surfacePaste.value.slice(end);
+  surfacePaste.value = nextVal;
+  const caret = start + compact.length;
+  surfacePaste.setSelectionRange(caret, caret);
+  applySurfaceCode(nextVal, { commit: true });
+});
+
+surfacePaste.addEventListener('input', () => {
+  clearTimeout(surfaceCodeTimer);
+  surfaceCodeTimer = undefined;
+  if (/[\r\n]/.test(surfacePaste.value)) {
+    const pos = surfacePaste.selectionStart ?? surfacePaste.value.length;
+    const before = surfacePaste.value.slice(0, pos).replace(/\r?\n\s*/g, ' ');
+    const full = surfacePaste.value.replace(/\r?\n\s*/g, ' ');
+    surfacePaste.value = full;
+    surfacePaste.setSelectionRange(before.length, before.length);
+  }
+  const raw = surfacePaste.value;
+  clearSurfaceInvalid();
+  surfaceClear.hidden = !raw.trim() && !(surfaceTarget === 'stickers' ? custom.stickerCss : custom.plasticCss);
+  surfaceCodeTimer = window.setTimeout(() => {
+    surfaceCodeTimer = undefined;
+    applySurfaceCode(surfacePaste.value, { commit: !surfacePaste.value.trim() });
+  }, 160);
+});
+
+surfacePaste.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    clearTimeout(surfaceCodeTimer);
+    surfaceCodeTimer = undefined;
+    applySurfaceCode(surfacePaste.value, { commit: true });
+  }
+});
+
+surfacePaste.addEventListener('blur', () => {
+  if (surfaceCodeTimer !== undefined) {
+    clearTimeout(surfaceCodeTimer);
+    surfaceCodeTimer = undefined;
+    applySurfaceCode(surfacePaste.value, { commit: true });
+  }
+});
+
+surfaceClear.addEventListener('pointerdown', (event) => {
+  event.preventDefault();
+});
+
+surfaceClear.addEventListener('click', () => {
+  clearTimeout(surfaceCodeTimer);
+  surfaceCodeTimer = undefined;
+  clearSurfaceInvalid();
+  surfacePaste.value = '';
+  applySurfaceCode('', { commit: true });
+  surfacePaste.focus();
+});
 
 metallicButton.addEventListener('click', () => {
   if (cube.renderer.theme !== 'custom') applyTheme('custom');
@@ -1215,7 +1761,7 @@ colorsShare.addEventListener('click', () => {
   url.hash = '';
   url.searchParams.set('color', code);
   void copyText(url.toString()).then((copied) => {
-    const label = custom.stickerCss ? 'pattern' : shortCode(code);
+    const label = custom.stickerCss || custom.plasticCss ? 'pattern' : shortCode(code);
     say(copied ? `Color link copied (${label})` : `Color code: ${shortCode(code)}`);
     if (copied) {
       colorsShare.dataset.copied = 'true';
@@ -1233,11 +1779,24 @@ cube.addEventListener('pattern', () => {
   }
 });
 
+onCssToSvgLoaded(() => {
+  syncCustomUI();
+  renderSavedColors();
+  refreshFavicon(true);
+});
+
+onStickerInsetLoaded(() => {
+  syncCustomUI();
+  renderSavedColors();
+  refreshFavicon(true);
+});
+
 // Expose full colour customization to the DevTools console (`cube.color(...)` & `cube.colors`).
 Object.assign(consoleCube, createColorConsole({
   getTheme: () => cube.renderer.theme,
   getCustom: () => ({ ...custom }),
   getCssResult: () => cube.renderer.customCssResult,
+  getPlasticCssResult: () => cube.renderer.customPlasticCssResult,
   getImageSizes: () => cube.renderer.customImageSizes,
   getSaved: () => savedColors,
   getMainSlots: () => mainSlots,

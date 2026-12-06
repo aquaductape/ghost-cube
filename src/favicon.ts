@@ -5,12 +5,14 @@
 // so there is an icon before any script has run.
 
 import { mat3 } from './math';
+import type { Vec2 } from './math';
 import type { Puzzle } from './puzzle';
 import { chromaForLightness, hexToOklch, oklchToHex } from './color';
-import { cssToSvg } from './css-to-svg';
-import type { ImageSize } from './css-to-svg';
+import { getCssToSvg, loadCssToSvg } from './css-svg-loader';
+import type { ImageSize } from './css-svg-loader';
 import { DEFAULT_CUSTOM_THEME, STICKER_TEX_SIZE } from './renderer';
 import type { CustomTheme, ThemeName } from './renderer';
+import { getStickerInset, loadStickerInset } from './sticker-inset-loader';
 
 const FRONT = 2;   // the shell's +Y face, which the default view shows as the front
 
@@ -53,10 +55,16 @@ export function faviconSvg(
 ): string {
   const plated = theme === 'silver' || (theme === 'custom' && custom.metallic);
   const cssPattern = theme === 'custom' && !custom.metallic ? (custom.stickerCss?.trim() || null) : null;
+  const wantInset = theme === 'custom' && !custom.metallic && Boolean(custom.stickerInset) && Boolean(cssPattern);
+  const insetMod = wantInset ? getStickerInset() : null;
+  const awaitingInset = wantInset && !insetMod;
+  if (awaitingInset) void loadStickerInset();
+  const insetSpec = insetMod && cssPattern ? insetMod.parseLinearGradientSpec(cssPattern) : null;
+  const plasticCssPattern = theme === 'custom' && !custom.metallic ? (custom.plasticCss?.trim() || null) : null;
   const { shapes, between } = theme === 'custom'
     ? (custom.metallic ? { shapes: 'url(#shine)', between: '#14161b' } : { shapes: custom.stickers, between: custom.plastic })
     : LOOKS[theme];
-  const polygons = puzzle.pieces.flatMap((piece) => {
+  const tiles = puzzle.pieces.flatMap((piece) => {
     // Where the piece sits when solved: at home, its outer layers offset.
     const solved = mat3.mul(puzzle.frame, mat3.rotation([0, 1, 0], piece.home[1] ? puzzle.ghost : 0));
     return piece.faces.filter((face) => face.shell === FRONT).flatMap((face) => {
@@ -65,25 +73,77 @@ export function faviconSvg(
       if (!outline) return [];
       // Looking straight at the face, x runs right and z runs down the page.
       const points = outline.map((v) => mat3.apply(solved, v)).map(([x, , z]) => `${x.toFixed(3)},${z.toFixed(3)}`);
-      return [`<polygon points="${points.join(' ')}"/>`];
+      const sharp2d: Vec2[] = (face.sticker?.sharp ?? outline).map((v) => {
+        const [x, , z] = mat3.apply(solved, v);
+        return [x, z];
+      });
+      return [{ poly: `<polygon points="${points.join(' ')}"/>`, sharp2d, cornerRadius: face.sticker?.cornerRadius ?? 0 }];
     });
   });
+  const polygons = tiles.map((t) => t.poly);
 
-  if (cssPattern) {
-    const res = cssToSvg(cssPattern, {
-      width: STICKER_TEX_SIZE,
-      height: STICKER_TEX_SIZE,
-      idPrefix: 'fav',
-      imageSizes,
-      quality: 'preview',
-    });
-    const innerDefs = res.defs.replace(/^ {2}<\/?defs>$/gm, '');
+  if (cssPattern || plasticCssPattern) {
+    const compileCss = getCssToSvg();
     const scale = (3 / STICKER_TEX_SIZE).toFixed(6);
+    const defsParts: string[] = [];
+    let bodyLayer = '';
+    let stickerLayer = '';
+    let baseStickers = `<g fill="${shapes}">${polygons.join('')}</g>`;
+    if (plasticCssPattern) {
+      if (compileCss) {
+        const pRes = compileCss(plasticCssPattern, {
+          width: STICKER_TEX_SIZE,
+          height: STICKER_TEX_SIZE,
+          idPrefix: 'fav-b',
+          imageSizes,
+          quality: 'preview',
+        });
+        defsParts.push('<clipPath id="fav-body"><rect x="-1.6" y="-1.6" width="3.2" height="3.2" rx=".22"/></clipPath>');
+        defsParts.push(pRes.defs.replace(/^ {2}<\/?defs>$/gm, ''));
+        bodyLayer = `<g clip-path="url(#fav-body)"><g transform="translate(-1.5 -1.5) scale(${scale})">${pRes.body}</g></g>`;
+      } else {
+        void loadCssToSvg();
+      }
+    }
+    if (insetSpec && insetMod) {
+      defsParts.push(`<clipPath id="fav-stickers">${polygons.join('')}</clipPath>`);
+      const paths: string[] = [];
+      for (const tile of tiles) {
+        const edges = insetMod.edgesFromPoly2d(tile.sharp2d);
+        const maxInset = insetMod.maxInsetDepth(edges, 1.5);
+        if (maxInset < 1e-4) continue;
+        const art = insetMod.buildInsetArtFromEdges(edges, tile.cornerRadius, maxInset, insetSpec, { scale: 1, bleed: 0.01 });
+        for (const band of art.bands) {
+          const op = band.opacity < 0.996 ? ` fill-opacity="${band.opacity.toFixed(3)}"` : '';
+          const rule = band.evenOdd ? ' fill-rule="evenodd"' : '';
+          paths.push(`<path d="${band.d}" fill="${band.fill}"${op}${rule}/>`);
+        }
+      }
+      baseStickers = '';
+      stickerLayer = `<g clip-path="url(#fav-stickers)">${paths.join('')}</g>`;
+    } else if (cssPattern && !awaitingInset) {
+      if (compileCss) {
+        const sRes = compileCss(cssPattern, {
+          width: STICKER_TEX_SIZE,
+          height: STICKER_TEX_SIZE,
+          idPrefix: 'fav-s',
+          imageSizes,
+          quality: 'preview',
+        });
+        defsParts.push(`<clipPath id="fav-stickers">${polygons.join('')}</clipPath>`);
+        defsParts.push(sRes.defs.replace(/^ {2}<\/?defs>$/gm, ''));
+        stickerLayer = `<g clip-path="url(#fav-stickers)"><g transform="translate(-1.5 -1.5) scale(${scale})">${sRes.body}</g></g>`;
+      } else {
+        void loadCssToSvg();
+      }
+    }
     return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1.6 -1.6 3.2 3.2">'
-      + `<defs><clipPath id="fav-stickers">${polygons.join('')}</clipPath>${innerDefs}</defs>`
+      + `<defs>${defsParts.join('')}</defs>`
       + `<rect x="-1.6" y="-1.6" width="3.2" height="3.2" rx=".22" fill="${between}"/>`
-      + `<g fill="${shapes}">${polygons.join('')}</g>`
-      + `<g clip-path="url(#fav-stickers)"><g transform="translate(-1.5 -1.5) scale(${scale})">${res.body}</g></g></svg>`;
+      + bodyLayer
+      + baseStickers
+      + stickerLayer
+      + '</svg>';
   }
 
   const defs = theme === 'silver' ? SHINE : plated ? tintedShine(custom.stickers) : '';

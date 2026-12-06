@@ -6,14 +6,15 @@
 
 import { formatOklch, getCssColorSupport, hexToOklch, oklchToHex, parseColorInput } from './color';
 import type { ColorInput, CssColorSupport, Oklch } from './color';
-import { cssToSvg, isCssBackgroundInput, isSvgMarkup, normalizeCssBackground } from './css-to-svg';
-import type { CssToSvgResult, ImageSize } from './css-to-svg';
-import { BUILTIN_CUSTOM_BASES, STICKER_TEX_SIZE, THEMES, autoLogoColor, decodeCustomTheme, encodeCustomTheme } from './renderer';
+import { getCssToSvg, isCssBackgroundInput, isSvgMarkup, loadCssToSvg, normalizeCssBackground } from './css-svg-loader';
+import type { CssToSvgResult, ImageSize } from './css-svg-loader';
+import { BUILTIN_CUSTOM_BASES, STICKER_TEX_SIZE, THEMES, autoLogoColorForCustom, decodeCustomTheme, encodeCustomTheme } from './renderer';
 import type { CustomTheme, ThemeName } from './renderer';
+import { defaultInsetCss } from './sticker-inset-loader';
 
 type BuiltinTheme = keyof typeof THEMES;
 export type MainSlots = [string, string, string];
-export type MenuView = 'main' | 'colors' | 'pins';
+export type MenuView = 'main' | 'colors' | 'surface' | 'pins';
 
 export interface SavedColorSnapshot extends CustomTheme {
   readonly index: number;
@@ -28,8 +29,17 @@ export interface ColorPatch {
   css?: string | null;
   svg?: string | null;
   pattern?: string | null;
+  align?: boolean;
+  stickerAlign?: boolean;
+  inset?: boolean;
+  stickerInset?: boolean;
   body?: ColorInput;
   plastic?: ColorInput;
+  bodyCss?: string | null;
+  bodySvg?: string | null;
+  plasticCss?: string | null;
+  bodyAlign?: boolean;
+  plasticAlign?: boolean;
   metallic?: boolean;
   logo?: boolean;
   logoColor?: ColorInput | 'auto' | null;
@@ -41,9 +51,15 @@ export interface ColorStateSnapshot {
   readonly url: string;
   readonly stickers: string;
   readonly stickerCss: string | null;
+  readonly stickerAlign: boolean;
+  readonly stickerInset: boolean;
   readonly svg: string | null;
   readonly body: string;
   readonly plastic: string;
+  readonly bodyCss: string | null;
+  readonly plasticCss: string | null;
+  readonly plasticAlign: boolean;
+  readonly bodySvg: string | null;
   readonly metallic: boolean;
   readonly logo: boolean;
   readonly logoColor: string | null;
@@ -72,8 +88,11 @@ export interface ColorConsoleApi {
   stickers(color: ColorInput): ColorStateSnapshot;
   css(cssText: string | null): ColorStateSnapshot;
   svg(svgMarkup: string | null): ColorStateSnapshot;
+  align(on?: boolean): ColorStateSnapshot;
+  inset(on?: boolean): ColorStateSnapshot;
   body(color: ColorInput): ColorStateSnapshot;
   plastic(color: ColorInput): ColorStateSnapshot;
+  bodyAlign(on?: boolean): ColorStateSnapshot;
   metallic(on?: boolean): ColorStateSnapshot;
   logo(value?: boolean | ColorInput | 'auto' | null): ColorStateSnapshot;
   logoColor(color: ColorInput | 'auto' | null): ColorStateSnapshot;
@@ -95,6 +114,7 @@ export interface ColorConsoleBridge {
   getTheme(): ThemeName;
   getCustom(): CustomTheme;
   getCssResult(): CssToSvgResult | null;
+  getPlasticCssResult(): CssToSvgResult | null;
   getImageSizes(): Readonly<Record<string, ImageSize>>;
   getSaved(): readonly (CustomTheme & { code: string })[];
   getMainSlots(): MainSlots;
@@ -120,6 +140,10 @@ const CLEAN_SLATE: CustomTheme = {
   logo: true,
   logoColor: null,
   stickerCss: null,
+  stickerAlign: false,
+  stickerInset: false,
+  plasticCss: null,
+  plasticAlign: false,
 };
 
 function resolveColor(input: ColorInput, field: string): string {
@@ -162,18 +186,26 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
     const theme = bridge.getTheme();
     const eff = effectiveCustom();
     const code = encodeCustomTheme(eff);
-    const effectiveLogoColor = eff.logoColor ?? autoLogoColor(eff.stickers);
+    const effectiveLogoColor = eff.logoColor ?? autoLogoColorForCustom(eff);
     const stickerCss = theme === 'custom' && !eff.metallic ? (eff.stickerCss?.trim() || null) : null;
+    const plasticCss = theme === 'custom' && !eff.metallic ? (eff.plasticCss?.trim() || null) : null;
     const svg = stickerCss ? (bridge.getCssResult()?.svg ?? null) : null;
+    const bodySvg = plasticCss ? (bridge.getPlasticCssResult()?.svg ?? null) : null;
     return {
       theme,
       code,
       url: shareUrlFor(code),
       stickers: eff.stickers,
       stickerCss,
+      stickerAlign: Boolean(stickerCss && eff.stickerAlign && !eff.stickerInset),
+      stickerInset: Boolean(stickerCss && eff.stickerInset),
       svg,
       body: eff.plastic,
       plastic: eff.plastic,
+      bodyCss: plasticCss,
+      plasticCss,
+      plasticAlign: Boolean(plasticCss && eff.plasticAlign),
+      bodySvg,
       metallic: eff.metallic,
       logo: eff.logo,
       logoColor: eff.logoColor,
@@ -186,16 +218,46 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
     };
   };
 
-  const isStickerArt = (value: string): boolean => isSvgMarkup(value) || isCssBackgroundInput(value);
+  const isSurfaceArt = (value: string): boolean => isSvgMarkup(value) || isCssBackgroundInput(value);
 
   // Parse a pasted CSS background/gradient/image string or raw <svg> markup into a CustomTheme patch.
-  const patchFromArt = (raw: string): Partial<CustomTheme> => {
+  const patchFromArt = (raw: string, target: 'stickers' | 'plastic' = 'stickers'): Partial<CustomTheme> => {
     const rawSvg = isSvgMarkup(raw);
     const normalized = rawSvg ? raw.trim() : normalizeCssBackground(raw);
-    const res = cssToSvg(normalized, {
+    const compile = getCssToSvg();
+    if (!compile) {
+      if (rawSvg && typeof DOMParser !== 'undefined') {
+        const parsed = new DOMParser().parseFromString(normalized, 'image/svg+xml');
+        if (parsed.documentElement.querySelector('parsererror')) {
+          throw new Error('Invalid SVG markup: XML parser reported a syntax error.');
+        }
+      }
+      // Compiler chunk loads asynchronously; apply the raw pattern now so Renderer
+      // compiles it as soon as the chunk resolves, then refine representative colour.
+      void loadCssToSvg().then((fn) => {
+        const current = bridge.getCustom();
+        const activeText = target === 'stickers' ? current.stickerCss : current.plasticCss;
+        if (activeText !== normalized) return;
+        const res = fn(normalized, {
+          width: STICKER_TEX_SIZE,
+          height: STICKER_TEX_SIZE,
+          idPrefix: target === 'stickers' ? 'cube-css' : 'cube-body-css',
+          imageSizes: bridge.getImageSizes(),
+        });
+        if (res.opaque && res.representativeColor) {
+          bridge.applyCustom(target === 'stickers'
+            ? { stickers: res.representativeColor }
+            : { plastic: res.representativeColor });
+        }
+      });
+      return target === 'stickers'
+        ? { stickers: CLEAN_SLATE.stickers, stickerCss: normalized, metallic: false }
+        : { plasticCss: normalized, metallic: false };
+    }
+    const res = compile(normalized, {
       width: STICKER_TEX_SIZE,
       height: STICKER_TEX_SIZE,
-      idPrefix: 'cube-css',
+      idPrefix: target === 'stickers' ? 'cube-css' : 'cube-body-css',
       imageSizes: bridge.getImageSizes(),
     });
     if (rawSvg && typeof DOMParser !== 'undefined') {
@@ -206,16 +268,24 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
     }
     if (res.layers.length === 0) {
       if (res.backgroundColor) {
-        return { stickers: resolveColor(res.backgroundColor, 'sticker'), stickerCss: null, metallic: false };
+        const hex = resolveColor(res.backgroundColor, target === 'stickers' ? 'sticker' : 'body');
+        return target === 'stickers'
+          ? { stickers: hex, stickerCss: null, stickerAlign: false, metallic: false }
+          : { plastic: hex, plasticCss: null, plasticAlign: false, metallic: false };
       }
       throw new Error(`Could not render ${rawSvg ? 'SVG markup' : 'CSS background'}: ${JSON.stringify(raw.slice(0, 80))}`);
     }
     if (res.warnings.length) {
       console.warn(`[Ghost Cube CSS→SVG] ${res.warnings.join(' · ')}`);
     }
-    // Always use a clean white canvas under transparent patterns rather than inheriting a prior sticker colour.
-    const stickers = res.opaque && res.representativeColor ? res.representativeColor : CLEAN_SLATE.stickers;
-    return { stickers, stickerCss: normalized, metallic: false };
+    if (target === 'stickers') {
+      // Always use a clean white canvas under transparent patterns rather than inheriting a prior sticker colour.
+      const stickers = res.opaque && res.representativeColor ? res.representativeColor : CLEAN_SLATE.stickers;
+      return { stickers, stickerCss: normalized, metallic: false };
+    }
+    const patch: Partial<CustomTheme> = { plasticCss: normalized, metallic: false };
+    if (res.opaque && res.representativeColor) patch.plastic = res.representativeColor;
+    return patch;
   };
 
   // Apply a fresh custom theme from a clean slate (no leftover body/logo/metallic/sticker colours).
@@ -264,13 +334,19 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
         bridge.applyTheme('custom');
         return snapshot();
       }
-      if (isStickerArt(input)) {
-        const patch = patchFromArt(input);
-        if (body !== undefined) patch.plastic = resolveColor(body, 'body');
+      if (isSurfaceArt(input)) {
+        const patch = patchFromArt(input, 'stickers');
+        if (body !== undefined) {
+          if (typeof body === 'string' && isSurfaceArt(body)) Object.assign(patch, patchFromArt(body, 'plastic'));
+          else patch.plastic = resolveColor(body, 'body');
+        }
         return freshCustom(patch);
       }
       const stickers = resolveColor(input, 'sticker');
       if (body !== undefined) {
+        if (typeof body === 'string' && isSurfaceArt(body)) {
+          return freshCustom({ stickers, ...patchFromArt(body, 'plastic') });
+        }
         return freshCustom({ stickers, plastic: resolveColor(body, 'body') });
       }
       return freshCustom({ stickers });
@@ -280,6 +356,9 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       if ('l' in input && 'c' in input && 'h' in input) {
         const stickers = resolveColor(input as Oklch, 'sticker');
         if (body !== undefined) {
+          if (typeof body === 'string' && isSurfaceArt(body)) {
+            return freshCustom({ stickers, ...patchFromArt(body, 'plastic') });
+          }
           return freshCustom({ stickers, plastic: resolveColor(body, 'body') });
         }
         return freshCustom({ stickers });
@@ -287,24 +366,68 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       const rec = input as ColorPatch;
       const patch: Partial<CustomTheme> = {};
       const artInput = 'svg' in rec ? rec.svg : ('css' in rec ? rec.css : ('pattern' in rec ? rec.pattern : undefined));
+      const bodyArtInput = 'bodySvg' in rec ? rec.bodySvg : ('bodyCss' in rec ? rec.bodyCss : ('plasticCss' in rec ? rec.plasticCss : undefined));
       const stickerInput = rec.stickers ?? rec.finish;
       const bodyInput = rec.body ?? rec.plastic;
       const resetsSurface = artInput !== undefined || stickerInput !== undefined;
       if (artInput !== undefined) {
-        if (artInput === null || !artInput.trim()) patch.stickerCss = null;
-        else Object.assign(patch, patchFromArt(artInput));
-      }
-      if (stickerInput !== undefined) {
-        if (typeof stickerInput === 'string' && isStickerArt(stickerInput)) {
-          Object.assign(patch, patchFromArt(stickerInput));
+        if (artInput === null || !artInput.trim()) {
+          patch.stickerCss = null;
+          patch.stickerAlign = false;
+          patch.stickerInset = false;
         } else {
-          patch.stickers = resolveColor(stickerInput, 'sticker');
-          if (artInput === undefined) patch.stickerCss = null;
+          Object.assign(patch, patchFromArt(artInput, 'stickers'));
         }
       }
-      if (bodyInput !== undefined) patch.plastic = resolveColor(bodyInput, 'body');
+      if (stickerInput !== undefined) {
+        if (typeof stickerInput === 'string' && isSurfaceArt(stickerInput)) {
+          Object.assign(patch, patchFromArt(stickerInput, 'stickers'));
+        } else {
+          patch.stickers = resolveColor(stickerInput, 'sticker');
+          if (artInput === undefined) {
+            patch.stickerCss = null;
+            patch.stickerAlign = false;
+            patch.stickerInset = false;
+          }
+        }
+      }
+      if (bodyArtInput !== undefined) {
+        if (bodyArtInput === null || !bodyArtInput.trim()) {
+          patch.plasticCss = null;
+          patch.plasticAlign = false;
+        } else {
+          Object.assign(patch, patchFromArt(bodyArtInput, 'plastic'));
+        }
+      }
+      if (bodyInput !== undefined) {
+        if (typeof bodyInput === 'string' && isSurfaceArt(bodyInput)) {
+          Object.assign(patch, patchFromArt(bodyInput, 'plastic'));
+        } else {
+          patch.plastic = resolveColor(bodyInput, 'body');
+          if (bodyArtInput === undefined) {
+            patch.plasticCss = null;
+            patch.plasticAlign = false;
+          }
+        }
+      }
+      const sAlign = rec.stickerAlign ?? rec.align;
+      if (typeof sAlign === 'boolean') patch.stickerAlign = sAlign;
+      const sInset = rec.stickerInset ?? rec.inset;
+      if (typeof sInset === 'boolean') {
+        patch.stickerInset = sInset;
+        if (sInset) {
+          patch.stickerAlign = false;
+          patch.metallic = false;
+          if (!patch.stickerCss && !effectiveCustom().stickerCss) {
+            const cur = effectiveCustom();
+            patch.stickerCss = defaultInsetCss(patch.stickers ?? cur.stickers, patch.plastic ?? cur.plastic);
+          }
+        }
+      }
+      const pAlign = rec.plasticAlign ?? rec.bodyAlign;
+      if (typeof pAlign === 'boolean') patch.plasticAlign = pAlign;
       if (typeof rec.metallic === 'boolean') patch.metallic = rec.metallic;
-      else if (bodyInput !== undefined && bridge.getTheme() === 'silver') patch.metallic = false;
+      else if ((bodyInput !== undefined || bodyArtInput !== undefined) && bridge.getTheme() === 'silver') patch.metallic = false;
       if (typeof rec.logo === 'boolean') patch.logo = rec.logo;
       if ('logoColor' in rec && rec.logoColor !== undefined) {
         patch.logoColor = resolveLogoColor(rec.logoColor);
@@ -373,12 +496,24 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       const label = isSvgMarkup(snap.stickerCss)
         ? `SVG (${res?.layers[0]?.detail ?? 'custom'})`
         : `CSS → SVG (${count} layer${count === 1 ? '' : 's'})`;
-      line(`  Pattern    ${label} · ${preview}`, 'opacity:0.85;');
+      const modeTag = snap.stickerInset ? ' · inset' : snap.stickerAlign ? ' · aligned' : '';
+      line(`  Pattern    ${label}${modeTag} · ${preview}`, 'opacity:0.85;');
     }
 
     if (!snap.metallic) {
       parts.push(`%c  Body       %c %c ${snap.body}   ${fmtOklch(snap.oklch.body)}\n`);
       styles.push('opacity:0.75;', swatchStyle(snap.body), '');
+      if (snap.plasticCss) {
+        const res = bridge.getPlasticCssResult();
+        const count = res?.layers.length ?? 0;
+        const compact = snap.plasticCss.replace(/\s+/g, ' ').trim();
+        const preview = compact.length > 64 ? `${compact.slice(0, 61)}...` : compact;
+        const label = isSvgMarkup(snap.plasticCss)
+          ? `SVG (${res?.layers[0]?.detail ?? 'custom'})`
+          : `CSS → SVG (${count} layer${count === 1 ? '' : 's'})`;
+        const aligned = snap.plasticAlign ? ' · aligned' : '';
+        line(`  Body art   ${label}${aligned} · ${preview}`, 'opacity:0.85;');
+      }
     }
 
     line(`  Metallic   ${snap.metallic ? 'on' : 'off'}`, 'opacity:0.85;');
@@ -408,8 +543,8 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
 
     parts.push('\n');
     line("  cube.color('black' | 'white' | 'silver' | '#hex' | 'oklch(...)' | 'background: ...' | '<svg>...</svg>' | { ... })", 'opacity:0.68;');
-    line('  cube.colors.stickers(c)  .css(css|null)  .svg(svg|null)  .body(c)  .metallic(bool?)  .logo(bool|c|"auto")  .random()', 'opacity:0.68;');
-    line('  cube.colors.save()  .remove(id)  .pin(1..3, id?)  .reorder(from, to)  .share()  .open("colors"|"pins")', 'opacity:0.68;');
+    line('  cube.colors.stickers(c)  .css(css|null)  .svg(svg|null)  .align(bool?)  .body(c)  .bodyAlign(bool?)  .metallic(bool?)', 'opacity:0.68;');
+    line('  cube.colors.logo(bool|c|"auto")  .random()  .save()  .pin(1..3, id?)  .share()  .open("colors"|"surface"|"pins")', 'opacity:0.68;');
 
     console.log(parts.join(''), ...styles);
     return snap;
@@ -432,21 +567,46 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
     inspect,
     set,
     stickers(color) {
-      if (typeof color === 'string' && isStickerArt(color)) {
-        return editCustom(patchFromArt(color));
+      if (typeof color === 'string' && isSurfaceArt(color)) {
+        return editCustom(patchFromArt(color, 'stickers'));
       }
-      return editCustom({ stickers: resolveColor(color, 'sticker'), stickerCss: null });
+      return editCustom({ stickers: resolveColor(color, 'sticker'), stickerCss: null, stickerAlign: false, stickerInset: false });
     },
     css(cssText) {
-      if (cssText === null || !cssText.trim()) return editCustom({ stickerCss: null });
-      return editCustom(patchFromArt(cssText));
+      if (cssText === null || !cssText.trim()) return editCustom({ stickerCss: null, stickerAlign: false, stickerInset: false });
+      return editCustom(patchFromArt(cssText, 'stickers'));
     },
     svg(svgMarkup) {
-      if (svgMarkup === null || !svgMarkup.trim()) return editCustom({ stickerCss: null });
-      return editCustom(patchFromArt(svgMarkup));
+      if (svgMarkup === null || !svgMarkup.trim()) return editCustom({ stickerCss: null, stickerAlign: false, stickerInset: false });
+      return editCustom(patchFromArt(svgMarkup, 'stickers'));
     },
-    body(color) { return editCustom({ plastic: resolveColor(color, 'body'), metallic: false }); },
-    plastic(color) { return editCustom({ plastic: resolveColor(color, 'body'), metallic: false }); },
+    align(on) {
+      const current = Boolean(effectiveCustom().stickerAlign);
+      const next = on ?? !current;
+      return editCustom({ stickerAlign: next, ...(next ? { stickerInset: false } : {}) });
+    },
+    inset(on) {
+      const cur = effectiveCustom();
+      const next = on ?? !cur.stickerInset;
+      if (!next) return editCustom({ stickerInset: false });
+      const css = cur.stickerCss?.trim()
+        ? cur.stickerCss
+        : defaultInsetCss(cur.stickers, cur.plastic);
+      return editCustom({ stickerInset: true, stickerAlign: false, metallic: false, stickerCss: css });
+    },
+    body(color) {
+      if (typeof color === 'string' && isSurfaceArt(color)) {
+        return editCustom(patchFromArt(color, 'plastic'));
+      }
+      return editCustom({ plastic: resolveColor(color, 'body'), plasticCss: null, plasticAlign: false, metallic: false });
+    },
+    plastic(color) {
+      return colors.body(color);
+    },
+    bodyAlign(on) {
+      const current = Boolean(effectiveCustom().plasticAlign);
+      return editCustom({ plasticAlign: on ?? !current });
+    },
     metallic(on) {
       const current = effectiveCustom().metallic;
       return editCustom({ metallic: on ?? !current });
@@ -470,7 +630,18 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       const bodyL = contrastDark ? 0.18 + Math.random() * 0.08 : 0.91 + Math.random() * 0.06;
       const bodyC = contrastDark ? 0.01 + Math.random() * 0.025 : 0.01 + Math.random() * 0.02;
       const plastic = oklchToHex(bodyL, bodyC, bodyHue);
-      return editCustom({ stickers, stickerCss: null, plastic, metallic, logo: true, logoColor: null });
+      return editCustom({
+        stickers,
+        stickerCss: null,
+        stickerAlign: false,
+        stickerInset: false,
+        plastic,
+        plasticCss: null,
+        plasticAlign: false,
+        metallic,
+        logo: true,
+        logoColor: null,
+      });
     },
     import(codeOrUrl) {
       const decoded = extractCode(codeOrUrl);
@@ -549,7 +720,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       return [...bridge.getMainSlots()] as MainSlots;
     },
     open(view = 'colors') {
-      if (view === 'colors') {
+      if (view === 'colors' || view === 'surface') {
         const active = bridge.getTheme();
         if (active !== 'custom') bridge.applyCustom(BUILTIN_CUSTOM_BASES[active], { save: false });
       }

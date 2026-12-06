@@ -6,6 +6,15 @@
 // equivalent SVG <defs>, <pattern>, <image>, and gradient primitives.
 
 import { cssColorFallback, parseColorInput, parseHex } from './color';
+import {
+  SVG_PROLOG_RE,
+  SVG_ROOT_RE,
+  isCssBackgroundInput,
+  isSvgMarkup,
+  normalizeCssBackground,
+} from './css-svg-loader';
+
+export { isCssBackgroundInput, isSvgMarkup, normalizeCssBackground };
 
 export interface ImageSize {
   width: number;
@@ -1202,35 +1211,6 @@ function parseDeclarations(cssText: string): {
 
 const GRADIENT_RE = /^(?:-(?:webkit|moz|o)-)?(repeating-)?(linear|radial|conic)-gradient\(([\s\S]*)\)$/i;
 const URL_RE = /^url\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^)'"\s][^)]*?))\s*\)$/i;
-const CSS_DECL_RE = /(?:^|[;{\s])(?:--[a-z0-9_-]+|(?:-webkit-)?background(?:-(?:image|color|size|position|position-x|position-y|repeat|blend-mode))?|opacity)\s*:/i;
-const CSS_IMAGE_FN_RE = /(?:-(?:webkit|moz|o)-)?(?:repeating-)?(?:linear|radial|conic)-gradient\s*\(|\burl\s*\(/i;
-const SVG_PROLOG_RE = /^(?:\s*(?:<\?xml[\s\S]*?\?>|<!DOCTYPE[\s\S]*?>|<!--[\s\S]*?-->))*\s*/i;
-const SVG_ROOT_RE = /^<svg\b([^>]*)>([\s\S]*)<\/svg\s*>$/i;
-
-// True when a string is standalone `<svg ...>...</svg>` markup.
-export function isSvgMarkup(raw: string): boolean {
-  const body = raw.replace(SVG_PROLOG_RE, '').trim();
-  return SVG_ROOT_RE.test(body);
-}
-
-// True when a string looks like CSS background/gradient/image declarations or values.
-export function isCssBackgroundInput(raw: string): boolean {
-  if (isSvgMarkup(raw)) return false;
-  const clean = raw.replace(/\/\*[\s\S]*?\*\//g, '').trim();
-  if (!clean) return false;
-  return CSS_DECL_RE.test(clean) || CSS_IMAGE_FN_RE.test(clean);
-}
-
-// Wrap bare CSS values (e.g. `linear-gradient(...)` or `center / contain url(...)`)
-// as a `background:` declaration while leaving full declaration blocks untouched.
-export function normalizeCssBackground(raw: string): string {
-  const trimmed = raw.trim();
-  const clean = trimmed.replace(/\/\*[\s\S]*?\*\//g, '').trim();
-  if (!clean) return trimmed;
-  if (clean.includes('{') || CSS_DECL_RE.test(clean)) return trimmed;
-  return `background: ${trimmed.replace(/;+$/, '')};`;
-}
-
 function rgbToHex(r: number, g: number, b: number): string {
   const hx = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
   return `#${hx(r)}${hx(g)}${hx(b)}`;
