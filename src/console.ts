@@ -6,6 +6,7 @@
 
 import { AXES, DEG, add, scale, dot, cross, normalize, clamp, mat3 } from './math';
 import type { Mat3, Vec2, Vec3 } from './math';
+import { oklchCss } from './color';
 import type { Face } from './geometry';
 import type { Piece, Puzzle } from './puzzle';
 import type { ThemeName } from './renderer';
@@ -46,7 +47,11 @@ export interface InspectableCube {
   readonly puzzle: Puzzle;
   readonly view: Mat3;
   readonly busy: boolean;
-  readonly renderer: { readonly theme: ThemeName };
+  readonly renderer: {
+    readonly theme: ThemeName;
+    readonly isPlated?: boolean;
+    readonly isDarkSurface?: boolean;
+  };
   facing(): FacingFrame;
   twist(notation: string, options?: { fast?: boolean }): unknown;
   twistSlice?(axis: number, layer: -1 | 0 | 1, turns?: number): unknown;
@@ -241,7 +246,7 @@ const LEGEND = `${SIDE_INKS.slice(0, 5).join(' ')} stickers, by the way they fac
 
 // What reads as a face's sticker: the sticker, or its plated top where a finish has none.
 function stickerOf(cube: InspectableCube): (face: Face) => readonly Vec3[] | null {
-  const plated = cube.renderer.theme === 'silver';
+  const plated = cube.renderer.isPlated ?? cube.renderer.theme === 'silver';
   return (face) => (face.shell < 0 ? null : plated ? face.bevelled.top : face.sticker?.top ?? null);
 }
 
@@ -301,6 +306,7 @@ const TONES: Record<ThemeName, Record<Part, readonly [dark: number, light: numbe
   white: { sticker: [0.56, 0.96], plastic: [0.13, 0.33], cut: [0.07, 0.19] },
   black: { sticker: [0.12, 0.42], plastic: [0.72, 0.97], cut: [0.52, 0.72] },
   silver: { sticker: [0.56, 0.97], plastic: [0.3, 0.5], cut: [0.16, 0.28] },
+  custom: { sticker: [0.52, 0.94], plastic: [0.16, 0.36], cut: [0.08, 0.20] },
 };
 
 // How far up those ranges a piece sits, 0 to 1: the shade it carries with it
@@ -339,7 +345,7 @@ const inkOn = (light: number): number => light + (light > 0.55 ? -0.2 : 0.17);
 
 function toned(light: number, lettered: boolean): string {
   const pen = lettered ? (light > 0.55 ? 0.15 : 0.97) : inkOn(light);
-  return `background:oklch(${light.toFixed(2)} 0 0);color:oklch(${pen.toFixed(2)} 0 0);padding:1px 1px 2px 0;margin:0 -1px -1px 0;`;
+  return `background:${oklchCss(light, 0, 0)};color:${oklchCss(pen, 0, 0)};padding:1px 1px 2px 0;margin:0 -1px -1px 0;`;
 }
 
 // Draw some pieces in characters, seen straight down `toView`'s z axis, each
@@ -426,7 +432,7 @@ const SCALE = STEP / (1 + APART);   // lines to one unit of the puzzle, so that 
 const LETTERS = ((FILLS - 1.164) / 2 + 0.928) / FILLS - (0.73 * SMALL) / 2 / LINE;
 
 // The one grey of each finish's stickers, where they are not told apart by shade.
-const FLAT: Record<ThemeName, number> = { white: 0.9, black: 0.16, silver: 0.78 };
+const FLAT: Record<ThemeName, number> = { white: 0.9, black: 0.16, silver: 0.78, custom: 0.82 };
 
 // A grey of a given lightness as a hex colour, which a drawing can use anywhere.
 function hexGrey(light: number): string {
@@ -528,6 +534,7 @@ export function welcome(): void {
     plain('  cube.front.northEast.inspect()'),
     plain('  cube.shuffle()  cube.shift()'),
     plain('  cube.rewind()   cube.toggleLogo()'),
+    plain('  cube.color(...) cube.colors.inspect()'),
     plain('  cube.celebrate()  cube.playOpening()'),
     plain(''),
     plain('────────────────────────────────────────', 'opacity:0.35;'),

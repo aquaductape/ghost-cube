@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ghost Cube — CSS → SVG Gradient Lab (Dev)</title>
+  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
+  <script>
+    try {
+      const s = localStorage.getItem('ghost-cube-scheme');
+      if (s === 'light' || s === 'dark') document.documentElement.dataset.scheme = s;
+    } catch {}
+  </script>
+  <link rel="stylesheet" href="./styles/dev-gradients.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="title-group">
+      <span class="dev-badge">Dev</span>
+      <h1>CSS → SVG Gradient Lab</h1>
+    </div>
+    <div class="top-actions">
+      <a class="back-link" href="./">← Ghost Cube</a>
+      <button id="scheme-toggle" type="button" class="btn">Theme</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="panel input-panel">
+      <div class="panel-head">
+        <div class="mode-tabs" id="input-modes" role="tablist" aria-label="Input mode">
+          <button type="button" role="tab" data-input="editor" aria-selected="true">Pattern Editor</button>
+          <button type="button" role="tab" data-input="raw" aria-selected="false">Raw CSS</button>
+        </div>
+        <div class="input-actions">
+          <button id="copy-css" type="button" class="btn">Copy CSS</button>
+          <button id="copy-cube" type="button" class="btn" title="Copy a cube.color(...) console command for Ghost Cube">Copy cube.color()</button>
+        </div>
+      </div>
+      <div class="samples-bar">
+        <span class="muted">Presets</span>
+        <div class="samples" id="samples" role="group" aria-label="Pattern presets"></div>
+      </div>
+      <div id="pattern-editor" class="pattern-editor"></div>
+      <textarea id="css-input" spellcheck="false" aria-label="CSS gradient input" hidden></textarea>
+      <div class="meta-bar">
+        <div id="layer-stats" class="stats"></div>
+        <div id="warnings" class="warnings" hidden></div>
+      </div>
+    </section>
+
+    <section class="panel output-panel">
+      <div class="panel-head">
+        <div class="mode-tabs" id="view-modes" role="tablist" aria-label="Comparison mode">
+          <button type="button" role="tab" data-mode="split" aria-selected="true">Side by side</button>
+          <button type="button" role="tab" data-mode="swipe" aria-selected="false">Swipe overlay</button>
+          <button type="button" role="tab" data-mode="ghost" aria-selected="false">Ghost face</button>
+        </div>
+        <div class="stage-controls">
+          <div class="ratio-group" id="ratios" role="group" aria-label="Render aspect ratio">
+            <span class="muted">Aspect</span>
+            <button type="button" data-ratio="auto" aria-pressed="true">Auto</button>
+            <button type="button" data-ratio="1/1" aria-pressed="false">1:1</button>
+            <button type="button" data-ratio="4/3" aria-pressed="false">4:3</button>
+            <button type="button" data-ratio="16/9" aria-pressed="false">16:9</button>
+            <button type="button" data-ratio="3/4" aria-pressed="false">3:4</button>
+            <button type="button" data-ratio="9/16" aria-pressed="false">9:16</button>
+          </div>
+          <div class="backdrop-group" id="backdrops" role="group" aria-label="Transparent backdrop">
+            <span class="muted">Backdrop</span>
+            <button type="button" data-bg="checker" aria-pressed="true">Checker</button>
+            <button type="button" data-bg="dark" aria-pressed="false">Dark</button>
+            <button type="button" data-bg="light" aria-pressed="false">Light</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="stage-split" class="compare-grid">
+        <div class="render-card">
+          <div class="card-label">
+            <span>CSS render</span>
+            <span class="tag">Browser CSS engine</span>
+          </div>
+          <div class="canvas-wrap" data-backdrop="checker">
+            <div id="css-preview" class="css-box"></div>
+          </div>
+        </div>
+
+        <div class="render-card">
+          <div class="card-label">
+            <span>SVG render</span>
+            <span class="tag">Translated &lt;svg&gt;</span>
+          </div>
+          <div class="canvas-wrap" data-backdrop="checker">
+            <div id="svg-preview" class="svg-box"></div>
+          </div>
+        </div>
+      </div>
+
+      <div id="stage-swipe" class="swipe-stage" hidden>
+        <div class="canvas-wrap swipe-wrap" id="swipe-wrap" data-backdrop="checker">
+          <div id="swipe-css" class="swipe-layer"></div>
+          <div id="swipe-svg-clip" class="swipe-layer swipe-top">
+            <div id="swipe-svg" class="svg-box"></div>
+          </div>
+          <div id="swipe-divider" class="swipe-divider">
+            <span class="swipe-pill left">CSS</span>
+            <span class="swipe-pill right">SVG</span>
+          </div>
+          <input id="swipe-range" class="swipe-range" type="range" min="0" max="100" value="50" aria-label="Swipe between CSS and SVG render">
+        </div>
+      </div>
+
+      <div id="stage-ghost" class="ghost-stage" hidden>
+        <div class="ghost-wrap" data-backdrop="dark">
+          <div id="ghost-preview" class="ghost-box"></div>
+        </div>
+        <p class="ghost-note">Translated SVG layers clipped onto the puzzle's real front-face sticker geometry (laying groundwork for custom pattern stickers).</p>
+      </div>
+    </section>
+
+    <section class="panel code-panel">
+      <div class="panel-head">
+        <h2>Generated SVG</h2>
+        <button id="copy-svg" type="button" class="btn">Copy SVG</button>
+      </div>
+      <pre id="svg-code" class="code-out"></pre>
+    </section>
+  </main>
+
+  <script type="module" src="./src/dev-gradients.ts"></script>
+</body>
+</html>

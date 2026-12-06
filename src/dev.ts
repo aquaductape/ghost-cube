@@ -142,7 +142,12 @@ export function devPanel(settings: ControlSettings, cube: GhostCube): void {
   actions.append(copy, clear);
   const wheel = section('Scroll wheel', WHEEL_ID, seen, actions);
 
-  panel.append(orbit, pick, ...(SHOW_WHEEL ? [wheel] : []));
+  const labLink = document.createElement('a');
+  labLink.className = 'dev-link';
+  labLink.href = './dev-gradients.html';
+  labLink.textContent = 'CSS → SVG Gradient Lab →';
+
+  panel.append(orbit, pick, ...(SHOW_WHEEL ? [wheel] : []), labLink);
   document.body.append(panel);
 
   const NS = 'http://www.w3.org/2000/svg';

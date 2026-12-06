@@ -1,0 +1,300 @@
+// Circular "Ghost Orb" colour swatches with recessed asymmetric seams drawn
+// directly from the puzzle's own front-face geometry.
+
+import { mat3 } from './math';
+import type { Puzzle } from './puzzle';
+import { chromaForLightness, hexToOklch, isDarkOklch, oklchCss } from './color';
+import { cssToSvg } from './css-to-svg';
+import type { ImageSize } from './css-to-svg';
+import { STICKER_TEX_SIZE } from './renderer';
+import type { CustomTheme, ThemeName } from './renderer';
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const FRONT = 2;   // the shell's +Y face, matching src/favicon.ts
+
+type BuiltinTheme = Exclude<ThemeName, 'custom'>;
+
+interface OrbPalette {
+  body: string;
+  isDark: boolean;
+  lightBody: boolean;
+  metallic?: readonly [string, string, string, string, string];
+  painted?: { top: string; mid: string; dark: string };
+}
+
+function builtinPalette(name: BuiltinTheme): OrbPalette {
+  if (name === 'black') {
+    return {
+      body: oklchCss(0.948, 0.004, 84.6),
+      isDark: true,
+      lightBody: true,
+      painted: {
+        top: oklchCss(0.298, 0.015, 264.5),
+        mid: oklchCss(0.208, 0.012, 264.5),
+        dark: oklchCss(0.145, 0.008, 264.5),
+      },
+    };
+  }
+  if (name === 'white') {
+    return {
+      body: oklchCss(0.21, 0.013, 264.5),
+      isDark: false,
+      lightBody: false,
+      painted: {
+        top: oklchCss(0.98, 0.006, 84.6),
+        mid: oklchCss(0.922, 0.014, 84.6),
+        dark: oklchCss(0.822, 0.018, 84.6),
+      },
+    };
+  }
+  return {
+    body: oklchCss(0.2, 0.012, 264.5),
+    isDark: false,
+    lightBody: false,
+    metallic: [
+      oklchCss(1, 0, 0),
+      oklchCss(0.892, 0.01, 264.5),
+      oklchCss(0.612, 0.018, 264.5),
+      oklchCss(0.924, 0.014, 84.6),
+      oklchCss(0.73, 0.018, 72),
+    ],
+  };
+}
+
+const POLYGONS = new WeakMap<Puzzle, readonly string[]>();
+let nextId = 0;
+
+function frontPolygons(puzzle: Puzzle): readonly string[] {
+  const cached = POLYGONS.get(puzzle);
+  if (cached) return cached;
+  const polygons = puzzle.pieces.flatMap((piece) => {
+    const solved = mat3.mul(puzzle.frame, mat3.rotation([0, 1, 0], piece.home[1] ? puzzle.ghost : 0));
+    return piece.faces.filter((face) => face.shell === FRONT).flatMap((face) => {
+      const outline = face.sticker?.top ?? face.bevelled.top;
+      if (!outline) return [];
+      const points = outline
+        .map((v) => mat3.apply(solved, v))
+        .map(([x, , z]) => `${x.toFixed(3)},${z.toFixed(3)}`);
+      return [points.join(' ')];
+    });
+  });
+  POLYGONS.set(puzzle, polygons);
+  return polygons;
+}
+
+function paletteFor(spec: BuiltinTheme | CustomTheme): OrbPalette {
+  if (typeof spec === 'string') return builtinPalette(spec);
+  const s = hexToOklch(spec.stickers);
+  const isDark = isDarkOklch(s);
+  const at = (l: number, cScale = 1) => oklchCss(l, chromaForLightness(s, l, cScale), s.h);
+  if (spec.metallic) {
+    return {
+      body: oklchCss(0.2, 0.012, 264.5),
+      isDark,
+      lightBody: false,
+      metallic: [
+        at(Math.min(0.985, s.l + (1 - s.l) * 0.78), 0.35),
+        at(Math.min(0.94, s.l + (1 - s.l) * 0.28), 0.9),
+        at(Math.max(0.16, s.l * 0.56), 0.95),
+        at(Math.min(0.95, s.l + (1 - s.l) * 0.42), 0.85),
+        at(Math.max(0.24, s.l * 0.76), 0.95),
+      ],
+    };
+  }
+  const p = hexToOklch(spec.plastic);
+  const topL = Math.min(0.985, s.l + (isDark ? 0.095 : 0.11));
+  const darkL = Math.max(0.08, s.l - (isDark ? 0.08 : 0.16));
+  return {
+    body: oklchCss(p.l, p.c, p.h),
+    isDark,
+    lightBody: !isDarkOklch(p),
+    painted: {
+      top: at(topL),
+      mid: oklchCss(s.l, s.c, s.h),
+      dark: at(darkL),
+    },
+  };
+}
+
+function svgEl<K extends keyof SVGElementTagNameMap>(
+  tag: K,
+  attrs: Record<string, string>,
+): SVGElementTagNameMap[K] {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+  return node;
+}
+
+function addStops(
+  grad: SVGGradientElement,
+  stops: readonly (readonly [string, string, string?])[],
+): void {
+  for (const [offset, color, opacity] of stops) {
+    const attrs: Record<string, string> = { offset, 'stop-color': color };
+    if (opacity !== undefined) attrs['stop-opacity'] = opacity;
+    grad.append(svgEl('stop', attrs));
+  }
+}
+
+export function ghostOrbSvg(
+  puzzle: Puzzle,
+  spec: BuiltinTheme | CustomTheme,
+  imageSizes?: Readonly<Record<string, ImageSize>>,
+): SVGSVGElement {
+  const pal = paletteFor(spec);
+  const polygons = frontPolygons(puzzle);
+  const id = `go${++nextId}`;
+  const dilate = '0.068';
+  const cssPattern = typeof spec !== 'string' && !spec.metallic ? (spec.stickerCss?.trim() || null) : null;
+
+  const svg = svgEl('svg', {
+    viewBox: '-1.52 -1.52 3.04 3.04',
+    'aria-hidden': 'true',
+  });
+
+  const defs = svgEl('defs', {});
+  const clip = svgEl('clipPath', { id: `${id}c` });
+  clip.append(svgEl('circle', { cx: '0', cy: '0', r: '1.48' }));
+  defs.append(clip);
+
+  if (pal.metallic) {
+    const grad = svgEl('linearGradient', {
+      id: `${id}f`, x1: '-1.5', y1: '-1.5', x2: '1.5', y2: '1.5', gradientUnits: 'userSpaceOnUse',
+    });
+    const [s0, s1, s2, s3, s4] = pal.metallic;
+    addStops(grad, [['0%', s0], ['28%', s1], ['50%', s2], ['76%', s3], ['100%', s4]]);
+    defs.append(grad);
+  } else if (pal.painted) {
+    const grad = svgEl('radialGradient', {
+      id: `${id}f`, cx: '-0.52', cy: '-0.62', r: '2.35', gradientUnits: 'userSpaceOnUse',
+    });
+    addStops(grad, [['0%', pal.painted.top], ['56%', pal.painted.mid], ['100%', pal.painted.dark]]);
+    defs.append(grad);
+  }
+
+  const sheen = svgEl('radialGradient', { id: `${id}sh`, cx: '32%', cy: '26%', r: '74%' });
+  addStops(sheen, [
+    ['0%', '#ffffff', cssPattern ? (pal.isDark ? '0.26' : '0.30') : (pal.isDark ? '0.16' : '0.24')],
+    ['46%', '#ffffff', '0'],
+    ['100%', '#000000', cssPattern ? '0.38' : '0.30'],
+  ]);
+  defs.append(sheen);
+
+  if (pal.lightBody) {
+    const ao = svgEl('radialGradient', { id: `${id}ao`, cx: '38%', cy: '34%', r: '68%' });
+    addStops(ao, [
+      ['0%', '#000000', '0.06'],
+      ['70%', '#000000', '0.24'],
+      ['100%', '#000000', '0.46'],
+    ]);
+    defs.append(ao);
+  }
+
+  svg.append(defs);
+
+  const clipped = svgEl('g', { 'clip-path': `url(#${id}c)` });
+  clipped.append(svgEl('circle', { cx: '0', cy: '0', r: '1.52', fill: pal.body }));
+  if (pal.lightBody) {
+    clipped.append(svgEl('circle', { cx: '0', cy: '0', r: '1.52', fill: `url(#${id}ao)` }));
+  } else if (cssPattern && pal.isDark) {
+    // Deepen dark plastic grooves slightly behind dark patterns so recessed seams stay distinct.
+    clipped.append(svgEl('circle', { cx: '0', cy: '0', r: '1.52', fill: 'rgba(0,0,0,0.42)' }));
+  }
+
+  const scaled = svgEl('g', { transform: 'scale(1.13)' });
+  const shadow = svgEl('g', { transform: 'translate(0.045, 0.055)' });
+  const shadowColor = cssPattern ? 'rgba(0,0,0,0.56)' : 'rgba(0,0,0,0.42)';
+  for (const points of polygons) {
+    shadow.append(svgEl('polygon', {
+      points,
+      fill: shadowColor,
+      stroke: shadowColor,
+      'stroke-width': dilate,
+      'stroke-linejoin': 'round',
+    }));
+  }
+  scaled.append(shadow);
+
+  for (const points of polygons) {
+    scaled.append(svgEl('polygon', {
+      points,
+      fill: `url(#${id}f)`,
+      stroke: `url(#${id}f)`,
+      'stroke-width': dilate,
+      'stroke-linejoin': 'round',
+    }));
+  }
+  if (cssPattern) {
+    const res = cssToSvg(cssPattern, {
+      width: STICKER_TEX_SIZE,
+      height: STICKER_TEX_SIZE,
+      idPrefix: `${id}css`,
+      imageSizes,
+      quality: 'preview',
+    });
+    const doc = new DOMParser().parseFromString(res.svg, 'image/svg+xml');
+    const root = doc.documentElement;
+    if (!root.querySelector('parsererror')) {
+      // Mask to the exact dilated rounded tile silhouettes (no solid-stroke halo bleeding into seams).
+      const mask = svgEl('mask', { id: `${id}m`, maskUnits: 'userSpaceOnUse', x: '-2', y: '-2', width: '4', height: '4' });
+      const maskGroup = svgEl('g', {
+        fill: '#ffffff',
+        stroke: '#ffffff',
+        'stroke-width': dilate,
+        'stroke-linejoin': 'round',
+      });
+      for (const points of polygons) maskGroup.append(svgEl('polygon', { points }));
+      mask.append(maskGroup);
+      defs.append(mask);
+
+      const texLayer = svgEl('g', { mask: `url(#${id}m)` });
+      const texScale = svgEl('g', { transform: `translate(-1.5 -1.5) scale(${(3 / STICKER_TEX_SIZE).toFixed(6)})` });
+      for (const child of [...root.children]) {
+        if (child.localName === 'defs') {
+          for (const defChild of [...child.children]) defs.append(document.importNode(defChild, true));
+        } else {
+          texScale.append(document.importNode(child, true));
+        }
+      }
+      texLayer.append(texScale);
+
+      // Subtle directional bevel lips along the raised tile edges so recessed seams pop even on dark patterns.
+      const hiLip = svgEl('g', {
+        transform: 'translate(0.032, 0.038)',
+        fill: 'none',
+        stroke: '#ffffff',
+        'stroke-opacity': pal.isDark ? '0.28' : '0.18',
+        'stroke-width': '0.072',
+        'stroke-linejoin': 'round',
+      });
+      const loLip = svgEl('g', {
+        transform: 'translate(-0.024, -0.028)',
+        fill: 'none',
+        stroke: '#000000',
+        'stroke-opacity': '0.32',
+        'stroke-width': '0.064',
+        'stroke-linejoin': 'round',
+      });
+      for (const points of polygons) {
+        hiLip.append(svgEl('polygon', { points }));
+        loLip.append(svgEl('polygon', { points }));
+      }
+      texLayer.append(loLip, hiLip);
+      scaled.append(texLayer);
+    }
+  }
+  clipped.append(scaled);
+  clipped.append(svgEl('circle', { cx: '0', cy: '0', r: '1.52', fill: `url(#${id}sh)` }));
+  svg.append(clipped);
+
+  svg.append(svgEl('circle', {
+    cx: '0',
+    cy: '0',
+    r: '1.44',
+    fill: 'none',
+    stroke: 'var(--swatch-rim)',
+    'stroke-width': '0.1',
+  }));
+
+  return svg;
+}

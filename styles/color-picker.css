@@ -1,0 +1,228 @@
+/* Shared styles for the lazy-loaded Preact + react-colorful popover.
+   Imported dynamically by src/color-picker.ts so it never loads until opened
+   and renders consistently in both Ghost Cube and the Gradient Lab. */
+
+.color-popover {
+  position: fixed;
+  z-index: 120;
+  width: 292px;
+  max-width: calc(100vw - 24px);
+  padding: 11px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--raised, var(--panel));
+  color: var(--ink);
+  box-shadow: 0 18px 46px rgb(0 0 0 / 0.28), 0 2px 8px rgb(0 0 0 / 0.12);
+  animation: popover-in 0.16s cubic-bezier(0.22, 1, 0.36, 1) both;
+
+  &[data-alpha="true"] {
+    width: 344px;
+  }
+
+  .cp-shell {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .cp-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 2px;
+  }
+
+  .cp-title {
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--muted);
+    letter-spacing: 0.01em;
+    margin-right: auto;
+  }
+
+  .cp-badge {
+    font-size: 0.66rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--well);
+    color: var(--muted);
+  }
+
+  .cp-preview {
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    border: 1px solid var(--swatch-rim, var(--line-strong));
+    background-image:
+      linear-gradient(var(--preview-color, transparent), var(--preview-color, transparent)),
+      repeating-conic-gradient(light-dark(#d8dde8, #282d39) 0 25%, light-dark(#fff, #171a22) 0 50%);
+    background-size: 100% 100%, 8px 8px;
+    box-shadow: inset 0 1px 2px rgb(255 255 255 / 0.22);
+    flex: none;
+  }
+
+  .react-colorful {
+    width: 100%;
+    height: auto;
+    gap: 10px;
+  }
+
+  .react-colorful__saturation {
+    height: 156px;
+    flex-grow: 0;
+    border-bottom: 0;
+    border-radius: 9px;
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
+
+  .react-colorful__hue,
+  .react-colorful__alpha {
+    height: 14px;
+    border-radius: 999px;
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
+
+  .react-colorful__alpha {
+    background-color: transparent;
+    background-image: repeating-conic-gradient(light-dark(#d8dde8, #282d39) 0 25%, light-dark(#fff, #171a22) 0 50%);
+    background-size: 10px 10px;
+  }
+
+  .react-colorful__alpha-gradient {
+    border-radius: inherit;
+    box-shadow: none;
+  }
+
+  .react-colorful__last-control {
+    border-radius: 999px;
+  }
+
+  .react-colorful__pointer {
+    width: 18px;
+    height: 18px;
+    border: 2px solid #fff;
+    box-shadow: 0 1px 4px rgb(0 0 0 / 0.45), 0 0 0 1px rgb(0 0 0 / 0.16);
+  }
+
+  .react-colorful__alpha-pointer {
+    background-color: transparent;
+    background-image: repeating-conic-gradient(light-dark(#d8dde8, #282d39) 0 25%, light-dark(#fff, #171a22) 0 50%);
+    background-size: 8px 8px;
+  }
+
+  /* Segmented format dropdown + channel input bar (alpha cell shown only when alpha=true). */
+  .cp-bar {
+    display: flex;
+    align-items: stretch;
+    height: 36px;
+    border: 1px solid var(--line-strong);
+    border-radius: 9px;
+    background: var(--well);
+    overflow: hidden;
+  }
+
+  .cp-format {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    min-width: 74px;
+    padding: 0 8px 0 10px;
+    border-right: 1px solid var(--line);
+    flex: none;
+    cursor: pointer;
+    transition: background 0.14s ease;
+
+    &:hover { background: light-dark(rgb(20 24 32 / 0.04), rgb(255 255 255 / 0.05)); }
+  }
+
+  :root[data-modality="keyboard"] & .cp-format:has(select:focus-visible) {
+    box-shadow: inset 0 0 0 2px var(--accent);
+    border-radius: 8px 0 0 8px;
+  }
+
+  .cp-format-label {
+    font-size: 0.78rem;
+    font-weight: 550;
+    letter-spacing: 0.01em;
+    color: var(--ink);
+    white-space: nowrap;
+  }
+
+  .cp-chevron {
+    width: 12px;
+    height: 12px;
+    color: var(--muted);
+    flex: none;
+    pointer-events: none;
+  }
+
+  .cp-format-select {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    cursor: pointer;
+    font: inherit;
+  }
+
+  .cp-cell {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    padding: 0 7px;
+    transition: background 0.14s ease;
+
+    & + .cp-cell { border-left: 1px solid var(--line); }
+    &:focus-within { background: light-dark(rgb(43 89 217 / 0.08), rgb(143 176 255 / 0.12)); }
+    &.cp-cell-num { touch-action: none; }
+    &.cp-cell-num:not(:focus-within), &.cp-cell-num:not(:focus-within) .cp-input { cursor: ew-resize; }
+    &.cp-cell-num:focus-within .cp-input { cursor: text; }
+    &.cp-cell-num .cp-unit { cursor: ew-resize; }
+    &.cp-cell-alpha { flex: 0 0 58px; }
+  }
+
+  .cp-input {
+    width: 100%;
+    min-width: 0;
+    border: 0;
+    padding: 0;
+    margin: 0;
+    background: transparent;
+    color: var(--ink);
+    font-size: 0.8rem;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    outline: none;
+  }
+
+  .cp-input-hex {
+    text-align: left;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    letter-spacing: 0.02em;
+    padding-left: 2px;
+  }
+
+  .cp-unit {
+    font-size: 0.76rem;
+    color: var(--muted);
+    user-select: none;
+    flex: none;
+  }
+}
+
+@keyframes popover-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.98); }
+}
+
+body.cp-scrubbing, body.cp-scrubbing * {
+  cursor: ew-resize !important;
+  user-select: none !important;
+}

@@ -1,15 +1,25 @@
 import { GhostCube } from './cube';
+import { CSS_COLOR_SUPPORT } from './color';
 import { welcome } from './console';
+import { createColorConsole } from './color-console';
+import type { ColorCommand, ColorConsoleApi } from './color-console';
 import { attachControls } from './controls';
 import { setFavicon } from './favicon';
 import type { Piece } from './puzzle';
 import { Story } from './story';
-import { THEMES } from './renderer';
-import type { ThemeName } from './renderer';
+import { BUILTIN_CUSTOM_BASES, DEFAULT_CUSTOM_THEME, STICKER_TEX_SIZE, THEMES, autoLogoColor, decodeCustomTheme, encodeCustomTheme } from './renderer';
+import type { CustomTheme, ThemeName } from './renderer';
+import { cssToSvg } from './css-to-svg';
+import { ghostOrbSvg } from './swatch';
+
+type ConsoleCube = GhostCube & {
+  color: ColorCommand;
+  colors: ColorConsoleApi;
+};
 
 declare global {
   interface Window {
-    cube: GhostCube;
+    cube: ConsoleCube;
   }
 }
 
@@ -20,6 +30,13 @@ function $<T extends Element = HTMLElement>(selector: string): T {
   return node;
 }
 
+// Check browser CSS colour support on load so cube shading, swatches, and
+// UI tokens generate automatic fallbacks when oklch() or light-dark() are absent.
+document.documentElement.dataset.colorMode = CSS_COLOR_SUPPORT.cubeMode;
+if (!CSS_COLOR_SUPPORT.lightDark) {
+  document.documentElement.dataset.noLightDark = 'true';
+}
+
 const svg = $<SVGSVGElement>('#cube');
 const cube = new GhostCube(svg);
 const input = attachControls(cube, svg);
@@ -27,8 +44,9 @@ const input = attachControls(cube, svg);
 if (import.meta.env.DEV) void import('./dev').then(({ devPanel }) => devPanel(input, cube));
 
 // Hackable from the console, as on iamthecu.be:
-//   cube.twist("R U R' U'")   cube.shuffle()   cube.shift()   cube.rewind()
-window.cube = cube;
+//   cube.twist("R U R' U'")   cube.shuffle()   cube.color('oklch(0.75 0.16 85)')
+const consoleCube = cube as ConsoleCube;
+window.cube = consoleCube;
 welcome();
 
 // ───── Focus ring ─────
@@ -172,7 +190,7 @@ svg.addEventListener('spinend', (event) => {
 window.addEventListener('keydown', (event) => {
   if (engaged || cube.opening || story.playing) return;
   if (event.metaKey || event.ctrlKey || event.altKey) return;
-  if (event.target instanceof Element && event.target.closest('input, textarea, dialog')) return;
+  if (event.target instanceof Element && event.target.closest('input, textarea, select, dialog, .color-popover')) return;
   if (/^[rludfbmesxyzg]$/i.test(event.key)) setEngaged(true);
 });
 
@@ -269,6 +287,7 @@ cube.addEventListener('opening', () => {
   story.stop();
   setCubelet(null, false);
   setEngaged(false);
+  setMenuView('main', false);
   drags.press = drags.trackpad = 0;
   clearTimeout(dragPause);
   highlightShift('off');
@@ -316,19 +335,928 @@ shiftButton.addEventListener('click', () => {
   cube.shift();
 });
 
-const explode = $<HTMLInputElement>('#explode');
-explode.addEventListener('input', () => cube.setExplode(explode.valueAsNumber / 100));
+// ───── Colors & customization menu ─────
 
-const isTheme = (name: string): name is ThemeName => name in THEMES;
-const themes = $('[data-choice="theme"]');
-themes.addEventListener('click', (event) => {
-  const button = event.target instanceof Element ? event.target.closest('button') : null;
-  if (!button || !isTheme(button.value)) return;
-  for (const other of themes.querySelectorAll('button')) other.setAttribute('aria-pressed', String(other === button));
-  cube.setTheme(button.value);
-  setFavicon(cube.puzzle, button.value);
+const THEME_KEY = 'ghost-cube-theme';
+const CUSTOM_THEME_KEY = 'ghost-cube-custom-theme';
+const SAVED_COLORS_KEY = 'ghost-cube-saved-colors';
+const MAIN_COLORS_KEY = 'ghost-cube-main-colors';
+const MAX_MAIN_COLORS = 3;
+type BuiltinTheme = keyof typeof THEMES;
+const BUILTIN_THEMES: readonly BuiltinTheme[] = ['black', 'white', 'silver'];
+const BUILTIN_LABELS: Record<BuiltinTheme, string> = { black: 'Black', white: 'White', silver: 'Silver' };
+const isBuiltinTheme = (name: string): name is BuiltinTheme => name in THEMES;
+const isTheme = (name: string): name is ThemeName => name === 'custom' || isBuiltinTheme(name);
+const isHex = (value: unknown): value is string => typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value);
+
+type MainSlots = [string, string, string];
+type MenuView = 'main' | 'colors' | 'pins';
+
+interface SavedColor extends CustomTheme {
+  code: string;
+}
+
+const nav = $<HTMLElement>('nav');
+const mainMenu = $<HTMLElement>('.menu-main');
+const colorsMenu = $<HTMLElement>('.menu-colors');
+const pinsMenu = $<HTMLElement>('.menu-pins');
+const colorsBack = $<HTMLButtonElement>('#colors-back');
+const colorsShare = $<HTMLButtonElement>('#colors-share');
+const colorsSave = $<HTMLButtonElement>('#colors-save');
+const colorsPins = $<HTMLButtonElement>('#colors-pins');
+const pinsBack = $<HTMLButtonElement>('#pins-back');
+const pinMainRow = $<HTMLElement>('.pin-main-row');
+const pinSlotsEl = $<HTMLElement>('#pin-slots');
+const pinShelfEl = $<HTMLElement>('#pin-shelf');
+const pinHintEl = $<HTMLElement>('#pin-hint');
+const mirrorWheel = $<HTMLElement>('.mirror-wheel');
+const savedList = $<HTMLElement>('#saved-list');
+const mainSwatches = $<HTMLElement>('#main-swatches');
+const customSwatch = $<HTMLButtonElement>('[data-choice="theme"] button[value="custom"]');
+const stickersPick = $<HTMLButtonElement>('#stickers-pick');
+const bodyPick = $<HTMLButtonElement>('#body-pick');
+const logoPick = $<HTMLButtonElement>('#logo-pick');
+const stickersDot = $<HTMLElement>('#stickers-dot');
+const plasticDot = $<HTMLElement>('#plastic-dot');
+const logoDot = $<HTMLElement>('#logo-dot');
+const stickersLabel = $<HTMLElement>('#stickers-label');
+const metallicButton = $<HTMLButtonElement>('#custom-metallic');
+const logoButton = $<HTMLButtonElement>('#custom-logo');
+const logoAutoButton = $<HTMLButtonElement>('#logo-color-auto');
+
+type PickerTarget = 'stickers' | 'plastic' | 'logo';
+type PickerModule = typeof import('./color-picker');
+let pickerModule: PickerModule | null = null;
+let pickerLoadPromise: Promise<PickerModule> | null = null;
+let pickerRequestSeq = 0;
+
+function loadColorPicker(): Promise<PickerModule> {
+  if (!pickerLoadPromise) {
+    pickerLoadPromise = import('./color-picker').then((mod) => {
+      pickerModule = mod;
+      return mod;
+    });
+  }
+  return pickerLoadPromise;
+}
+
+function closeOpenPicker(): void {
+  pickerRequestSeq++;
+  pickerModule?.closeColorPicker();
+}
+
+function pickerMeta(target: PickerTarget): { anchor: HTMLButtonElement; label: string; hex: string } {
+  if (target === 'stickers') {
+    return { anchor: stickersPick, label: custom.metallic ? 'Finish' : 'Stickers', hex: custom.stickers };
+  }
+  if (target === 'plastic') {
+    return { anchor: bodyPick, label: 'Body', hex: custom.plastic };
+  }
+  return { anchor: logoPick, label: 'Logo', hex: custom.logoColor ?? autoLogoColor(custom.stickers) };
+}
+
+function syncOpenPicker(): void {
+  const active = pickerModule?.getActivePickerTarget() as PickerTarget | null | undefined;
+  if (!active || !pickerModule) return;
+  if ((active === 'plastic' && custom.metallic) || (active === 'logo' && !custom.logo)) {
+    pickerModule.closeColorPicker();
+    return;
+  }
+  const meta = pickerMeta(active);
+  pickerModule.syncColorPicker(meta.hex, meta.label);
+}
+
+function toggleColorPicker(target: PickerTarget): void {
+  if (target === 'plastic' && custom.metallic) return;
+  if (target === 'logo' && !custom.logo) return;
+  if (pickerModule?.getActivePickerTarget() === target) {
+    pickerModule.closeColorPicker();
+    return;
+  }
+  const seq = ++pickerRequestSeq;
+  void loadColorPicker().then((mod) => {
+    if (seq !== pickerRequestSeq || currentView !== 'colors') return;
+    if ((target === 'plastic' && custom.metallic) || (target === 'logo' && !custom.logo)) return;
+    const meta = pickerMeta(target);
+    mod.openColorPicker({
+      target,
+      anchor: meta.anchor,
+      label: meta.label,
+      hex: meta.hex,
+      onChange: (hex) => {
+        if (cube.renderer.theme !== 'custom') applyTheme('custom');
+        if (target === 'stickers') applyCustom({ stickers: hex, stickerCss: null }, { immediateFavicon: false });
+        else if (target === 'plastic') applyCustom({ plastic: hex }, { immediateFavicon: false });
+        else applyCustom({ logoColor: hex }, { immediateFavicon: false });
+      },
+      onCommit: () => refreshFavicon(true),
+    });
+  });
+}
+
+const VIEW_ORDER: Record<MenuView, number> = { main: 0, colors: 1, pins: 2 };
+let currentView: MenuView = 'main';
+let selectedSlotIndex: number | null = null;
+let selectedShelfId: string | null = null;
+
+function clearPinSelection(): void {
+  selectedSlotIndex = null;
+  selectedShelfId = null;
+}
+
+function syncScrollFade(el: HTMLElement): void {
+  const max = el.scrollWidth - el.clientWidth;
+  if (max <= 2) {
+    delete el.dataset.fade;
+    return;
+  }
+  const left = el.scrollLeft > 2;
+  const right = el.scrollLeft < max - 2;
+  if (left && right) el.dataset.fade = 'both';
+  else if (left) el.dataset.fade = 'left';
+  else if (right) el.dataset.fade = 'right';
+  else delete el.dataset.fade;
+}
+
+function enableHorizontalScroll(el: HTMLElement): void {
+  el.addEventListener('wheel', (event) => {
+    if (el.scrollWidth <= el.clientWidth) return;
+    if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+      el.scrollLeft += event.deltaY;
+      event.preventDefault();
+    }
+  }, { passive: false });
+  el.addEventListener('scroll', () => syncScrollFade(el), { passive: true });
+  new ResizeObserver(() => syncScrollFade(el)).observe(el);
+}
+
+function syncPinHint(): void {
+  if (pinsMenu.hidden) return;
+  pinHintEl.hidden = false;
+  // Compare layout widths (unaffected by CSS slide-in `translate` animations).
+  const overflows = pinHintEl.scrollWidth > pinHintEl.clientWidth + 1
+    || pinMainRow.scrollWidth > pinMainRow.clientWidth + 1;
+  if (overflows) pinHintEl.hidden = true;
+}
+
+enableHorizontalScroll(savedList);
+enableHorizontalScroll(pinShelfEl);
+new ResizeObserver(() => syncPinHint()).observe(document.documentElement);
+
+function setMenuView(view: MenuView, animate = true): void {
+  const dir = VIEW_ORDER[view] >= VIEW_ORDER[currentView] ? 'forward' : 'back';
+  currentView = view;
+  if (view !== 'colors') closeOpenPicker();
+  if (view !== 'pins') clearPinSelection();
+  nav.dataset.view = view;
+  if (animate) nav.dataset.navigated = dir;
+  else delete nav.dataset.navigated;
+  const views: [MenuView, HTMLElement][] = [
+    ['main', mainMenu],
+    ['colors', colorsMenu],
+    ['pins', pinsMenu],
+  ];
+  for (const [name, el] of views) {
+    const active = name === view;
+    el.hidden = !active;
+    el.inert = !active;
+  }
+  if (view === 'pins') renderPinsMenu();
+  requestAnimationFrame(() => {
+    syncScrollFade(savedList);
+    syncScrollFade(pinShelfEl);
+    syncPinHint();
+  });
+}
+
+function sanitizeCustom(raw: unknown): CustomTheme | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as Record<string, unknown>;
+  if (!isHex(rec.stickers) || !isHex(rec.plastic)) return null;
+  return {
+    stickers: rec.stickers.toLowerCase(),
+    plastic: rec.plastic.toLowerCase(),
+    metallic: typeof rec.metallic === 'boolean' ? rec.metallic : false,
+    logo: typeof rec.logo === 'boolean' ? rec.logo : true,
+    logoColor: isHex(rec.logoColor) ? rec.logoColor.toLowerCase() : null,
+    stickerCss: typeof rec.stickerCss === 'string' && rec.stickerCss.trim() ? rec.stickerCss.trim() : null,
+  };
+}
+
+let custom: CustomTheme = { ...DEFAULT_CUSTOM_THEME };
+try {
+  const savedCustom = localStorage.getItem(CUSTOM_THEME_KEY);
+  const parsed = savedCustom ? sanitizeCustom(JSON.parse(savedCustom)) : null;
+  if (parsed) custom = parsed;
+} catch { /* storage unavailable or unreadable */ }
+
+let savedColors: SavedColor[] = [];
+const legacyPinned: string[] = [];
+try {
+  const rawList = localStorage.getItem(SAVED_COLORS_KEY);
+  if (rawList) {
+    const parsed: unknown = JSON.parse(rawList);
+    if (Array.isArray(parsed)) {
+      const seen = new Set<string>();
+      for (const entry of parsed) {
+        const clean = sanitizeCustom(entry);
+        if (!clean) continue;
+        const code = encodeCustomTheme(clean);
+        if (seen.has(code)) continue;
+        seen.add(code);
+        savedColors.push({ ...clean, code });
+        if (Boolean((entry as Record<string, unknown>).pinned) && legacyPinned.length < MAX_MAIN_COLORS) {
+          legacyPinned.push(code);
+        }
+      }
+    }
+  }
+} catch { /* storage unavailable or unreadable */ }
+
+const validMainId = (id: string): boolean =>
+  isBuiltinTheme(id) || savedColors.some((item) => item.code === id);
+
+function normalizeMainSlots(raw: readonly unknown[]): MainSlots {
+  const out: string[] = [];
+  for (const id of raw) {
+    if (typeof id === 'string' && validMainId(id) && !out.includes(id)) {
+      out.push(id);
+      if (out.length === MAX_MAIN_COLORS) break;
+    }
+  }
+  for (const fallback of BUILTIN_THEMES) {
+    if (out.length === MAX_MAIN_COLORS) break;
+    if (!out.includes(fallback)) out.push(fallback);
+  }
+  return [out[0], out[1], out[2]];
+}
+
+let mainSlots: MainSlots = ['black', 'white', 'silver'];
+try {
+  const rawMain = localStorage.getItem(MAIN_COLORS_KEY);
+  if (rawMain !== null) {
+    const parsed: unknown = JSON.parse(rawMain);
+    if (Array.isArray(parsed)) mainSlots = normalizeMainSlots(parsed);
+  } else if (legacyPinned.length) {
+    mainSlots = normalizeMainSlots(legacyPinned);
+  }
+} catch { /* storage unavailable or unreadable */ }
+
+function persistSavedColors(): void {
+  try { localStorage.setItem(SAVED_COLORS_KEY, JSON.stringify(savedColors)); } catch { /* not remembered */ }
+}
+
+function persistMainColors(): void {
+  try { localStorage.setItem(MAIN_COLORS_KEY, JSON.stringify(mainSlots)); } catch { /* not remembered */ }
+}
+
+let faviconTimer: number | undefined;
+function refreshFavicon(immediate = true): void {
+  clearTimeout(faviconTimer);
+  const sizes = cube.renderer.customImageSizes;
+  if (immediate) setFavicon(cube.puzzle, cube.renderer.theme, custom, sizes);
+  else faviconTimer = window.setTimeout(() => setFavicon(cube.puzzle, cube.renderer.theme, custom, sizes), 120);
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+function makeSvg(viewBox: string, paths: readonly string[], filled = false): SVGSVGElement {
+  const icon = document.createElementNS(SVG_NS, 'svg');
+  icon.setAttribute('viewBox', viewBox);
+  icon.setAttribute('aria-hidden', 'true');
+  icon.setAttribute('fill', filled ? 'currentColor' : 'none');
+  icon.setAttribute('stroke', 'currentColor');
+  icon.setAttribute('stroke-width', filled ? '1.3' : '1.6');
+  icon.setAttribute('stroke-linecap', 'round');
+  icon.setAttribute('stroke-linejoin', 'round');
+  for (const d of paths) {
+    const p = document.createElementNS(SVG_NS, 'path');
+    p.setAttribute('d', d);
+    icon.append(p);
+  }
+  return icon;
+}
+
+function orbSpecFor(id: string): BuiltinTheme | CustomTheme | null {
+  if (isBuiltinTheme(id)) return id;
+  return savedColors.find((item) => item.code === id) ?? null;
+}
+
+function shortCode(code: string): string {
+  const tilde = code.indexOf('~');
+  return tilde === -1 ? code : code.slice(0, tilde);
+}
+
+function labelForId(id: string): string {
+  if (isBuiltinTheme(id)) return BUILTIN_LABELS[id];
+  const item = savedColors.find((c) => c.code === id);
+  if (!item) return shortCode(id);
+  const kind = item.metallic ? 'Metallic' : item.stickerCss ? 'Pattern' : 'Custom';
+  return `${kind} (${shortCode(item.code)})`;
+}
+
+function syncThemeButtons(): void {
+  const active = cube.renderer.theme;
+  const activeCode = encodeCustomTheme(custom);
+  const dot = active === 'custom' ? custom.stickers : BUILTIN_CUSTOM_BASES[active].stickers;
+  customSwatch.style.setProperty('--custom-dot', dot);
+  mirrorWheel.style.setProperty('--custom-dot', dot);
+  let matchedMain = false;
+  for (const btn of mainSwatches.querySelectorAll<HTMLButtonElement>('button')) {
+    const match = btn.dataset.builtin
+      ? active === btn.dataset.builtin
+      : active === 'custom' && btn.dataset.code === activeCode;
+    if (match) matchedMain = true;
+    btn.setAttribute('aria-pressed', String(match));
+  }
+  customSwatch.setAttribute('aria-pressed', String(!matchedMain));
+}
+
+function syncSavedActive(): void {
+  const active = cube.renderer.theme;
+  const currentCode = encodeCustomTheme(custom);
+  const alreadySaved = active !== 'custom' || savedColors.some((item) => item.code === currentCode);
+  colorsSave.disabled = alreadySaved;
+  const saveText = colorsSave.querySelector('span');
+  if (saveText) saveText.textContent = alreadySaved ? 'Saved' : 'Save';
+  colorsSave.title = active !== 'custom'
+    ? 'Built-in finish (edit any option to save a custom color)'
+    : alreadySaved
+      ? 'Current color is already saved'
+      : 'Save current custom color';
+  for (const chip of savedList.querySelectorAll<HTMLElement>('.saved-chip')) {
+    chip.dataset.active = String(active === 'custom' && chip.dataset.code === currentCode);
+  }
+  syncThemeButtons();
+}
+
+function placeInSlot(slotIndex: number, id: string): void {
+  if (!validMainId(id)) return;
+  const existing = mainSlots.indexOf(id);
+  if (existing === slotIndex) return;
+  const next: MainSlots = [...mainSlots];
+  if (existing !== -1) {
+    // Move existing pinned color into the target slot (preserving 3 unique slots).
+    const [moved] = next.splice(existing, 1);
+    next.splice(slotIndex, 0, moved);
+  } else {
+    next[slotIndex] = id;
+  }
+  mainSlots = next;
+  persistMainColors();
+  renderMainSwatches();
+  renderPinsMenu();
+}
+
+function reorderMainSlots(fromIndex: number, toIndex: number): void {
+  if (fromIndex === toIndex) return;
+  const next: MainSlots = [...mainSlots];
+  const [moved] = next.splice(fromIndex, 1);
+  next.splice(toIndex, 0, moved);
+  mainSlots = next;
+  persistMainColors();
+  renderMainSwatches();
+  renderPinsMenu();
+}
+
+function startPinDrag(
+  event: PointerEvent,
+  source: { kind: 'slot'; index: number; id: string } | { kind: 'shelf'; id: string },
+  originEl: HTMLElement,
+): void {
+  if (event.button !== 0) return;
+  const spec = orbSpecFor(source.id);
+  if (!spec) return;
+  const startX = event.clientX;
+  const startY = event.clientY;
+  let dragging = false;
+  let ghost: HTMLDivElement | null = null;
+  let currentSlotIndex = source.kind === 'slot' ? source.index : -1;
+  let dropTargetIndex: number | null = null;
+
+  const setDropHighlight = (index: number | null): void => {
+    dropTargetIndex = index;
+    pinSlotsEl.querySelectorAll<HTMLElement>('.pin-slot').forEach((el, i) => {
+      if (index === i) el.dataset.dropTarget = 'true';
+      else delete el.dataset.dropTarget;
+    });
+  };
+
+  const hitSlot = (x: number, y: number): number | null => {
+    const slots = pinSlotsEl.querySelectorAll<HTMLElement>('.pin-slot');
+    let best: number | null = null;
+    let bestDist = Infinity;
+    slots.forEach((el, i) => {
+      const r = el.getBoundingClientRect();
+      const pad = 10;
+      if (x >= r.left - pad && x <= r.right + pad && y >= r.top - pad && y <= r.bottom + pad) {
+        const dist = Math.hypot(x - (r.left + r.width / 2), y - (r.top + r.height / 2));
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = i;
+        }
+      }
+    });
+    return best;
+  };
+
+  const onMove = (e: PointerEvent): void => {
+    if (!dragging) {
+      const dx = e.clientX - startX;
+      const dy = e.clientY - startY;
+      if (Math.hypot(dx, dy) < 4) return;
+      // On touchscreens, let horizontal swipes on the swatch shelf scroll natively.
+      if (source.kind === 'shelf' && e.pointerType === 'touch' && Math.abs(dx) > Math.abs(dy) * 1.1) {
+        finish(false);
+        return;
+      }
+      dragging = true;
+      clearPinSelection();
+      originEl.dataset.dragging = 'true';
+      if (source.kind === 'shelf') {
+        pinSlotsEl.querySelectorAll<HTMLElement>('.pin-slot').forEach((el) => { el.dataset.accepting = 'true'; });
+      }
+      ghost = document.createElement('div');
+      ghost.className = 'drag-ghost';
+      ghost.append(ghostOrbSvg(cube.puzzle, spec, cube.renderer.customImageSizes));
+      document.body.append(ghost);
+    }
+    e.preventDefault();
+    if (ghost) {
+      ghost.style.left = `${e.clientX}px`;
+      ghost.style.top = `${e.clientY}px`;
+    }
+    const hit = hitSlot(e.clientX, e.clientY);
+    if (source.kind === 'slot') {
+      if (hit !== null && hit !== currentSlotIndex) {
+        const next: MainSlots = [...mainSlots];
+        const [moved] = next.splice(currentSlotIndex, 1);
+        next.splice(hit, 0, moved);
+        mainSlots = next;
+        currentSlotIndex = hit;
+        persistMainColors();
+        renderMainSwatches();
+        renderPinsMenu();
+        const activeSlot = pinSlotsEl.querySelectorAll<HTMLElement>('.pin-slot')[currentSlotIndex];
+        if (activeSlot) activeSlot.dataset.dragging = 'true';
+      }
+    } else {
+      setDropHighlight(hit);
+    }
+  };
+
+  const finish = (commit: boolean): void => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onCancel);
+    ghost?.remove();
+    if (!dragging) return;
+    // Swallow the trailing click fired right after pointerup on drag end.
+    const swallow = (clickEvent: MouseEvent) => {
+      clickEvent.stopPropagation();
+      clickEvent.preventDefault();
+    };
+    window.addEventListener('click', swallow, { capture: true, once: true });
+    window.setTimeout(() => window.removeEventListener('click', swallow, { capture: true }), 50);
+
+    if (commit && source.kind === 'shelf' && dropTargetIndex !== null) {
+      placeInSlot(dropTargetIndex, source.id);
+    } else {
+      renderPinsMenu();
+    }
+  };
+
+  const onUp = () => finish(true);
+  const onCancel = () => finish(false);
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onCancel);
+}
+
+function renderMainSwatches(): void {
+  mainSwatches.replaceChildren();
+  for (const id of mainSlots) {
+    const spec = orbSpecFor(id);
+    if (!spec) continue;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'swatch';
+    if (isBuiltinTheme(id)) {
+      btn.dataset.builtin = id;
+      btn.setAttribute('aria-label', BUILTIN_LABELS[id]);
+      btn.title = BUILTIN_LABELS[id];
+      btn.addEventListener('click', () => applyTheme(id));
+    } else {
+      const item = spec as CustomTheme;
+      btn.dataset.code = id;
+      btn.setAttribute('aria-label', `Saved custom color ${shortCode(id)}`);
+      btn.title = `${item.metallic ? 'Metallic' : item.stickerCss ? 'Pattern' : 'Custom'} (${shortCode(id)})`;
+      btn.addEventListener('click', () => {
+        applyCustom(item);
+        applyTheme('custom');
+      });
+    }
+    btn.append(ghostOrbSvg(cube.puzzle, spec, cube.renderer.customImageSizes));
+    btn.setAttribute('aria-pressed', 'false');
+    mainSwatches.append(btn);
+  }
+  syncThemeButtons();
+}
+
+function renderPinsMenu(): void {
+  pinHintEl.textContent = selectedSlotIndex !== null
+    ? `Pick a swatch for slot ${selectedSlotIndex + 1}`
+    : selectedShelfId !== null
+      ? 'Click a slot above to pin'
+      : 'Drag to arrange';
+
+  pinSlotsEl.replaceChildren();
+  mainSlots.forEach((id, index) => {
+    const spec = orbSpecFor(id);
+    if (!spec) return;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'pin-slot';
+    btn.draggable = false;
+    btn.dataset.slot = String(index);
+    btn.dataset.id = id;
+    if (selectedSlotIndex === index) btn.dataset.selected = 'true';
+    if (selectedShelfId !== null && selectedSlotIndex === null) btn.dataset.accepting = 'true';
+    btn.setAttribute('aria-label', `Main menu slot ${index + 1}: ${labelForId(id)}`);
+    btn.title = `Slot ${index + 1}: ${labelForId(id)} (drag to rearrange)`;
+    btn.append(ghostOrbSvg(cube.puzzle, spec, cube.renderer.customImageSizes));
+    btn.addEventListener('pointerdown', (e) => startPinDrag(e, { kind: 'slot', index, id }, btn));
+    btn.addEventListener('click', () => {
+      if (selectedShelfId !== null) {
+        const picked = selectedShelfId;
+        clearPinSelection();
+        placeInSlot(index, picked);
+        return;
+      }
+      selectedSlotIndex = selectedSlotIndex === index ? null : index;
+      renderPinsMenu();
+    });
+    btn.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowLeft' && index > 0) {
+        e.preventDefault();
+        reorderMainSlots(index, index - 1);
+        pinSlotsEl.querySelectorAll<HTMLElement>('.pin-slot')[index - 1]?.focus();
+      } else if (e.key === 'ArrowRight' && index < MAX_MAIN_COLORS - 1) {
+        e.preventDefault();
+        reorderMainSlots(index, index + 1);
+        pinSlotsEl.querySelectorAll<HTMLElement>('.pin-slot')[index + 1]?.focus();
+      }
+    });
+    pinSlotsEl.append(btn);
+  });
+
+  pinShelfEl.replaceChildren();
+  const makeShelfButton = (id: string, spec: BuiltinTheme | CustomTheme): HTMLButtonElement => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'shelf-swatch';
+    btn.draggable = false;
+    btn.dataset.id = id;
+    if (selectedShelfId === id) btn.dataset.selected = 'true';
+    const slotIdx = mainSlots.indexOf(id);
+    const label = labelForId(id);
+    btn.setAttribute('aria-label', slotIdx !== -1 ? `${label} (pinned in slot ${slotIdx + 1})` : `${label} (drag or click to pin)`);
+    btn.title = slotIdx !== -1 ? `${label} — Main slot ${slotIdx + 1}` : `${label} — drag onto a slot above`;
+    btn.append(ghostOrbSvg(cube.puzzle, spec, cube.renderer.customImageSizes));
+    if (slotIdx !== -1) {
+      const badge = document.createElement('span');
+      badge.className = 'slot-badge';
+      badge.textContent = String(slotIdx + 1);
+      badge.setAttribute('aria-hidden', 'true');
+      btn.append(badge);
+    }
+    btn.addEventListener('pointerdown', (e) => startPinDrag(e, { kind: 'shelf', id }, btn));
+    btn.addEventListener('click', () => {
+      if (selectedSlotIndex !== null) {
+        const target = selectedSlotIndex;
+        clearPinSelection();
+        placeInSlot(target, id);
+        return;
+      }
+      selectedShelfId = selectedShelfId === id ? null : id;
+      renderPinsMenu();
+    });
+    return btn;
+  };
+
+  for (const name of BUILTIN_THEMES) {
+    pinShelfEl.append(makeShelfButton(name, name));
+  }
+  if (savedColors.length) {
+    const sep = document.createElement('span');
+    sep.className = 'saved-sep';
+    sep.setAttribute('aria-hidden', 'true');
+    pinShelfEl.append(sep);
+    for (const item of savedColors) {
+      pinShelfEl.append(makeShelfButton(item.code, item));
+    }
+  }
+  requestAnimationFrame(() => {
+    syncScrollFade(pinShelfEl);
+    syncPinHint();
+  });
+}
+
+function deleteSavedColor(code: string): boolean {
+  const before = savedColors.length;
+  savedColors = savedColors.filter((c) => c.code !== code);
+  if (savedColors.length === before) return false;
+  const removedSlot = mainSlots.indexOf(code);
+  if (removedSlot !== -1) {
+    const fallback = BUILTIN_THEMES.find((b) => !mainSlots.includes(b)) ?? 'black';
+    const next: MainSlots = [...mainSlots];
+    next[removedSlot] = fallback;
+    mainSlots = normalizeMainSlots(next);
+    persistMainColors();
+  }
+  persistSavedColors();
+  renderSavedColors();
+  return true;
+}
+
+function saveCustomEntry(entry: CustomTheme): string {
+  const code = encodeCustomTheme(entry);
+  if (!savedColors.some((item) => item.code === code)) {
+    savedColors.push({ ...entry, code });
+    persistSavedColors();
+    renderSavedColors();
+    requestAnimationFrame(() => savedList.scrollTo({ left: savedList.scrollWidth, behavior: 'smooth' }));
+  }
+  return code;
+}
+
+function renderSavedColors(): void {
+  // Show ONLY saved custom colors in the customization bar (no built-ins, no stars).
+  savedList.replaceChildren();
+  if (!savedColors.length) {
+    const empty = document.createElement('span');
+    empty.className = 'saved-empty';
+    empty.textContent = 'None yet';
+    savedList.append(empty);
+  } else {
+    for (const item of savedColors) {
+      const chip = document.createElement('div');
+      chip.className = 'saved-chip';
+      chip.dataset.code = item.code;
+
+      const swatch = document.createElement('button');
+      swatch.type = 'button';
+      swatch.className = 'chip-swatch';
+      swatch.append(ghostOrbSvg(cube.puzzle, item, cube.renderer.customImageSizes));
+      swatch.setAttribute('aria-label', `Apply saved color ${shortCode(item.code)}`);
+      swatch.title = `${item.metallic ? 'Metallic' : item.stickerCss ? 'Pattern' : 'Painted'} (${shortCode(item.code)})`;
+      swatch.addEventListener('click', () => {
+        applyCustom(item);
+        if (cube.renderer.theme !== 'custom') applyTheme('custom');
+        else syncSavedActive();
+      });
+
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'chip-del';
+      del.setAttribute('aria-label', `Delete saved color ${item.code}`);
+      del.title = 'Delete saved color';
+      del.append(makeSvg('0 0 16 16', ['M4.5 4.5l7 7', 'M11.5 4.5l-7 7']));
+      del.addEventListener('click', () => { deleteSavedColor(item.code); });
+
+      chip.append(swatch, del);
+      savedList.append(chip);
+    }
+  }
+
+  renderMainSwatches();
+  if (currentView === 'pins') renderPinsMenu();
+  syncSavedActive();
+  requestAnimationFrame(() => syncScrollFade(savedList));
+}
+
+function renderPatternDotSvg(cssPattern: string): SVGSVGElement | null {
+  const res = cssToSvg(cssPattern, {
+    width: STICKER_TEX_SIZE,
+    height: STICKER_TEX_SIZE,
+    idPrefix: 'dot-css',
+    imageSizes: cube.renderer.customImageSizes,
+    quality: 'preview',
+  });
+  const doc = new DOMParser().parseFromString(res.svg, 'image/svg+xml');
+  const root = doc.documentElement;
+  if (root.querySelector('parsererror')) return null;
+  const imported = document.importNode(root, true) as unknown as SVGSVGElement;
+  imported.classList.add('dot-svg');
+  imported.setAttribute('aria-hidden', 'true');
+  imported.removeAttribute('width');
+  imported.removeAttribute('height');
+  return imported;
+}
+
+function syncCustomUI(): void {
+  const effectiveLogo = custom.logoColor ?? autoLogoColor(custom.stickers);
+  stickersDot.removeAttribute('style');
+  stickersDot.style.background = custom.stickers;
+  stickersDot.querySelector('.dot-svg')?.remove();
+  const cssPattern = !custom.metallic ? (custom.stickerCss?.trim() || null) : null;
+  if (cssPattern) {
+    const dotSvg = renderPatternDotSvg(cssPattern);
+    if (dotSvg) stickersDot.prepend(dotSvg);
+  }
+  plasticDot.style.background = custom.plastic;
+  logoDot.style.background = effectiveLogo;
+  customSwatch.style.setProperty('--custom-dot', custom.stickers);
+  stickersLabel.dataset.alt = String(custom.metallic);
+  stickersLabel.querySelector('.swap-a')?.setAttribute('aria-hidden', String(custom.metallic));
+  stickersLabel.querySelector('.swap-b')?.setAttribute('aria-hidden', String(!custom.metallic));
+  bodyPick.disabled = custom.metallic;
+  bodyPick.dataset.disabled = String(custom.metallic);
+  metallicButton.setAttribute('aria-pressed', String(custom.metallic));
+  logoButton.setAttribute('aria-pressed', String(custom.logo));
+  logoPick.disabled = !custom.logo;
+  logoPick.dataset.disabled = String(!custom.logo);
+  logoPick.title = custom.logoColor ? `Logo color (${custom.logoColor})` : 'Choose logo color (auto contrast)';
+  logoAutoButton.hidden = !custom.logo || custom.logoColor === null;
+  syncSavedActive();
+  syncOpenPicker();
+}
+
+function applyCustom(next: Partial<CustomTheme>, { save = true, immediateFavicon = true } = {}): void {
+  custom = {
+    stickers: next.stickers ? next.stickers.toLowerCase() : custom.stickers,
+    plastic: next.plastic ? next.plastic.toLowerCase() : custom.plastic,
+    metallic: next.metallic ?? custom.metallic,
+    logo: next.logo ?? custom.logo,
+    logoColor: 'logoColor' in next
+      ? (next.logoColor ? next.logoColor.toLowerCase() : null)
+      : custom.logoColor,
+    stickerCss: 'stickerCss' in next
+      ? (next.stickerCss?.trim() || null)
+      : (custom.stickerCss ?? null),
+  };
+  cube.setCustomTheme(custom);
+  if (cube.renderer.theme === 'custom') cube.toggleLogo(custom.logo);
+  syncCustomUI();
+  if (save) {
+    try { localStorage.setItem(CUSTOM_THEME_KEY, JSON.stringify(custom)); } catch { /* not remembered */ }
+  }
+  if (cube.renderer.theme === 'custom') refreshFavicon(immediateFavicon);
+}
+
+function applyTheme(name: ThemeName, save = true): void {
+  cube.setTheme(name);
+  cube.toggleLogo(name === 'custom' ? custom.logo : true);
+  if (name === 'custom') syncCustomUI();
+  else {
+    stickersDot.querySelector('.dot-svg')?.remove();
+    syncSavedActive();
+  }
+  refreshFavicon(true);
+  if (save) {
+    try { localStorage.setItem(THEME_KEY, name); } catch { /* not remembered */ }
+  }
+}
+
+// Render saved color list & pinned main-menu swatches before restoring active theme.
+renderSavedColors();
+
+// Check for a shared ?color=<code> link first; otherwise restore saved localStorage state.
+const sharedParam = new URLSearchParams(location.search).get('color');
+const sharedCustom = sharedParam ? decodeCustomTheme(sharedParam) : null;
+if (sharedCustom) {
+  applyCustom(sharedCustom, { save: true });
+  applyTheme('custom', true);
+  // Strip ?color from the URL after importing so future edits survive reloads.
+  try {
+    const clean = new URL(location.href);
+    clean.searchParams.delete('color');
+    history.replaceState(null, '', clean.toString());
+  } catch { /* ignore history restrictions */ }
+} else {
+  applyCustom(custom, { save: false });
+  let initialTheme: ThemeName = cube.renderer.theme;
+  try {
+    const savedTheme = localStorage.getItem(THEME_KEY);
+    if (savedTheme && isTheme(savedTheme)) initialTheme = savedTheme;
+  } catch { /* storage unavailable */ }
+  applyTheme(initialTheme, false);
+}
+
+customSwatch.addEventListener('click', () => {
+  const active = cube.renderer.theme;
+  if (active !== 'custom') applyCustom(BUILTIN_CUSTOM_BASES[active], { save: false });
+  setMenuView('colors');
 });
-setFavicon(cube.puzzle, cube.renderer.theme);
+
+colorsSave.addEventListener('click', () => {
+  if (cube.renderer.theme !== 'custom') return;
+  const code = encodeCustomTheme(custom);
+  if (savedColors.some((item) => item.code === code)) return;
+  saveCustomEntry(custom);
+  say('Custom color saved.');
+});
+
+colorsPins.addEventListener('click', () => setMenuView('pins'));
+pinsBack.addEventListener('click', () => setMenuView('colors'));
+colorsBack.addEventListener('click', () => setMenuView('main'));
+window.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
+  if (currentView === 'pins') {
+    event.preventDefault();
+    setMenuView('colors');
+  } else if (currentView === 'colors') {
+    event.preventDefault();
+    setMenuView('main');
+  }
+});
+
+stickersPick.addEventListener('click', () => toggleColorPicker('stickers'));
+bodyPick.addEventListener('click', () => toggleColorPicker('plastic'));
+
+metallicButton.addEventListener('click', () => {
+  if (cube.renderer.theme !== 'custom') applyTheme('custom');
+  applyCustom({ metallic: !custom.metallic });
+});
+
+logoButton.addEventListener('click', () => {
+  if (cube.renderer.theme !== 'custom') applyTheme('custom');
+  applyCustom({ logo: !custom.logo });
+});
+
+logoPick.addEventListener('click', () => toggleColorPicker('logo'));
+
+logoAutoButton.addEventListener('click', () => {
+  if (cube.renderer.theme !== 'custom') applyTheme('custom');
+  applyCustom({ logoColor: null }, { immediateFavicon: false });
+});
+
+let shareResetTimer: number | undefined;
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.append(area);
+    area.select();
+    const ok = document.execCommand('copy');
+    area.remove();
+    return ok;
+  }
+}
+
+colorsShare.addEventListener('click', () => {
+  const code = encodeCustomTheme(custom);
+  const url = new URL(location.href);
+  url.search = '';
+  url.hash = '';
+  url.searchParams.set('color', code);
+  void copyText(url.toString()).then((copied) => {
+    const label = custom.stickerCss ? 'pattern' : shortCode(code);
+    say(copied ? `Color link copied (${label})` : `Color code: ${shortCode(code)}`);
+    if (copied) {
+      colorsShare.dataset.copied = 'true';
+      clearTimeout(shareResetTimer);
+      shareResetTimer = window.setTimeout(() => delete colorsShare.dataset.copied, 1600);
+    }
+  });
+});
+
+cube.addEventListener('pattern', () => {
+  if (cube.renderer.theme === 'custom') {
+    syncCustomUI();
+    refreshFavicon(true);
+    renderSavedColors();
+  }
+});
+
+// Expose full colour customization to the DevTools console (`cube.color(...)` & `cube.colors`).
+Object.assign(consoleCube, createColorConsole({
+  getTheme: () => cube.renderer.theme,
+  getCustom: () => ({ ...custom }),
+  getCssResult: () => cube.renderer.customCssResult,
+  getImageSizes: () => cube.renderer.customImageSizes,
+  getSaved: () => savedColors,
+  getMainSlots: () => mainSlots,
+  applyTheme,
+  applyCustom,
+  saveCurrent: () => (cube.renderer.theme === 'custom' ? saveCustomEntry(custom) : null),
+  saveCustom: saveCustomEntry,
+  removeSaved: deleteSavedColor,
+  placeInSlot,
+  setMainSlots: (slots) => {
+    mainSlots = normalizeMainSlots(slots);
+    persistMainColors();
+    renderMainSwatches();
+    renderPinsMenu();
+  },
+  reorderMainSlots,
+  setMenuView,
+  copyText,
+}));
 
 // ───── Light and dark ─────
 
@@ -347,7 +1275,9 @@ function currentScheme(): Scheme {
 }
 
 function describeScheme(): void {
-  const label = `Switch to ${currentScheme() === 'dark' ? 'light' : 'dark'} mode`;
+  const scheme = currentScheme();
+  document.documentElement.dataset.resolvedScheme = scheme;
+  const label = `Switch to ${scheme === 'dark' ? 'light' : 'dark'} mode`;
   schemeButton.title = label;
   schemeButton.setAttribute('aria-label', label);
 }

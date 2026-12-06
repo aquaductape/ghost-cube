@@ -12,7 +12,7 @@ import type { Easing, Mat3, Vec2, Vec3 } from './math';
 import { Puzzle } from './puzzle';
 import type { Pair, Piece } from './puzzle';
 import { Renderer } from './renderer';
-import type { Staged, ThemeName } from './renderer';
+import type { CustomTheme, Staged, ThemeName } from './renderer';
 import { BURST, BURST_SECONDS, KICK, KICK_AXIS, OPENING_SECONDS, SNAP, burstAt, kickAt, openingAt } from './opening';
 import { CELEBRATE_ECHOES, CELEBRATE_SECONDS, celebrateAt } from './celebration';
 import { CubeletView, SliceView, inspectCube } from './console';
@@ -283,6 +283,10 @@ export class GhostCube extends EventTarget {
     super();
     if (opening) this.#opening = { start: null };
     this.renderer = new Renderer(svg, this.puzzle);
+    this.renderer.onPatternUpdate = (refreshUi = true) => {
+      this.#dirty = true;
+      if (refreshUi) this.dispatchEvent(new Event('pattern'));
+    };
     this.views = {
       cube: MARKS_IN_FRONT,                                                                      // shell square to you
       mechanism: mat3.mul(THREE_QUARTER, mat3.mul(rotX(90 * DEG), mat3.transpose(this.puzzle.frame))),  // canonical Front (+Y) square to you
@@ -695,6 +699,10 @@ export class GhostCube extends EventTarget {
   }
 
   setTheme(name: ThemeName): void { this.renderer.setTheme(name); this.#dirty = true; }
+  setCustomTheme(custom: Partial<CustomTheme>): void {
+    this.renderer.setCustomTheme(custom);
+    this.#dirty = true;
+  }
   toggleLogo(show?: boolean): boolean {
     this.renderer.showLogos = show ?? !this.renderer.showLogos;
     this.#dirty = true;
@@ -1344,8 +1352,13 @@ export class GhostCube extends EventTarget {
     }
 
     // Nothing to draw yet if the page is hidden or not laid out (no size).
-    if (!this.#dirty || !this.renderer.focal) return;
+    if (!this.renderer.focal) return;
+    if (!this.#dirty) {
+      this.renderer.tickAnimated(now);
+      return;
+    }
     this.#dirty = false;
+    this.renderer.tickAnimated(now);
 
     const tw = this.#active;
     // The layers are drawn split along the axis of whatever is turning them.

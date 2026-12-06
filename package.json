@@ -15,6 +15,8 @@
     "vite": "^8.4.1"
   },
   "dependencies": {
-    "@use-gesture/vanilla": "^10.3.1"
+    "@use-gesture/vanilla": "^10.3.1",
+    "preact": "^11.3.0",
+    "react-colorful": "^5.9.0"
   }
 }

@@ -380,7 +380,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
   });
 
   window.addEventListener('keydown', (event) => {
-    if (event.target instanceof Element && event.target.closest('input, textarea, dialog')) return;
+    if (event.target instanceof Element && event.target.closest('input, textarea, select, dialog, .color-popover')) return;
     const { key } = event;
     if ((event.metaKey || event.ctrlKey) && key.toLowerCase() === 'z') {
       event.preventDefault();

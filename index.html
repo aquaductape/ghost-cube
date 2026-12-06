@@ -42,108 +42,190 @@
     <button id="help" class="round" aria-label="About and controls">?</button>
   </div>
 
-  <nav aria-label="Puzzle controls">
-    <div class="group actions">
-      <button id="shift" class="icon" aria-label="Align layers" title="Align layers (G)">
-        <svg viewBox="0 0 20 20" aria-hidden="true">
-          <g class="outer-layers" fill="currentColor">
-            <rect x="3" y="2.7" width="4.6" height="3.6" rx="1"/>
-            <rect x="9.4" y="2.7" width="7.6" height="3.6" rx="1"/>
-            <rect x="3" y="13.7" width="4.6" height="3.6" rx="1"/>
-            <rect x="9.4" y="13.7" width="7.6" height="3.6" rx="1"/>
-          </g>
-          <g class="mid-layer" fill="currentColor">
-            <rect x="3" y="8.2" width="7.4" height="3.6" rx="1"/>
-            <rect x="12.2" y="8.2" width="4.8" height="3.6" rx="1"/>
-          </g>
-        </svg>
-        <span class="btn-text">Align</span>
-      </button>
-      <button id="shuffle" class="icon" aria-label="Shuffle" title="Shuffle">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M3 17.5h4.2L15.8 6.5h4.7"/>
-          <path d="M17.5 3.5l3.5 3-3.5 3"/>
-          <path d="M3 6.5h4.2L9.5 9.5"/>
-          <path d="M13.5 14.5L15.8 17.5h4.7"/>
-          <path d="M17.5 14.5l3.5 3-3.5 3"/>
-        </svg>
-        <span class="btn-text">Shuffle</span>
-      </button>
-      <button id="undo" class="icon secondary" aria-label="Undo" title="Undo (⌘Z or Ctrl+Z)">
-        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M7.2 4.5L3.8 7.8l3.4 3.3"/>
-          <path d="M4.2 7.8H12a4 4 0 0 1 0 8H8.8"/>
-        </svg>
-      </button>
-      <button id="reset" class="icon secondary" aria-label="Reset" title="Reset">
-        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M3.5 10a6.5 6.5 0 1 0 1.9-4.6L3.5 7.3"/>
-          <path d="M3.5 3.8v3.5H7"/>
-        </svg>
-      </button>
-      <button id="realign" class="icon secondary" aria-label="Realign view" title="Realign view">
-        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M10 3.2V16.8"/>
-          <path d="M3.2 10H16.8"/>
-          <path d="M6.2 13.8L13.8 6.2"/>
-        </svg>
-      </button>
+  <nav aria-label="Puzzle controls" data-view="main">
+    <div class="menu-view menu-main">
+      <div class="group actions">
+        <button id="shift" class="icon" aria-label="Align layers" title="Align layers (G)">
+          <svg viewBox="0 0 20 20" aria-hidden="true">
+            <g class="outer-layers" fill="currentColor">
+              <rect x="3" y="2.7" width="4.6" height="3.6" rx="1"/>
+              <rect x="9.4" y="2.7" width="7.6" height="3.6" rx="1"/>
+              <rect x="3" y="13.7" width="4.6" height="3.6" rx="1"/>
+              <rect x="9.4" y="13.7" width="7.6" height="3.6" rx="1"/>
+            </g>
+            <g class="mid-layer" fill="currentColor">
+              <rect x="3" y="8.2" width="7.4" height="3.6" rx="1"/>
+              <rect x="12.2" y="8.2" width="4.8" height="3.6" rx="1"/>
+            </g>
+          </svg>
+          <span class="btn-text">Align</span>
+        </button>
+        <button id="shuffle" class="icon" aria-label="Shuffle" title="Shuffle">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 17.5h4.2L15.8 6.5h4.7"/>
+            <path d="M17.5 3.5l3.5 3-3.5 3"/>
+            <path d="M3 6.5h4.2L9.5 9.5"/>
+            <path d="M13.5 14.5L15.8 17.5h4.7"/>
+            <path d="M17.5 14.5l3.5 3-3.5 3"/>
+          </svg>
+          <span class="btn-text">Shuffle</span>
+        </button>
+        <button id="undo" class="icon secondary" aria-label="Undo" title="Undo (⌘Z or Ctrl+Z)">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M7.2 4.5L3.8 7.8l3.4 3.3"/>
+            <path d="M4.2 7.8H12a4 4 0 0 1 0 8H8.8"/>
+          </svg>
+        </button>
+        <button id="reset" class="icon secondary" aria-label="Reset" title="Reset">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3.5 10a6.5 6.5 0 1 0 1.9-4.6L3.5 7.3"/>
+            <path d="M3.5 3.8v3.5H7"/>
+          </svg>
+        </button>
+        <button id="realign" class="icon secondary" aria-label="Realign view" title="Realign view">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10 3.2V16.8"/>
+            <path d="M3.2 10H16.8"/>
+            <path d="M6.2 13.8L13.8 6.2"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="group" data-choice="theme" role="group" aria-label="Colors">
+        <span class="label">Colors</span>
+        <span class="main-swatches" id="main-swatches"></span>
+        <button class="swatch custom" value="custom" aria-pressed="false" aria-label="Customize colors" title="Customize colors"></button>
+      </div>
+
+      <div class="group" data-choice="cubelets" role="group" aria-label="Cubelets">
+        <span class="label">Cubelets</span>
+        <button class="icon cubelet" value="center" aria-pressed="false" aria-label="Centers" title="Centers">
+          <svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true">
+            <rect class="dim" x="1.5" y="1.5" width="4.2" height="4.2" rx="1"/>
+            <rect class="dim" x="6.9" y="1.5" width="4.2" height="4.2" rx="1"/>
+            <rect class="dim" x="12.3" y="1.5" width="4.2" height="4.2" rx="1"/>
+            <rect class="dim" x="1.5" y="6.9" width="4.2" height="4.2" rx="1"/>
+            <rect class="lit" x="6.9" y="6.9" width="4.2" height="4.2" rx="1"/>
+            <rect class="dim" x="12.3" y="6.9" width="4.2" height="4.2" rx="1"/>
+            <rect class="dim" x="1.5" y="12.3" width="4.2" height="4.2" rx="1"/>
+            <rect class="dim" x="6.9" y="12.3" width="4.2" height="4.2" rx="1"/>
+            <rect class="dim" x="12.3" y="12.3" width="4.2" height="4.2" rx="1"/>
+          </svg>
+        </button>
+        <button class="icon cubelet" value="edge" aria-pressed="false" aria-label="Edges" title="Edges">
+          <svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true">
+            <rect class="dim" x="1.5" y="1.5" width="4.2" height="4.2" rx="1"/>
+            <rect class="lit" x="6.9" y="1.5" width="4.2" height="4.2" rx="1"/>
+            <rect class="dim" x="12.3" y="1.5" width="4.2" height="4.2" rx="1"/>
+            <rect class="lit" x="1.5" y="6.9" width="4.2" height="4.2" rx="1"/>
+            <rect class="dim" x="6.9" y="6.9" width="4.2" height="4.2" rx="1"/>
+            <rect class="lit" x="12.3" y="6.9" width="4.2" height="4.2" rx="1"/>
+            <rect class="dim" x="1.5" y="12.3" width="4.2" height="4.2" rx="1"/>
+            <rect class="lit" x="6.9" y="12.3" width="4.2" height="4.2" rx="1"/>
+            <rect class="dim" x="12.3" y="12.3" width="4.2" height="4.2" rx="1"/>
+          </svg>
+        </button>
+        <button class="icon cubelet" value="corner" aria-pressed="false" aria-label="Corners" title="Corners">
+          <svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true">
+            <rect class="lit" x="1.5" y="1.5" width="4.2" height="4.2" rx="1"/>
+            <rect class="dim" x="6.9" y="1.5" width="4.2" height="4.2" rx="1"/>
+            <rect class="lit" x="12.3" y="1.5" width="4.2" height="4.2" rx="1"/>
+            <rect class="dim" x="1.5" y="6.9" width="4.2" height="4.2" rx="1"/>
+            <rect class="dim" x="6.9" y="6.9" width="4.2" height="4.2" rx="1"/>
+            <rect class="dim" x="12.3" y="6.9" width="4.2" height="4.2" rx="1"/>
+            <rect class="lit" x="1.5" y="12.3" width="4.2" height="4.2" rx="1"/>
+            <rect class="dim" x="6.9" y="12.3" width="4.2" height="4.2" rx="1"/>
+            <rect class="lit" x="12.3" y="12.3" width="4.2" height="4.2" rx="1"/>
+          </svg>
+        </button>
+      </div>
     </div>
 
-    <div class="group" data-choice="theme" role="group" aria-label="Colors">
-      <span class="label">Colors</span>
-      <button class="swatch" value="black" aria-pressed="false" aria-label="Black" title="Black"></button>
-      <button class="swatch" value="white" aria-pressed="true" aria-label="White" title="White"></button>
-      <button class="swatch" value="silver" aria-pressed="false" aria-label="Silver" title="Silver"></button>
+    <div class="menu-view menu-colors" hidden inert>
+      <div class="saved-bar">
+        <span class="label">Colors</span>
+        <div class="saved-list" id="saved-list" role="group" aria-label="Saved custom colors"></div>
+        <button id="colors-save" class="save-btn" title="Save current custom color">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M8 3.2v9.6M3.2 8h9.6"/>
+          </svg>
+          <span>Save</span>
+        </button>
+        <button id="colors-pins" class="pin-nav-btn" aria-label="Edit pinned main menu colors" title="Choose and arrange the 3 main menu colors">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9.8 2.4l3.8 3.8-1.4 1.4-1.2-.3-2.5 2.5.4 1.9-1.1 1.1-2.3-2.3-3 3-.6-.6 3-3-2.3-2.3 1.1-1.1 1.9.4 2.5-2.5-.3-1.2z"/>
+          </svg>
+          <span>Pinned</span>
+        </button>
+      </div>
+
+      <div class="editor-row">
+        <button id="colors-back" class="icon" aria-label="Back to controls" title="Back (Esc)">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12.5 5L7.5 10l5 5"/>
+          </svg>
+        </button>
+
+        <div class="group color-pickers" role="group" aria-label="Custom cube colors">
+          <button type="button" class="color-pick" id="stickers-pick" aria-haspopup="dialog" aria-expanded="false" title="Choose sticker color">
+            <span class="pick-dot" id="stickers-dot" aria-hidden="true"></span>
+            <span class="pick-label swap-label" id="stickers-label" data-alt="false">
+              <span class="swap-a">Stickers</span>
+              <span class="swap-b" aria-hidden="true">Finish</span>
+            </span>
+          </button>
+          <button type="button" class="color-pick" id="body-pick" aria-haspopup="dialog" aria-expanded="false" title="Choose body plastic color">
+            <span class="pick-dot" id="plastic-dot" aria-hidden="true"></span>
+            <span class="pick-label">Body</span>
+          </button>
+          <button id="custom-metallic" class="pill" aria-pressed="false" title="Toggle mirror-plated metallic finish">Metallic</button>
+        </div>
+
+        <div class="group logo-controls" role="group" aria-label="Logo customization">
+          <button id="custom-logo" class="pill" aria-pressed="true" title="Toggle logos on cube">Logo</button>
+          <button type="button" class="color-pick dot-only" id="logo-pick" aria-haspopup="dialog" aria-expanded="false" aria-label="Choose logo color" title="Choose logo color (auto contrast by default)">
+            <span class="pick-dot" id="logo-dot" aria-hidden="true"></span>
+          </button>
+          <button id="logo-color-auto" class="auto-btn" hidden aria-label="Reset logo color to auto contrast" title="Reset logo color to auto contrast">Auto</button>
+        </div>
+
+        <div class="group share-controls">
+          <button id="colors-share" class="icon" aria-label="Share color code" title="Copy color share link">
+            <svg class="icon-share" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10 12.5V3.5"/>
+              <path d="M6.8 6.7L10 3.5l3.2 3.2"/>
+              <path d="M4.5 11.5v3.2a1.8 1.8 0 0 0 1.8 1.8h7.4a1.8 1.8 0 0 0 1.8-1.8v-3.2"/>
+            </svg>
+            <svg class="icon-check" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4.5 10.5l3.6 3.6 7.4-7.8"/>
+            </svg>
+          </button>
+        </div>
+      </div>
     </div>
 
-    <div class="group" data-choice="cubelets" role="group" aria-label="Cubelets">
-      <span class="label">Cubelets</span>
-      <button class="icon cubelet" value="center" aria-pressed="false" aria-label="Centers" title="Centers">
-        <svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true">
-          <rect class="dim" x="1.5" y="1.5" width="4.2" height="4.2" rx="1"/>
-          <rect class="dim" x="6.9" y="1.5" width="4.2" height="4.2" rx="1"/>
-          <rect class="dim" x="12.3" y="1.5" width="4.2" height="4.2" rx="1"/>
-          <rect class="dim" x="1.5" y="6.9" width="4.2" height="4.2" rx="1"/>
-          <rect class="lit" x="6.9" y="6.9" width="4.2" height="4.2" rx="1"/>
-          <rect class="dim" x="12.3" y="6.9" width="4.2" height="4.2" rx="1"/>
-          <rect class="dim" x="1.5" y="12.3" width="4.2" height="4.2" rx="1"/>
-          <rect class="dim" x="6.9" y="12.3" width="4.2" height="4.2" rx="1"/>
-          <rect class="dim" x="12.3" y="12.3" width="4.2" height="4.2" rx="1"/>
-        </svg>
-      </button>
-      <button class="icon cubelet" value="edge" aria-pressed="false" aria-label="Edges" title="Edges">
-        <svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true">
-          <rect class="dim" x="1.5" y="1.5" width="4.2" height="4.2" rx="1"/>
-          <rect class="lit" x="6.9" y="1.5" width="4.2" height="4.2" rx="1"/>
-          <rect class="dim" x="12.3" y="1.5" width="4.2" height="4.2" rx="1"/>
-          <rect class="lit" x="1.5" y="6.9" width="4.2" height="4.2" rx="1"/>
-          <rect class="dim" x="6.9" y="6.9" width="4.2" height="4.2" rx="1"/>
-          <rect class="lit" x="12.3" y="6.9" width="4.2" height="4.2" rx="1"/>
-          <rect class="dim" x="1.5" y="12.3" width="4.2" height="4.2" rx="1"/>
-          <rect class="lit" x="6.9" y="12.3" width="4.2" height="4.2" rx="1"/>
-          <rect class="dim" x="12.3" y="12.3" width="4.2" height="4.2" rx="1"/>
-        </svg>
-      </button>
-      <button class="icon cubelet" value="corner" aria-pressed="false" aria-label="Corners" title="Corners">
-        <svg viewBox="0 0 18 18" fill="currentColor" aria-hidden="true">
-          <rect class="lit" x="1.5" y="1.5" width="4.2" height="4.2" rx="1"/>
-          <rect class="dim" x="6.9" y="1.5" width="4.2" height="4.2" rx="1"/>
-          <rect class="lit" x="12.3" y="1.5" width="4.2" height="4.2" rx="1"/>
-          <rect class="dim" x="1.5" y="6.9" width="4.2" height="4.2" rx="1"/>
-          <rect class="dim" x="6.9" y="6.9" width="4.2" height="4.2" rx="1"/>
-          <rect class="dim" x="12.3" y="6.9" width="4.2" height="4.2" rx="1"/>
-          <rect class="lit" x="1.5" y="12.3" width="4.2" height="4.2" rx="1"/>
-          <rect class="dim" x="6.9" y="12.3" width="4.2" height="4.2" rx="1"/>
-          <rect class="lit" x="12.3" y="12.3" width="4.2" height="4.2" rx="1"/>
-        </svg>
-      </button>
-    </div>
+    <div class="menu-view menu-pins" hidden inert>
+      <div class="pin-main-row">
+        <button id="pins-back" class="icon" aria-label="Back to color editor" title="Back (Esc)">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12.5 5L7.5 10l5 5"/>
+          </svg>
+        </button>
 
-    <label class="group">
-      <span class="label">Explode</span>
-      <input id="explode" type="range" min="0" max="120" value="0">
-    </label>
+        <div class="pin-mirror" aria-label="Main menu color slots">
+          <span class="label">Colors</span>
+          <div class="pin-slots" id="pin-slots" role="group" aria-label="3 main menu color slots (drag to rearrange)"></div>
+          <span class="swatch custom mirror-wheel" aria-hidden="true"></span>
+        </div>
+
+        <span class="pin-hint" id="pin-hint">Drag to arrange</span>
+      </div>
+
+      <div class="pin-shelf-row">
+        <span class="label">Swatches</span>
+        <div class="pin-shelf" id="pin-shelf" role="group" aria-label="Available swatches to pin"></div>
+      </div>
+    </div>
   </nav>
 
   <!-- What the puzzle says about itself as it opens, written beside it. -->

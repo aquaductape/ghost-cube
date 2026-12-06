@@ -8,10 +8,17 @@
 
 import { AXES, DEG, add, sub, scale, dot, cross, normalize, clamp, mat3 } from './math';
 import type { Mat3, Vec2, Vec3 } from './math';
+import { chromaForLightness, hexToOklch, isDarkHex, oklchCss, oklchToRgb, parseHex } from './color';
+import type { Oklch } from './color';
+import { cssToSvg } from './css-to-svg';
+import type { CssToSvgResult, ImageSize } from './css-to-svg';
 import { GHOST } from './geometry';
 import type { Decal, Face, Tile } from './geometry';
 import type { Piece, Puzzle } from './puzzle';
 import { Covered } from './covered';
+
+export { hexToOklch, isDarkHex, oklchCss, parseHex };
+export type { Oklch };
 
 const SVG = 'http://www.w3.org/2000/svg';
 const CAMERA = 13;                          // eye distance from the centre, in cubies
@@ -42,39 +49,32 @@ interface Plated {
 }
 type Theme = Painted | Plated;
 
-// A colour by its hue, how strong it is and how light, to a tenth of a percent.
-// The same few hundred are asked for hundreds of times a frame, so each is
-// written out once and kept, by its hue and strength and then its lightness.
-const SHADES = new Map<number, string[]>();
-function shade(hue: number, saturation: number, lightness: number): string {
-  const light = clamp(lightness, 0, 100);
-  let made = SHADES.get(hue * 1000 + saturation);
-  if (!made) SHADES.set(hue * 1000 + saturation, made = []);
-  return made[tenths(light)] ??= `hsl(${hue} ${saturation}% ${fixed(light)}%)`;
-}
 const smooth = (from: number, to: number, x: number): number => {
   const t = clamp((x - from) / (to - from), 0, 1);
   return t * t * (3 - 2 * t);
 };
-const rgb = (r: number, g: number, b: number): string => `rgb(${r} ${g} ${b})`;
+const rgb = (r: number, g: number, b: number): string => `rgb(${r}, ${g}, ${b})`;
 
-// A pale sticker: brightest facing the light, with a darker raised edge.
-function paleStickers(hue: number, saturation: number, darkest: number, range: number): Painted['stickers'] {
+// A pale sticker in OKLCH: brightest facing the light, with a darker raised edge.
+function paleStickers(h: number, chroma: number, darkest: number, range: number): Painted['stickers'] {
   const glow = (lit: number) => 0.18 + 0.82 * lit;
   return {
-    top: (lit) => shade(hue, saturation, darkest + range * glow(lit)),
-    edge: (lit) => shade(hue, saturation, darkest + range * glow(lit) * 0.62),
+    top: (lit) => {
+      const g = glow(lit);
+      return oklchCss(darkest + range * g, chroma * (1 - 0.72 * g), h);
+    },
+    edge: (lit) => oklchCss(darkest + range * glow(lit) * 0.62, chroma * 0.92, h),
   };
 }
 
-// Black plastic: its edges catch the light and its grooves fall into shadow.
+// Black plastic in OKLCH: its edges catch the light and its grooves fall into shadow.
 function blackPlastic(darkest: number): Pick<Painted, 'plastic' | 'groove'> {
   return {
     plastic: {
-      top: (lit) => shade(220, 9, darkest + 11 * lit),
-      edge: (lit) => shade(220, 9, darkest + 11 * lit + 13),
+      top: (lit) => oklchCss(darkest + 0.118 * lit, 0.004 + 0.006 * lit, 264.5),
+      edge: (lit) => oklchCss(darkest + 0.128 + 0.118 * lit, 0.011, 264.5),
     },
-    groove: (lit) => shade(220, 9, (darkest + 11 * lit) * 0.35),
+    groove: (lit) => oklchCss((darkest + 0.118 * lit) * 0.62, 0.004, 264.5),
   };
 }
 
@@ -123,21 +123,259 @@ const studio: Surroundings = (right, up, back, into) => {
 };
 
 export const THEMES = {
-  // Black stickers on white plastic. The stylesheet turns the printed marks
-  // white to match.
+  // Black stickers on white plastic (OKLCH). The stylesheet turns the printed
+  // marks white to match.
   black: {
-    stickers: { top: (lit) => shade(220, 8, 8 + 11 * lit), edge: (lit) => shade(220, 8, 20 + 11 * lit) },
+    stickers: {
+      top: (lit) => oklchCss(0.19 + 0.115 * lit, 0.005 + 0.005 * lit, 264.5),
+      edge: (lit) => oklchCss(0.315 + 0.105 * lit, 0.011 + 0.004 * lit, 264.5),
+    },
     // Bright white even in shade, with only soft seams between the pieces.
-    plastic: { top: (lit) => shade(40, 8, 91 + 8 * lit), edge: (lit) => shade(40, 6, 86 + 8 * lit) },
-    groove: (lit) => shade(40, 5, 80 + 8 * lit),
+    plastic: {
+      top: (lit) => oklchCss(0.933 + 0.06 * lit, 0.0035 * (1 - 0.85 * lit), 84.6),
+      edge: (lit) => oklchCss(0.895 + 0.06 * lit, 0.0042 * (1 - 0.6 * lit), 84.6),
+    },
+    groove: (lit) => oklchCss(0.848 + 0.06 * lit, 0.005, 84.6),
   },
-  white: { stickers: paleStickers(40, 12, 66, 32), ...blackPlastic(6) },
+  white: { stickers: paleStickers(84.6, 0.018, 0.748, 0.238), ...blackPlastic(0.167) },
   // Chrome plated all over, with no stickers. Every face and every bevel is
   // a mirror; nothing is outlined, so pieces are told apart by their bevels.
   silver: { mirror: studio },
 } satisfies Record<string, Theme>;
 
-export type ThemeName = keyof typeof THEMES;
+// Heuristic for image URLs that may carry multi-frame animations (GIF, WebP,
+// APNG, AVIF, or extensionless media CDN endpoints). Static SVGs/PNGs/JPEGs
+// return false so they pay zero per-frame invalidation cost.
+function isAnimatedImageUrl(url: string): boolean {
+  if (/^data:image\/(?:gif|webp|apng|avif)\b/i.test(url)) return true;
+  if (/^data:/i.test(url)) return false;
+  const path = url.split(/[?#]/, 1)[0];
+  if (/\.(?:gif|webp|apng|avif)$/i.test(path)) return true;
+  if (/^https?:\/\//i.test(url) && !/\.(?:png|jpe?g|svgz?|bmp|ico)$/i.test(path)) return true;
+  return false;
+}
+
+export const STICKER_TEX_SIZE = 240;
+
+// 2D texture orientation for each of the 6 shell faces (+x, -x, +y, -y, +z, -z),
+// right-handed and upright in the default marks-in-front cube view (+Y = front).
+const SHELL_UV: readonly { across: Vec3; down: Vec3 }[] = [
+  { across: [0, -1, 0], down: [0, 0, 1] },  // 0: +X (Right)
+  { across: [0, 1, 0], down: [0, 0, 1] },   // 1: -X (Left)
+  { across: [1, 0, 0], down: [0, 0, 1] },   // 2: +Y (Front)
+  { across: [-1, 0, 0], down: [0, 0, 1] },  // 3: -Y (Back)
+  { across: [1, 0, 0], down: [0, -1, 0] },  // 4: +Z (Down)
+  { across: [1, 0, 0], down: [0, 1, 0] },   // 5: -Z (Up)
+];
+
+export interface CustomTheme {
+  stickers: string;           // #rrggbb (solid color, or backing under CSS pattern)
+  plastic: string;            // #rrggbb
+  metallic: boolean;
+  logo: boolean;
+  logoColor: string | null;   // null = automatic contrast against stickers
+  stickerCss?: string | null; // optional CSS background/gradient/image translated to SVG
+}
+
+export const DEFAULT_CUSTOM_THEME: CustomTheme = {
+  stickers: '#e5be5c',
+  plastic: '#16181f',
+  metallic: false,
+  logo: true,
+  logoColor: null,
+  stickerCss: null,
+};
+
+// Custom-theme equivalents of each built-in finish, used to seed the color
+// editor from whichever built-in finish was active when entering Customize.
+export const BUILTIN_CUSTOM_BASES: Record<keyof typeof THEMES, CustomTheme> = {
+  black: { stickers: '#1a1c20', plastic: '#f7f6f3', metallic: false, logo: true, logoColor: null, stickerCss: null },
+  white: { stickers: '#e7e4dc', plastic: '#15171c', metallic: false, logo: true, logoColor: null, stickerCss: null },
+  silver: { stickers: '#f4f5f7', plastic: '#15171c', metallic: true, logo: true, logoColor: null, stickerCss: null },
+};
+
+export function autoLogoColor(stickersHex: string): string {
+  return isDarkHex(stickersHex) ? '#ebe9e4' : '#14161b';
+}
+
+function encodeBase64Url(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function decodeBase64Url(encoded: string): string | null {
+  try {
+    const pad = encoded.length % 4 === 0 ? '' : '='.repeat(4 - (encoded.length % 4));
+    const bin = atob(encoded.replace(/-/g, '+').replace(/_/g, '/') + pad);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+// Compact shareable code: "<stickers>-<plastic>[-<logoColor>]-<m|p><1|0>[~<base64url(css)>]"
+// Omits <logoColor> when using automatic contrast and omits ~<css> for solid colours.
+export function encodeCustomTheme(custom: CustomTheme): string {
+  const s = custom.stickers.replace(/^#/, '').toLowerCase();
+  const p = custom.plastic.replace(/^#/, '').toLowerCase();
+  const mode = `${custom.metallic ? 'm' : 'p'}${custom.logo ? '1' : '0'}`;
+  const base = custom.logoColor
+    ? `${s}-${p}-${custom.logoColor.replace(/^#/, '').toLowerCase()}-${mode}`
+    : `${s}-${p}-${mode}`;
+  const css = custom.stickerCss?.trim();
+  return css ? `${base}~${encodeBase64Url(css)}` : base;
+}
+
+export function decodeCustomTheme(code: string): CustomTheme | null {
+  const trimmed = code.trim();
+  const tilde = trimmed.indexOf('~');
+  const basePart = tilde === -1 ? trimmed : trimmed.slice(0, tilde);
+  const cssPart = tilde === -1 ? null : trimmed.slice(tilde + 1);
+  const m = /^([0-9a-f]{6})-([0-9a-f]{6})(?:-([0-9a-f]{6}|auto))?(?:-([mp])([01])?)?$/i.exec(basePart);
+  if (!m) return null;
+  let stickerCss: string | null = null;
+  if (cssPart !== null) {
+    const decoded = decodeBase64Url(cssPart);
+    if (!decoded) return null;
+    stickerCss = decoded;
+  }
+  const stickers = `#${m[1].toLowerCase()}`;
+  const plastic = `#${m[2].toLowerCase()}`;
+  const logoColor = m[3] && m[3].toLowerCase() !== 'auto' ? `#${m[3].toLowerCase()}` : null;
+  const metallic = m[4]?.toLowerCase() === 'm';
+  const logo = m[5] !== '0';
+  return { stickers, plastic, metallic, logo, logoColor, stickerCss };
+}
+
+export type ThemeName = keyof typeof THEMES | 'custom';
+
+function buildCustomTheme(custom: CustomTheme): Theme {
+  if (custom.metallic) {
+    // Pre-bake a 256-step OKLCH metallic reflection LUT so 60fps reflections
+    // stay O(1) while preserving exact perceptual hue and chroma across glints.
+    const base = hexToOklch(custom.stickers);
+    const lut = new Uint8Array(256 * 3);
+    const neutralBlend = 1 - clamp(base.c / 0.055, 0, 1);
+    for (let i = 0; i < 256; i++) {
+      const v = i / 255;
+      const glint = Math.max(0, v - 0.88) * 1.4;
+      const l = clamp(0.05 + v * (0.34 + 0.62 * base.l) + glint, 0, 1);
+      const c = base.c * (0.45 + 0.55 * smooth(0, 0.35, v)) * (1 - 0.72 * smooth(0.82, 1, v));
+      const [r, g, b] = oklchToRgb(l, c, base.h);
+      lut[i * 3] = r;
+      lut[i * 3 + 1] = g;
+      lut[i * 3 + 2] = b;
+    }
+    const mirror: Surroundings = (right, up, back, into) => {
+      studio(right, up, back, into);
+      const r0 = into[0], g0 = into[1], b0 = into[2];
+      const lum = clamp(Math.round(0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0), 0, 255);
+      const idx = lum * 3;
+      if (neutralBlend > 0.01) {
+        // Low-chroma metals (silver, titanium, gunmetal) preserve the studio tent's
+        // subtle warm-ceiling / cool-table reflection tints.
+        const avg = (r0 + g0 + b0) / 3;
+        const tintAmt = neutralBlend * 0.85;
+        into[0] = clamp(lut[idx] + (r0 - avg) * tintAmt, 0, 255);
+        into[1] = clamp(lut[idx + 1] + (g0 - avg) * tintAmt, 0, 255);
+        into[2] = clamp(lut[idx + 2] + (b0 - avg) * tintAmt, 0, 255);
+      } else {
+        into[0] = lut[idx];
+        into[1] = lut[idx + 1];
+        into[2] = lut[idx + 2];
+      }
+    };
+    return { mirror };
+  }
+
+  const s = hexToOklch(custom.stickers);
+  const glow = (lit: number) => 0.18 + 0.82 * lit;
+  let stickers: Painted['stickers'];
+  if (s.l < 0.38) {
+    const low = Math.max(0.08, s.l - 0.05), range = 0.115 + s.l * 0.16;
+    stickers = {
+      top: (lit) => {
+        const l = low + range * lit;
+        return oklchCss(l, chromaForLightness(s, l), s.h);
+      },
+      edge: (lit) => {
+        const l = low + range * lit + 0.11;
+        return oklchCss(l, chromaForLightness(s, l, 0.95), s.h);
+      },
+    };
+  } else {
+    const low = Math.max(0.18, s.l - 0.17), hi = Math.min(0.985, s.l + 0.11), range = hi - low;
+    stickers = {
+      top: (lit) => {
+        const l = low + range * glow(lit);
+        return oklchCss(l, chromaForLightness(s, l), s.h);
+      },
+      edge: (lit) => {
+        const l = low + range * glow(lit) * 0.65;
+        return oklchCss(l, chromaForLightness(s, l, 0.90), s.h);
+      },
+    };
+  }
+
+  const p = hexToOklch(custom.plastic);
+  let plastic: Painted['plastic'];
+  let groove: Shade;
+  if (p.l < 0.42) {
+    const low = Math.max(0.07, p.l - 0.04);
+    plastic = {
+      top: (lit) => {
+        const l = low + 0.12 * lit;
+        return oklchCss(l, chromaForLightness(p, l), p.h);
+      },
+      edge: (lit) => {
+        const l = low + 0.12 * lit + 0.125;
+        return oklchCss(l, chromaForLightness(p, l, 0.95), p.h);
+      },
+    };
+    groove = (lit) => {
+      const l = (low + 0.12 * lit) * 0.56;
+      return oklchCss(l, chromaForLightness(p, l, 0.8), p.h);
+    };
+  } else if (p.l >= 0.82) {
+    const low = Math.min(0.935, p.l - 0.05);
+    plastic = {
+      top: (lit) => {
+        const l = low + 0.062 * lit;
+        return oklchCss(l, chromaForLightness(p, l), p.h);
+      },
+      edge: (lit) => {
+        const l = low - 0.04 + 0.062 * lit;
+        return oklchCss(l, chromaForLightness(p, l, 0.88), p.h);
+      },
+    };
+    groove = (lit) => {
+      const l = low - 0.088 + 0.062 * lit;
+      return oklchCss(l, chromaForLightness(p, l, 0.78), p.h);
+    };
+  } else {
+    const low = Math.max(0.16, p.l - 0.12), hi = Math.min(0.92, p.l + 0.09), range = hi - low;
+    plastic = {
+      top: (lit) => {
+        const l = low + range * lit;
+        return oklchCss(l, chromaForLightness(p, l), p.h);
+      },
+      edge: (lit) => {
+        const l = Math.min(0.95, low + range * lit + 0.065);
+        return oklchCss(l, chromaForLightness(p, l, 0.95), p.h);
+      },
+    };
+    groove = (lit) => {
+      const l = Math.max(0.08, (low + range * lit) * 0.58);
+      return oklchCss(l, chromaForLightness(p, l, 0.84), p.h);
+    };
+  }
+
+  return { stickers, plastic, groove };
+}
 
 // One piece's part in a choreographed scene: how far out it stands along its
 // own direction from the middle of the puzzle, a turn about its own middle,
@@ -172,6 +410,28 @@ type Projector = (v: Vec3) => Vec2;
 
 type TileMode = 'front' | 'back' | 'hidden';
 
+// Piece-local 3D basis mapping a sticker's face onto its solved 240×240 CSS canvas.
+interface StickerFrame {
+  origin: Vec3;
+  across: Vec3;
+  down: Vec3;
+  u0: number;
+  v0: number;
+}
+
+// Clipped SVG texture + 3D lighting overlay lazily attached to a sticker when a
+// CSS pattern is active.
+interface StickerTex {
+  group: SVGGElement;
+  content: SVGGElement;
+  shade: SVGRectElement;
+  clip: SVGClipPathElement;
+  clipPoly: SVGPolygonElement;
+  shown: boolean;
+  shadeFill: string;
+  shadeOp: string;
+}
+
 // The SVG for one raised tile, be it a plastic plate or a sticker.
 interface TileNode {
   under: SVGPolygonElement;   // its edge, seen from behind the face
@@ -190,6 +450,10 @@ interface TileNode {
   // No plated piece is perfectly flat or perfectly seated, so as a mirror each
   // one leans a little its own way, and reflects a slightly different view.
   lean: Vec3;
+  pieceIndex: number;
+  faceIndex: number;
+  frame: StickerFrame | null;      // only outer stickers
+  tex: StickerTex | null;          // created lazily on first CSS pattern render
 }
 
 // Clear die-cut vinyl film behind a mark.
@@ -254,12 +518,6 @@ const MIRROR_LEAN = 0.07;   // how far a mirror-finished face leans off true, in
 const FILLET_STOPS = [0, 0.25, 0.5, 0.78, 1] as const;
 const MIRROR_STOPS = [0, 0.5, 1] as const;
 
-// A coordinate as text, to a tenth of a pixel: what toFixed(1) gives, which is
-// asked for thousands of times a frame and is slow at it. Every coordinate on
-// a screen is one of a few thousand tenths, so their texts are kept:
-// TENTHS[n] is n tenths, and MINUS[n] the same below zero.
-const TENTHS: string[] = [], MINUS: string[] = [];
-
 // How many tenths `x`, which is not negative, comes to: rounded as toFixed(1)
 // rounds, to the nearest, and up from exactly half way.
 function tenths(x: number): number {
@@ -274,18 +532,6 @@ function tenths(x: number): number {
     if ((a - (scaled - rest)) + (b - rest) < 0) return n - 1;
   }
   return n;
-}
-
-function fixed(x: number): string {
-  const below = x < 0;
-  const n = tenths(below ? -x : x);
-  if (!(n < 1 << 16)) return x.toFixed(1);   // further than any screen reaches, or not a number
-  for (let i = TENTHS.length; i <= n; i++) {
-    const text = `${(i - i % 10) / 10}.${i % 10}`;
-    TENTHS.push(text);
-    MINUS.push(`-${text}`);
-  }
-  return below ? MINUS[n] : TENTHS[n];
 }
 
 // The same coordinate written as characters into `bytes` from `at` on. Returns
@@ -476,6 +722,7 @@ export class Renderer {
   zoom = 1;
   focal = 0;   // pixels per unit of slope from the eye; 0 until the page has a size
   showLogos = true;
+  onPatternUpdate: ((refreshUi?: boolean) => void) | null = null;
 
   readonly #svg: SVGSVGElement;
   readonly #puzzle: Puzzle;
@@ -486,6 +733,24 @@ export class Renderer {
   readonly #root = el('g', { class: 'pieces' });
   readonly #nodes: PieceNode[];
   #theme: ThemeName = 'white';
+  #custom: CustomTheme = { ...DEFAULT_CUSTOM_THEME };
+  #customBuilt: Theme = buildCustomTheme(DEFAULT_CUSTOM_THEME);
+  #customKey = encodeCustomTheme(DEFAULT_CUSTOM_THEME);
+  #cssNodes: Element[] = [];
+  #cssAnimPatterns: SVGPatternElement[] = [];
+  #cssAnimDrivers: HTMLImageElement[] = [];
+  #cssHasAnimatedImage = false;
+  #cssLastAnimTick = 0;
+  #cssAnimParity = false;
+  #cssBakeId = 0;
+  #cssBakedUrl: string | null = null;
+  #cssCompiledCss: string | null = null;
+  #cssResult: CssToSvgResult | null = null;
+  #cssPatternActive = false;
+  #cssRevision = 0;
+  readonly #imageSizes: Record<string, ImageSize> = {};
+  readonly #imageLoading = new Set<string>();
+  readonly #imageFailed = new Set<string>();
   #order: number[] = [];
   #size = 0;
   // Deduplicated vertices of each piece, for fast shadow and silhouette bounds.
@@ -523,6 +788,7 @@ export class Renderer {
   #ink = new Uint8Array(1 << 16);
   #inked = 0;
   readonly #pens: SVGPolygonElement[] = [];
+  readonly #mirrors: (SVGPolygonElement | null)[] = [];
   #marks = new Int32Array(1 << 10);
   #penned = 0;
   #first = true;
@@ -579,19 +845,42 @@ export class Renderer {
     this.#nodes = puzzle.pieces.map((piece, p) => {
       const group = el('g', { class: `piece ${piece.type}` });
       const part = (name: string, f: number) => el('polygon', { class: name, 'data-p': p, 'data-f': f });
-      const tile = (name: string, f: number): TileNode => {
-        const { verts, normal } = piece.faces[f];
+      const theta = piece.home[1] ? puzzle.ghost : 0;
+      const toShell = mat3.mul(puzzle.frame, mat3.rotation([0, 1, 0], theta));
+      const toLocal = mat3.transpose(toShell);
+      const tile = (name: string, f: number, withFrame: boolean): TileNode => {
+        const face = piece.faces[f];
+        const { verts, normal } = face;
         const along = normalize(sub(verts[1], verts[0])), across = cross(normal, along);
         const turn = ((p * 7 + f * 13) % 17) / 17 * Math.PI * 2;
         const lean = scale(add(scale(along, Math.cos(turn)), scale(across, Math.sin(turn))), MIRROR_LEAN);
-        return { under: part('rim', f), side: part('rim', f), top: part(name, f), mode: '', fill: '', sideRim: '', underRim: '', across: null, reflection: null, lean };
+        let frame: StickerFrame | null = null;
+        if (withFrame && face.shell >= 0 && face.sticker) {
+          const topVerts = face.sticker.top;
+          const origin = scale(topVerts.reduce(add), 1 / topVerts.length);
+          const originShell = mat3.apply(toShell, origin);
+          const uv = SHELL_UV[face.shell];
+          const span = GHOST.half * 2;
+          frame = {
+            origin,
+            across: mat3.apply(toLocal, uv.across),
+            down: mat3.apply(toLocal, uv.down),
+            u0: ((dot(originShell, uv.across) + GHOST.half) / span) * STICKER_TEX_SIZE,
+            v0: ((dot(originShell, uv.down) + GHOST.half) / span) * STICKER_TEX_SIZE,
+          };
+        }
+        return {
+          under: part('rim', f), side: part('rim', f), top: part(name, f),
+          mode: '', fill: '', sideRim: '', underRim: '', across: null, reflection: null, lean,
+          pieceIndex: p, faceIndex: f, frame, tex: null,
+        };
       };
       const faces = piece.faces.map((face, f): FaceNode => ({
         body: part('body', f),
         shown: true,
         fill: '',
-        plate: face.plate && tile('plate', f),
-        sticker: face.sticker && tile('sticker', f),
+        plate: face.plate && tile('plate', f, false),
+        sticker: face.sticker && tile('sticker', f, true),
         bevels: (face.bevelled?.bevels ?? []).map(({ cut }): BevelNode => {
           // Across a fillet the surface turns from the face's own way to 45° off
           // it on a shell edge, where the next face carries on to 90°, or to 82°
@@ -624,13 +913,34 @@ export class Renderer {
   }
 
   get theme(): ThemeName { return this.#theme; }
+  get customTheme(): CustomTheme { return { ...this.#custom }; }
+  get customCssResult(): CssToSvgResult | null { return this.#hasActiveCssPattern ? this.#cssResult : null; }
+  get customCssSvg(): string | null { return this.#hasActiveCssPattern ? (this.#cssResult?.svg ?? null) : null; }
+  get customImageSizes(): Readonly<Record<string, ImageSize>> { return this.#imageSizes; }
+  get hasAnimatedTexture(): boolean { return this.#hasActiveCssPattern && this.#cssHasAnimatedImage; }
+  get isPlated(): boolean { return this.#theme === 'silver' || (this.#theme === 'custom' && this.#custom.metallic); }
+  get isDarkSurface(): boolean {
+    return this.#theme === 'black' || (this.#theme === 'custom' && isDarkHex(this.#custom.stickers));
+  }
+  get #hasActiveCssPattern(): boolean {
+    return this.#theme === 'custom' && !this.#custom.metallic && this.#cssPatternActive;
+  }
   // How many pixels a cubie is across, at the middle of the picture.
   get unit(): number { return this.focal / CAMERA; }
 
-  // The finish is also written on the <svg>, for the stylesheet to key off.
-  setTheme(name: ThemeName): void {
-    this.#theme = name;
-    this.#svg.dataset.theme = name;
+  #syncSurface(): void {
+    this.#svg.dataset.theme = this.#theme;
+    this.#svg.dataset.surface = this.isDarkSurface ? 'dark' : 'light';
+    if (this.#theme === 'custom' && this.#custom.logoColor) {
+      this.#svg.dataset.logoCustom = 'true';
+      this.#svg.style.setProperty('--custom-decal', this.#custom.logoColor);
+    } else {
+      delete this.#svg.dataset.logoCustom;
+      this.#svg.style.removeProperty('--custom-decal');
+    }
+  }
+
+  #hideBevels(): void {
     // Bevels belong to plated finishes, which show the ones they need.
     for (const { faces } of this.#nodes) {
       for (const node of faces) {
@@ -639,6 +949,294 @@ export class Renderer {
           show(bevel.polygon, false);
         }
       }
+    }
+  }
+
+  #destroyTextures(): void {
+    for (const { faces } of this.#nodes) {
+      for (const node of faces) {
+        const tex = node.sticker?.tex;
+        if (!tex) continue;
+        tex.group.remove();
+        tex.clip.remove();
+        node.sticker!.tex = null;
+      }
+    }
+  }
+
+  #clearAnimDrivers(): void {
+    for (const img of this.#cssAnimDrivers) img.remove();
+    this.#cssAnimDrivers = [];
+  }
+
+  #syncAnimDrivers(): void {
+    this.#clearAnimDrivers();
+    if (!this.#hasActiveCssPattern || !this.#cssHasAnimatedImage || !this.#cssResult) return;
+    if (typeof document === 'undefined' || !document.body) return;
+    // Browsers pause animated GIF/WebP decoders when referenced only inside
+    // SVG <defs>/<pattern>. Keeping a near-invisible 2×2 <img> in the viewport
+    // drives the shared BitmapImage frame clock natively without visual impact.
+    for (const url of this.#cssResult.imageUrls) {
+      if (!isAnimatedImageUrl(url)) continue;
+      const img = document.createElement('img');
+      img.src = url;
+      img.alt = '';
+      img.setAttribute('aria-hidden', 'true');
+      img.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.002;pointer-events:none;z-index:-1;';
+      document.body.append(img);
+      this.#cssAnimDrivers.push(img);
+    }
+  }
+
+  #clearCssNodes(): void {
+    this.#cssBakeId++;
+    if (this.#cssBakedUrl) {
+      URL.revokeObjectURL(this.#cssBakedUrl);
+      this.#cssBakedUrl = null;
+    }
+    for (const node of this.#cssNodes) node.remove();
+    this.#cssNodes = [];
+    this.#cssAnimPatterns = [];
+    this.#cssHasAnimatedImage = false;
+    this.#clearAnimDrivers();
+    this.#cssCompiledCss = null;
+    this.#cssResult = null;
+    this.#cssPatternActive = false;
+  }
+
+  // Flush SVG <pattern> / <use> paint caches while an animated GIF/WebP texture
+  // is active so frames advance continuously even when the cube is stationary.
+  tickAnimated(now: number): void {
+    if (!this.hasAnimatedTexture) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (now - this.#cssLastAnimTick < 32) return;
+    this.#cssLastAnimTick = now;
+    this.#cssAnimParity = !this.#cssAnimParity;
+    const tx = this.#cssAnimParity ? 'translate(0 0.0001)' : 'translate(0 0)';
+    for (const pat of this.#cssAnimPatterns) {
+      pat.setAttribute('patternTransform', tx);
+    }
+    // Also nudge visible sticker wrappers when untiled <image> (no <pattern>) is used.
+    if (!this.#cssAnimPatterns.length) {
+      const op = this.#cssAnimParity ? '0.9999' : '1';
+      for (const { faces } of this.#nodes) {
+        for (const node of faces) {
+          if (node.sticker?.tex?.shown) {
+            node.sticker.tex.group.setAttribute('opacity', op);
+          }
+        }
+      }
+    }
+  }
+
+  // Mount parsed SVG nodes into `#gradients` as `#cube-css-art`.
+  #mountSvgMarkup(svgMarkup: string): { imported: Element[]; animPatterns: SVGPatternElement[] } | null {
+    const doc = new DOMParser().parseFromString(svgMarkup, 'image/svg+xml');
+    const root = doc.documentElement;
+    if (root.querySelector('parsererror')) return null;
+
+    const imported: Element[] = [];
+    const animPatterns: SVGPatternElement[] = [];
+    for (const child of [...root.children]) {
+      if (child.localName === 'defs') {
+        for (const defChild of [...child.children]) {
+          const node = document.importNode(defChild, true);
+          this.#gradients.append(node);
+          imported.push(node);
+          if (node.localName === 'pattern' && node.querySelector('image')) {
+            animPatterns.push(node as unknown as SVGPatternElement);
+          }
+        }
+      } else {
+        const art = document.importNode(child, true);
+        art.setAttribute('id', 'cube-css-art');
+        this.#gradients.append(art);
+        imported.push(art);
+      }
+    }
+    return { imported, animPatterns };
+  }
+
+  // Bake heavy pure-vector SVG artwork (e.g. smooth conic gradients with hundreds
+  // of wedges) once to a 2x Retina 512×512 PNG texture so all 54 stickers share
+  // a single GPU-accelerated <image> instead of cloning thousands of shadow DOM nodes.
+  #bakeHeavySvg(fullSvg: string, bakeId: number): void {
+    if (typeof URL === 'undefined' || typeof Blob === 'undefined' || typeof document === 'undefined') return;
+    const svgBlobUrl = URL.createObjectURL(new Blob([fullSvg], { type: 'image/svg+xml;charset=utf-8' }));
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(svgBlobUrl);
+      if (bakeId !== this.#cssBakeId || !this.#hasActiveCssPattern) return;
+      const dim = 512;
+      const canvas = document.createElement('canvas');
+      canvas.width = dim;
+      canvas.height = dim;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(img, 0, 0, dim, dim);
+      canvas.toBlob((blob) => {
+        if (!blob || bakeId !== this.#cssBakeId || !this.#hasActiveCssPattern) return;
+        const pngUrl = URL.createObjectURL(blob);
+        if (this.#cssBakedUrl) URL.revokeObjectURL(this.#cssBakedUrl);
+        this.#cssBakedUrl = pngUrl;
+        for (const node of this.#cssNodes) node.remove();
+        const art = el('g', { id: 'cube-css-art' });
+        art.append(el('image', {
+          href: pngUrl,
+          width: STICKER_TEX_SIZE,
+          height: STICKER_TEX_SIZE,
+          preserveAspectRatio: 'none',
+        }));
+        this.#gradients.append(art);
+        this.#cssNodes = [art];
+        this.#cssAnimPatterns = [];
+        this.#cssRevision++;
+        this.#drawn.fill(null);
+        this.onPatternUpdate?.(false);
+      }, 'image/png');
+    };
+    img.onerror = () => { URL.revokeObjectURL(svgBlobUrl); };
+    img.src = svgBlobUrl;
+  }
+
+  #compileCssPattern(cssText: string, force = false): void {
+    const trimmed = cssText.trim();
+    if (!trimmed) {
+      this.#clearCssNodes();
+      this.#destroyTextures();
+      return;
+    }
+    if (!force && trimmed === this.#cssCompiledCss && this.#cssPatternActive) return;
+
+    const result = cssToSvg(trimmed, {
+      width: STICKER_TEX_SIZE,
+      height: STICKER_TEX_SIZE,
+      idPrefix: 'cube-css',
+      imageSizes: this.#imageSizes,
+    });
+    this.#clearCssNodes();
+    this.#cssCompiledCss = trimmed;
+    this.#cssResult = result;
+
+    if (result.layers.length === 0 && !result.backgroundColor) {
+      this.#destroyTextures();
+      return;
+    }
+
+    // Count vector primitives; heavy pure-vector SVGs (e.g. smooth conic gradients)
+    // mount a lightweight preview immediately and swap to a baked 512×512 PNG texture.
+    const shapeMatches = result.svg.match(/<(?:polygon|path|circle|ellipse|rect|polyline|line)\b/gi);
+    const heavyVector = (shapeMatches?.length ?? 0) > 40 && result.imageUrls.length === 0;
+    const immediateSvg = heavyVector
+      ? cssToSvg(trimmed, {
+        width: STICKER_TEX_SIZE,
+        height: STICKER_TEX_SIZE,
+        idPrefix: 'cube-css',
+        imageSizes: this.#imageSizes,
+        quality: 'preview',
+      }).svg
+      : result.svg;
+
+    const mounted = this.#mountSvgMarkup(immediateSvg);
+    if (!mounted) {
+      this.#destroyTextures();
+      return;
+    }
+    this.#cssNodes = mounted.imported;
+    this.#cssAnimPatterns = mounted.animPatterns;
+    this.#cssHasAnimatedImage = result.imageUrls.some(isAnimatedImageUrl);
+    this.#cssPatternActive = mounted.imported.length > 0;
+    this.#syncAnimDrivers();
+    this.#cssRevision++;
+    this.#drawn.fill(null);
+
+    if (heavyVector) {
+      this.#bakeHeavySvg(result.svg, this.#cssBakeId);
+    }
+
+    // Probe any referenced url(...) images for their intrinsic pixel dimensions.
+    for (const url of result.imageUrls) {
+      if (url in this.#imageSizes || this.#imageLoading.has(url) || this.#imageFailed.has(url)) continue;
+      this.#imageLoading.add(url);
+      const img = new Image();
+      img.onload = () => {
+        this.#imageLoading.delete(url);
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+          this.#imageSizes[url] = { width: img.naturalWidth, height: img.naturalHeight };
+        }
+        if (this.#custom.stickerCss?.trim() === trimmed && this.#theme === 'custom' && !this.#custom.metallic) {
+          this.#compileCssPattern(trimmed, true);
+          this.onPatternUpdate?.(true);
+        }
+      };
+      img.onerror = () => {
+        this.#imageLoading.delete(url);
+        this.#imageFailed.add(url);
+        console.warn(`[Ghost Cube] Background image failed to load: ${url}`);
+      };
+      img.src = url;
+    }
+  }
+
+  #syncCssPattern(): void {
+    const css = this.#custom.stickerCss?.trim() ?? '';
+    if (this.#theme === 'custom' && !this.#custom.metallic && css) {
+      this.#compileCssPattern(css);
+      this.#syncAnimDrivers();
+    } else {
+      // Tear down all texture <use>/<clipPath> and <defs> nodes completely so
+      // built-in and solid finishes run with zero leftover SVG/Shadow DOM overhead.
+      this.#destroyTextures();
+      this.#clearCssNodes();
+    }
+  }
+
+  #createStickerTex(node: TileNode): StickerTex {
+    const clipId = `st-clip-${node.pieceIndex}-${node.faceIndex}`;
+    const clip = el('clipPath', { id: clipId });
+    const clipPoly = el('polygon');
+    clip.append(clipPoly);
+    this.#gradients.append(clip);
+
+    const group = el('g', { class: 'sticker-tex', 'clip-path': `url(#${clipId})` });
+    const content = el('g');
+    const use = el('use', { href: '#cube-css-art' });
+    const shade = el('rect', {
+      x: -24, y: -24,
+      width: STICKER_TEX_SIZE + 48,
+      height: STICKER_TEX_SIZE + 48,
+      fill: '#000',
+      'fill-opacity': '0',
+    });
+    content.append(use, shade);
+    group.append(content);
+    node.top.after(group);
+    return { group, content, shade, clip, clipPoly, shown: true, shadeFill: '#000', shadeOp: '0' };
+  }
+
+  // The finish is also written on the <svg>, for the stylesheet to key off.
+  setTheme(name: ThemeName): void {
+    this.#theme = name;
+    this.#syncSurface();
+    this.#hideBevels();
+    this.#syncCssPattern();
+  }
+
+  setCustomTheme(next: Partial<CustomTheme>): void {
+    const merged: CustomTheme = { ...this.#custom, ...next };
+    const key = encodeCustomTheme(merged);
+    if (key === this.#customKey) return;
+    const metallicChanged = merged.metallic !== this.#custom.metallic;
+    const paintChanged = merged.stickers !== this.#custom.stickers
+      || merged.plastic !== this.#custom.plastic
+      || metallicChanged;
+    this.#custom = merged;
+    this.#customKey = key;
+    if (paintChanged) this.#customBuilt = buildCustomTheme(merged);
+    if (this.#theme === 'custom') {
+      this.#syncSurface();
+      if (metallicChanged) this.#hideBevels();
+      this.#syncCssPattern();
     }
   }
 
@@ -686,14 +1284,14 @@ export class Renderer {
     let solidSum = 0;
     let minH = Infinity;
 
-    const theme: Theme = THEMES[this.#theme];
+    const theme: Theme = this.#theme === 'custom' ? this.#customBuilt : THEMES[this.#theme];
     // Sitting together as they do in the mechanism, the pieces hide most of
     // each other's inner faces, and a painted finish leaves those out. A
     // plated one cannot: its pieces are not outlined, and it is the edges of
     // their inner faces that close the hairline seams between them.
     const covered = 'mirror' in theme || staged || offset || explode ? null : this.#covered.find(axis, angles, eye);
     this.#inked = this.#penned = 0;
-    const drawnWith = `${this.#theme} ${this.focal} ${this.showLogos}`;
+    const drawnWith = `${this.#theme} ${this.#theme === 'custom' ? `${this.#customKey} ${this.#cssRevision}` : ''} ${this.focal} ${this.showLogos}`;
     if (drawnWith !== this.#drawnWith) {
       this.#drawnWith = drawnWith;
       this.#drawn.fill(null);
@@ -913,6 +1511,11 @@ export class Renderer {
       node.side.style.display = mode === 'front' && !flat ? '' : 'none';
       node.under.style.display = mode === 'back' ? '' : 'none';
     }
+    const useTex = mode === 'front' && !flat && node.frame !== null && this.#hasActiveCssPattern;
+    if (!useTex && node.tex?.shown) {
+      node.tex.shown = false;
+      show(node.tex.group, false);
+    }
     if (mode === 'hidden') return mode;
 
     const m0 = world[0], m1 = world[1], m2 = world[2];
@@ -923,7 +1526,15 @@ export class Renderer {
 
     // Its top: where its corners land, and its outline if it is in view.
     const { top, base } = tile;
-    if (mode === 'front') this.#outline(node.top, top.length);
+    let tex: StickerTex | null = null;
+    if (useTex) {
+      tex = node.tex ??= this.#createStickerTex(node);
+      if (!tex.shown) {
+        tex.shown = true;
+        show(tex.group, true);
+      }
+    }
+    if (mode === 'front') this.#outline(node.top, top.length, tex?.clipPoly ?? null);
     for (let i = 0, j = 0; i < top.length; i++, j += 2) {
       const v = top[i];
       const s = focal / (CAMERA - (m6 * v[0] + m7 * v[1] + m8 * v[2] + sz));
@@ -936,6 +1547,55 @@ export class Renderer {
       if (fill !== node.fill) {
         node.fill = fill;
         node.top.setAttribute('fill', fill);
+      }
+      if (tex && node.frame) {
+        // Project the sticker's local UV tangent frame into screen space and apply
+        // subtle 3D Lambertian shading over the clipped CSS->SVG artwork.
+        const { origin, across, down, u0, v0 } = node.frame;
+        const step = 0.25;
+        const pxPerStep = (step / (GHOST.half * 2)) * STICKER_TEX_SIZE;
+        const ox = origin[0], oy = origin[1], oz = origin[2];
+        const os = focal / (CAMERA - (m6 * ox + m7 * oy + m8 * oz + sz));
+        const opx = (m0 * ox + m1 * oy + m2 * oz + sx) * os;
+        const opy = -(m3 * ox + m4 * oy + m5 * oz + sy) * os;
+
+        const ax3 = ox + across[0] * step, ay3 = oy + across[1] * step, az3 = oz + across[2] * step;
+        const as = focal / (CAMERA - (m6 * ax3 + m7 * ay3 + m8 * az3 + sz));
+        const apx = (m0 * ax3 + m1 * ay3 + m2 * az3 + sx) * as;
+        const apy = -(m3 * ax3 + m4 * ay3 + m5 * az3 + sy) * as;
+
+        const dx3 = ox + down[0] * step, dy3 = oy + down[1] * step, dz3 = oz + down[2] * step;
+        const ds = focal / (CAMERA - (m6 * dx3 + m7 * dy3 + m8 * dz3 + sz));
+        const dpx = (m0 * dx3 + m1 * dy3 + m2 * dz3 + sx) * ds;
+        const dpy = -(m3 * dx3 + m4 * dy3 + m5 * dz3 + sy) * ds;
+
+        const a = (apx - opx) / pxPerStep;
+        const b = (apy - opy) / pxPerStep;
+        const c = (dpx - opx) / pxPerStep;
+        const d = (dpy - opy) / pxPerStep;
+        const e = opx - u0 * a - v0 * c;
+        const f = opy - u0 * b - v0 * d;
+        tex.content.setAttribute(
+          'transform',
+          `matrix(${a.toFixed(4)} ${b.toFixed(4)} ${c.toFixed(4)} ${d.toFixed(4)} ${e.toFixed(2)} ${f.toFixed(2)})`,
+        );
+
+        let shadeFill = '#000';
+        let shadeAlpha = 0;
+        if (lit < 0.72) shadeAlpha = ((0.72 - lit) / 0.72) * 0.34;
+        else if (lit > 0.78) {
+          shadeFill = '#fff';
+          shadeAlpha = ((lit - 0.78) / 0.22) * 0.09;
+        }
+        const shadeOp = shadeAlpha < 0.005 ? '0' : shadeAlpha.toFixed(3);
+        if (shadeFill !== tex.shadeFill) {
+          tex.shadeFill = shadeFill;
+          tex.shade.setAttribute('fill', shadeFill);
+        }
+        if (shadeOp !== tex.shadeOp) {
+          tex.shadeOp = shadeOp;
+          tex.shade.setAttribute('fill-opacity', shadeOp);
+        }
       }
     }
     if (flat) return mode;
@@ -1006,7 +1666,7 @@ export class Renderer {
 
   // Begin the outline of `polygon`, which has at most `corners` corners.
   // Each call to #point after it gives the next of them.
-  #outline(polygon: SVGPolygonElement, corners: number): void {
+  #outline(polygon: SVGPolygonElement, corners: number, mirror: SVGPolygonElement | null = null): void {
     if (this.#inked + corners * ROOM > this.#ink.length) {
       const more = new Uint8Array((this.#inked + corners * ROOM) * 2);
       more.set(this.#ink);
@@ -1018,6 +1678,7 @@ export class Renderer {
       this.#marks = more;
     }
     this.#pens[this.#penned] = polygon;
+    this.#mirrors[this.#penned] = mirror;
     this.#marks[this.#penned++] = this.#inked;
     this.#first = true;
   }
@@ -1037,9 +1698,12 @@ export class Renderer {
     const count = this.#penned;
     if (!count) return;
     const text = TEXT.decode(this.#ink.subarray(0, this.#inked));
-    const pens = this.#pens, marks = this.#marks;
+    const pens = this.#pens, mirrors = this.#mirrors, marks = this.#marks;
     for (let i = 0; i < count; i++) {
-      pens[i].setAttribute('points', text.substring(marks[i], i + 1 < count ? marks[i + 1] : this.#inked));
+      const pts = text.substring(marks[i], i + 1 < count ? marks[i + 1] : this.#inked);
+      pens[i].setAttribute('points', pts);
+      const mirror = mirrors[i];
+      if (mirror) mirror.setAttribute('points', pts);
     }
     this.#inked = this.#penned = 0;
   }
@@ -1338,6 +2002,10 @@ export class Renderer {
       node.mode = 'hidden';
       node.top.style.display = node.side.style.display = node.under.style.display = 'none';
     }
+    if (node.tex?.shown) {
+      node.tex.shown = false;
+      show(node.tex.group, false);
+    }
     return 'hidden';
   }
 
@@ -1366,7 +2034,7 @@ export class Renderer {
     node.film.sheen.setAttribute('y1', (dy * r).toFixed(1));
     node.film.sheen.setAttribute('x2', (-dx * r).toFixed(1));
     node.film.sheen.setAttribute('y2', (-dy * r).toFixed(1));
-    const dark = this.#theme === 'black';
+    const dark = this.isDarkSurface;
     node.film.sheen.children[0].setAttribute('stop-opacity', (dark ? 0.008 + 0.016 * lit : 0.03 + 0.05 * lit).toFixed(3));
     node.film.sheen.children[1].setAttribute('stop-opacity', dark ? '0.004' : '0.015');
     node.film.sheen.children[2].setAttribute('stop-opacity', dark ? '0.006' : '0.025');
