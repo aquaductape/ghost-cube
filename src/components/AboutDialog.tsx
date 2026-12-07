@@ -41,7 +41,7 @@ export const AboutDialog: VoidComponent<AboutDialogProps> = (props) => {
       onClick={(event) => {
         if (event.target === dialogEl) props.onClose();
       }}
-      class="m-auto w-[min(34rem,calc(100vw-32px))] px-[26px] py-[24px] border-0 rounded-[16px] bg-raised text-ink shadow-[0_30px_80px_rgb(0_0_0/0.3)] backdrop:bg-[var(--backdrop)] backdrop:backdrop-blur-[3px]"
+      class="m-auto w-[min(34rem,calc(100vw-32px))] px-[26px] py-[24px] border-0 rounded-[16px] bg-raised text-ink shadow-[0_30px_80px_rgb(0_0_0/0.3)]"
     >
       <form method="dialog">
         {/* First in the dialog, and focused when it opens, so that a dialog
