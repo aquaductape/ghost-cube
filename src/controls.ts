@@ -338,7 +338,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       } else if (press.mode === 'twist') {
         cube.moveDrag(movement);
       } else if (press.mode === 'orbit') {
-        steady(delta[0], delta[1]);
+        orbit(delta[0], delta[1]);
       }
     },
 
@@ -370,7 +370,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       if (was.zooming && was.scale > 0 && scale > 0) cube.zoomBy(scale / was.scale);
       if (type !== 'wheel') {
         if (was.twisting) cube.turnView((angle - was.angle) * Math.PI / 180);
-        steady(middle[0] - was.middle[0], middle[1] - was.middle[1]);
+        orbit(middle[0] - was.middle[0], middle[1] - was.middle[1]);
       }
       // The finger left down, if it is the first one, spins the puzzle from
       // where it is now, and the drag ends when that one lifts too.
@@ -435,6 +435,21 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     eventOptions: { passive: false },
     drag: { pointer: { touch: true, capture: false, keys: false, buttons: [1, WHEEL_BUTTONS] } },
     pinch: { pointer: { touch: true }, modifierKey: ['ctrlKey', 'metaKey'], scaleBounds: { min: 1e-3, max: 1e3 } },
+  });
+
+  // Clear transient gesture state if the tab loses focus mid-drag or mid-glide.
+  const clearTransient = () => {
+    if (press?.mode === 'twist') cube.endDrag();
+    if (press?.background && press.mode === 'orbit' && settings.orbitMode === 'reset') cube.resetSpinUp();
+    if (press) release();
+    if (spinning && settings.orbitMode === 'reset') cube.resetSpinUp();
+    spinning = false;
+    gliding = false;
+    trail = [];
+  };
+  window.addEventListener('blur', clearTransient);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') clearTransient();
   });
 
   // Elsewhere than a Mac, pressing the wheel begins the browser's own scrolling.

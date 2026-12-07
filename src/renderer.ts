@@ -1528,7 +1528,7 @@ export class Renderer {
     }
 
     let canBleed = false;
-    const layersRepeatable = result !== null && result.layers.every((layer) => {
+    const layersCanBleed = result !== null && result.layers.every((layer) => {
       if (layer.kind === 'svg') return false;
       if (layer.kind === 'image') {
         // Only genuinely tiled images repeat past the face; single cover/contain/full-face
@@ -1538,9 +1538,12 @@ export class Renderer {
           && (layer.tileWidth < STICKER_TEX_SIZE - 0.5 || layer.tileHeight < STICKER_TEX_SIZE - 0.5);
       }
       if (layer.tiled) return layer.repeat === 'repeat';
-      return layer.kind === 'repeating-linear' || layer.kind === 'repeating-radial';
+      return layer.kind === 'linear'
+        || layer.kind === 'repeating-linear'
+        || layer.kind === 'radial'
+        || layer.kind === 'repeating-radial';
     });
-    if (layersRepeatable && artNode && artNode.children.length > 0) {
+    if (layersCanBleed && artNode && artNode.children.length > 0) {
       const children = [...artNode.children];
       const allBleedableRects = children.every((ch) => {
         if (ch.localName !== 'rect') return false;
@@ -1556,7 +1559,9 @@ export class Renderer {
         if (!urlMatch) return true; // solid color rect
         const def = defsById.get(urlMatch[1]);
         if (!def) return false;
-        return def.localName === 'pattern' || def.getAttribute('spreadMethod') === 'repeat';
+        return def.localName === 'pattern'
+          || def.localName === 'linearGradient'
+          || def.localName === 'radialGradient';
       });
       if (allBleedableRects) {
         const bleed = 64;
@@ -2035,7 +2040,7 @@ export class Renderer {
     if (art?.hasTransparency) return art.shadePath ?? '';
     const g = node.insetGeom;
     if (!g) return '';
-    const pad = 4;
+    const pad = 40;
     const x0 = (g.minU * INSET_SVG_SCALE - pad).toFixed(1);
     const y0 = (g.minV * INSET_SVG_SCALE - pad).toFixed(1);
     const x1 = (g.maxU * INSET_SVG_SCALE + pad).toFixed(1);
@@ -2087,9 +2092,9 @@ export class Renderer {
       });
     } else {
       shade = el('rect', {
-        x: -24, y: -24,
-        width: STICKER_TEX_SIZE + 48,
-        height: STICKER_TEX_SIZE + 48,
+        x: -64, y: -64,
+        width: STICKER_TEX_SIZE + 128,
+        height: STICKER_TEX_SIZE + 128,
         fill: '#000',
         'fill-opacity': '0',
       });
@@ -2712,36 +2717,24 @@ export class Renderer {
       spots[j + 1] = -(m3 * v[0] + m4 * v[1] + m5 * v[2] + sy) * s;
       if (mode === 'front') this.#point(spots[j], spots[j + 1]);
     }
-    // Repeating patterns bleed seamlessly past [0..240] at exact 1:1 scale;
-    // non-repeating images, SVGs, single gradients, and per-sticker insets
-    // enlarge slightly around their center so real outer image pixels wrap
-    // cleanly over every 90° folded sidewall without gaps.
+    // Repeating patterns, full-canvas linear/radial gradients, and per-sticker
+    // inset linear gradients bleed seamlessly past the tile perimeter at exact
+    // 1:1 scale; bounded non-repeating images, SVGs, and untiled conics enlarge
+    // slightly around their center so real outer image pixels wrap over folded edges.
     const tileEdges = useTexRim ? this.#ensureTileEdges(node, tile, faceNormal) : null;
     const trueFold = useTexRim && edge === 'folded';
     let foldScale = 1;
-    let foldCenterU = STICKER_TEX_SIZE * 0.5;
-    let foldCenterV = STICKER_TEX_SIZE * 0.5;
-    if (trueFold && frame && tileEdges) {
-      if (wantTexMode === 'inset' && node.insetGeom) {
-        foldCenterU = 0;
-        foldCenterV = 0;
-        let minDist = Infinity;
-        for (const e of node.insetGeom.edges) {
-          const d = -e.k;
-          if (d < minDist) minDist = d;
-        }
-        const safeDist = Number.isFinite(minDist) && minDist > 0.025 ? minDist : Math.max(node.insetGeom.maxInset, 0.03);
-        foldScale = 1 + (tileEdges.height + 0.005) / safeDist;
-      } else if (wantTexMode === 'slot' && texSlot && !texSlot.canBleed) {
-        const halfTex = STICKER_TEX_SIZE * 0.5;
-        const foldPx = tileEdges.height * frame.pxPerCubie;
-        const marginPx = insetLocal
-          ? foldPx + 1.5
-          : texSlot.kind === 'plastic'
-            ? foldPx * 2 + 2.5
-            : foldPx + 2.5;
-        foldScale = (halfTex + marginPx) / halfTex;
-      }
+    const foldCenterU = wantTexMode === 'inset' ? 0 : STICKER_TEX_SIZE * 0.5;
+    const foldCenterV = wantTexMode === 'inset' ? 0 : STICKER_TEX_SIZE * 0.5;
+    if (trueFold && frame && tileEdges && wantTexMode === 'slot' && texSlot && !texSlot.canBleed) {
+      const halfTex = STICKER_TEX_SIZE * 0.5;
+      const foldPx = tileEdges.height * frame.pxPerCubie;
+      const marginPx = insetLocal
+        ? foldPx + 4
+        : texSlot.kind === 'plastic'
+          ? foldPx * 2 + 8
+          : foldPx + 6;
+      foldScale = (halfTex + marginPx) / halfTex;
     }
 
     let uvA = 0, uvB = 0, uvC = 0, uvD = 0, uvE = 0, uvF = 0;

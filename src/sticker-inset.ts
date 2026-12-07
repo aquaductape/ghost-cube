@@ -992,7 +992,10 @@ export function buildStickerInsetArt(
   return buildInsetArtFromEdges(geom.edges, geom.cornerRadius, geom.maxInset, spec, {
     scale: INSET_SVG_SCALE,
     pxToUnits: PX_TO_CUBIES,
-    bleed: 0.006,
+    // Generous outer bleed covers both GHOST.raise unfolding and steep-angle
+    // perspective-vs-affine overshoot so folded walls never clip off the outer
+    // contour at grazing angles (still exact 1:1 scale on top, zero enlargement).
+    bleed: 0.35,
     idPrefix,
   });
 }

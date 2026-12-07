@@ -1,7 +1,7 @@
 // Dev-only settings overlay shown in the top-left while running `npm run dev`.
 // Lazy-imported strictly behind `import.meta.env.DEV` so production builds exclude it.
 
-import { For, Show, createEffect, createSignal } from 'solid-js';
+import { For, Show, createEffect, createSignal, onSettled } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
 import { Portal } from '@solidjs/web';
 import { ORBIT_MODES, PICK_MODES } from '../controls';
@@ -78,6 +78,12 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
   const initPick = readMode(PICK_KEY, PICK_MODES, props.settings.pickMode);
   const initTex = readMode(TEX_KEY, TEX_INSTANCE_MODES, props.cube.renderer.texInstanceMode);
 
+  // Sync persisted dev modes synchronously before first user interaction.
+  props.settings.orbitMode = initOrbit;
+  if (initOrbit === 'reset') props.cube.resetSpinUp();
+  props.settings.pickMode = initPick;
+  props.cube.renderer.texInstanceMode = initTex;
+
   const [open, setOpen] = createSignal(false);
   const [orbitMode, setOrbitMode] = createSignal(initOrbit);
   const [pickMode, setPickMode] = createSignal(initPick);
@@ -85,9 +91,63 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
   const [showAxes, setShowAxes] = createSignal(readFlag(AXES_KEY));
   const [showPaint, setShowPaint] = createSignal(readFlag(PAINT_KEY));
 
+  const applyOrbitMode = (mode: typeof initOrbit): void => {
+    props.settings.orbitMode = mode;
+    if (mode === 'reset') props.cube.resetSpinUp();
+    writeStore(ORBIT_KEY, mode);
+    setOrbitMode(mode);
+  };
+  const applyPickMode = (mode: typeof initPick): void => {
+    props.settings.pickMode = mode;
+    writeStore(PICK_KEY, mode);
+    setPickMode(mode);
+  };
+  const applyTexMode = (mode: typeof initTex): void => {
+    props.cube.renderer.texInstanceMode = mode;
+    writeStore(TEX_KEY, mode);
+    setTexMode(mode);
+  };
+
   let axesSvgEl: SVGSVGElement | undefined;
   let spinGroupEl: SVGGElement | undefined;
   let tipGroupEl: SVGGElement | undefined;
+
+  // Keep engine settings and UI state synchronized across browser tabs and tab switches.
+  onSettled(() => {
+    const syncFromStorage = (): void => {
+      const nextOrbit = readMode(ORBIT_KEY, ORBIT_MODES, orbitMode());
+      props.settings.orbitMode = nextOrbit;
+      if (nextOrbit === 'reset') props.cube.resetSpinUp();
+      setOrbitMode(nextOrbit);
+
+      const nextPick = readMode(PICK_KEY, PICK_MODES, pickMode());
+      props.settings.pickMode = nextPick;
+      setPickMode(nextPick);
+
+      const nextTex = readMode(TEX_KEY, TEX_INSTANCE_MODES, texMode());
+      props.cube.renderer.texInstanceMode = nextTex;
+      setTexMode(nextTex);
+
+      setShowAxes(readFlag(AXES_KEY));
+      setShowPaint(readFlag(PAINT_KEY));
+    };
+    const onStorage = (event: StorageEvent): void => {
+      if (!event.key || [ORBIT_KEY, PICK_KEY, TEX_KEY, AXES_KEY, PAINT_KEY].includes(event.key)) {
+        syncFromStorage();
+      }
+    };
+    const onVisibility = (): void => {
+      if (document.visibilityState === 'visible') syncFromStorage();
+    };
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('focus', syncFromStorage);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('focus', syncFromStorage);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  });
 
   // Apply persisted modes to engine settings on change.
   createEffect(
@@ -349,7 +409,7 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
             <summary class={summaryCls}>
               <span id={`${ORBIT_KEY}-label`} class="mr-[10px]">Trackpad orbit</span>
             </summary>
-            <ModePicker id={ORBIT_KEY} modes={ORBIT_MODES} value={orbitMode()} onChange={setOrbitMode} />
+            <ModePicker id={ORBIT_KEY} modes={ORBIT_MODES} value={orbitMode()} onChange={applyOrbitMode} />
             <label
               class="flex items-center gap-[5px] mt-[6px] cursor-pointer"
               title="Lines through the puzzle for the two axes a trackpad drag turns it about"
@@ -368,7 +428,7 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
             <summary class={summaryCls}>
               <span id={`${PICK_KEY}-label`} class="mr-[10px]">Selecting cubie</span>
             </summary>
-            <ModePicker id={PICK_KEY} modes={PICK_MODES} value={pickMode()} onChange={setPickMode} />
+            <ModePicker id={PICK_KEY} modes={PICK_MODES} value={pickMode()} onChange={applyPickMode} />
             <label
               class="flex items-center gap-[5px] mt-[6px] cursor-pointer"
               title="With Far side: point at or hold a centre to paint the parts of its layer that turn it"
@@ -387,7 +447,7 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
             <summary class={summaryCls}>
               <span id={`${TEX_KEY}-label`} class="mr-[10px]">SVG textures</span>
             </summary>
-            <ModePicker id={TEX_KEY} modes={TEX_INSTANCE_MODES} value={texMode()} onChange={setTexMode} />
+            <ModePicker id={TEX_KEY} modes={TEX_INSTANCE_MODES} value={texMode()} onChange={applyTexMode} />
           </details>
 
           <a

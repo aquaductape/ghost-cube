@@ -5,8 +5,8 @@
 import { CSS_COLOR_SUPPORT } from '../color';
 import { welcome } from '../console';
 import type { ColorCommand, ColorConsoleApi } from '../color-console';
-import { attachControls } from '../controls';
-import type { ControlSettings } from '../controls';
+import { ORBIT_MODES, PICK_MODES, attachControls } from '../controls';
+import type { ControlSettings, OrbitMode, PickMode } from '../controls';
 import { GhostCube } from '../cube';
 import { Story } from '../story';
 
@@ -47,7 +47,16 @@ export function getOrCreateEngine(): GhostEngine {
 
   const svg = requireEl<SVGSVGElement>('#cube');
   const cube = new GhostCube(svg);
-  const input = attachControls(cube, svg);
+  const initialControls: Partial<ControlSettings> = {};
+  if (import.meta.env.DEV) {
+    try {
+      const savedOrbit = localStorage.getItem('ghost-cube-dev-orbit');
+      if (savedOrbit && savedOrbit in ORBIT_MODES) initialControls.orbitMode = savedOrbit as OrbitMode;
+      const savedPick = localStorage.getItem('ghost-cube-dev-pick');
+      if (savedPick && savedPick in PICK_MODES) initialControls.pickMode = savedPick as PickMode;
+    } catch { /* storage unavailable */ }
+  }
+  const input = attachControls(cube, svg, initialControls);
   const story = new Story(cube, {
     root: requireEl<HTMLElement>('#story'),
     left: requireEl<HTMLElement>('#story .left'),
