@@ -145,30 +145,34 @@ export const PinsMenu: VoidComponent = () => {
   };
 
   const hitSlotForShelf = (x: number, y: number, isTouch: boolean): number | null => {
-    const pad = isTouch ? 18 : 12;
-    const candidates: { index: number; dist: number }[] = [];
-    const mainHit = hitTrack(slotsEl, SLOT_SIZE, SLOT_PITCH, x, y, pad, pad);
-    if (mainHit) candidates.push(mainHit);
-    if (isTouch) {
-      // Also accept dropping with the lifted ghost orb directly onto the elevated touch loupe.
-      const ghostY = y - TOUCH_GHOST_LIFT;
-      const mainGhostHit = hitTrack(slotsEl, SLOT_SIZE, SLOT_PITCH, x, ghostY, pad, pad);
-      if (mainGhostHit) candidates.push(mainGhostHit);
-      const loupeHit = hitTrack(loupeSlotsEl, LOUPE_SIZE, LOUPE_PITCH, x, ghostY, 18, 22);
-      if (loupeHit) candidates.push(loupeHit);
-      const loupeFingerHit = hitTrack(loupeSlotsEl, LOUPE_SIZE, LOUPE_PITCH, x, y, 18, 18);
-      if (loupeFingerHit) candidates.push(loupeFingerHit);
+    if (!isTouch) {
+      return hitTrack(slotsEl, SLOT_SIZE, SLOT_PITCH, x, y, 16, 16)?.index ?? null;
     }
-    if (!candidates.length) return null;
-    candidates.sort((a, b) => a.dist - b.dist);
-    return candidates[0].index;
+    // On touch, check whether the finger is directly over the main mirror first
+    // (so dropping straight onto <nav>'s slots always hits the exact slot under
+    // the finger rather than being stolen by the centered loupe above), then
+    // check the lifted ghost orb on the elevated loupe (tight bottom pad so it
+    // only captures once the orb visually reaches the loupe) and main mirror.
+    const mainFingerHit = hitTrack(slotsEl, SLOT_SIZE, SLOT_PITCH, x, y, 28, 18);
+    if (mainFingerHit) return mainFingerHit.index;
+
+    const ghostY = y - TOUCH_GHOST_LIFT;
+    const loupeGhostHit = hitTrack(loupeSlotsEl, LOUPE_SIZE, LOUPE_PITCH, x, ghostY, 26, 10);
+    if (loupeGhostHit) return loupeGhostHit.index;
+
+    const mainGhostHit = hitTrack(slotsEl, SLOT_SIZE, SLOT_PITCH, x, ghostY, 28, 18);
+    if (mainGhostHit) return mainGhostHit.index;
+
+    const loupeFingerHit = hitTrack(loupeSlotsEl, LOUPE_SIZE, LOUPE_PITCH, x, y, 26, 18);
+    if (loupeFingerHit) return loupeFingerHit.index;
+    return null;
   };
 
   const computeLoupeBottom = (): number => {
     const nav = mainRowEl?.closest('nav');
-    if (!nav) return 116;
+    if (!nav) return 120;
     const r = nav.getBoundingClientRect();
-    return Math.max(80, Math.round(window.innerHeight - r.top + 14));
+    return Math.max(84, Math.round(window.innerHeight - r.top + 18));
   };
 
   const startPinDrag = (
@@ -181,23 +185,44 @@ export const PinsMenu: VoidComponent = () => {
     const isTouch = event.pointerType === 'touch'
       || event.pointerType === 'pen'
       || window.matchMedia('(pointer: coarse)').matches;
+    const pointerId = event.pointerId;
+    const shelfEl = source.kind === 'shelf'
+      ? (event.currentTarget as HTMLElement | null)?.closest<HTMLElement>('#pin-shelf') ?? null
+      : null;
+    const startScrollLeft = shelfEl ? shelfEl.scrollLeft : 0;
     const startX = event.clientX;
     const startY = event.clientY;
     const initialSlotIndex = source.kind === 'slot' ? source.index : 0;
     let dragging = false;
+    let scrollingShelf = false;
     let currentSlotIndex = source.kind === 'slot' ? source.index : -1;
     let dropTargetIndex: number | null = null;
     let loupeBottom = 116;
 
     const onMove = (e: PointerEvent): void => {
+      if (e.pointerId !== pointerId) return;
+      if (scrollingShelf) {
+        if (shelfEl) shelfEl.scrollLeft = startScrollLeft - (e.clientX - startX);
+        e.preventDefault();
+        return;
+      }
       if (!dragging) {
         const dx = e.clientX - startX;
         const dy = e.clientY - startY;
         if (Math.hypot(dx, dy) < 4) return;
-        // On touchscreens, let horizontal swipes on the swatch shelf scroll natively.
-        if (source.kind === 'shelf' && isTouch && Math.abs(dx) > Math.abs(dy) * 1.1) {
-          finish(false);
-          return;
+        // On touchscreens, only switch to horizontal shelf scrolling when the shelf
+        // genuinely overflows in the swipe direction and the finger is moving almost
+        // purely sideways (not diagonally upward toward the pin mirror).
+        if (source.kind === 'shelf' && isTouch && shelfEl) {
+          const maxScroll = shelfEl.scrollWidth - shelfEl.clientWidth;
+          const canScrollDir = maxScroll > 2
+            && ((dx > 0 && startScrollLeft > 1) || (dx < 0 && startScrollLeft < maxScroll - 1));
+          if (canScrollDir && Math.abs(dx) > Math.abs(dy) * 2.2 && dy > -6) {
+            scrollingShelf = true;
+            shelfEl.scrollLeft = startScrollLeft - dx;
+            e.preventDefault();
+            return;
+          }
         }
         dragging = true;
         loupeBottom = computeLoupeBottom();
@@ -240,12 +265,15 @@ export const PinsMenu: VoidComponent = () => {
       });
     };
 
-    const finish = (commit: boolean): void => {
+    const finish = (commit: boolean, upEvent?: PointerEvent): void => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
+      const finalTarget = commit && dragging && source.kind === 'shelf'
+        ? (upEvent ? (hitSlotForShelf(upEvent.clientX, upEvent.clientY, isTouch) ?? dropTargetIndex) : dropTargetIndex)
+        : null;
       setDrag(null);
-      if (!dragging) return;
+      if (!dragging && !scrollingShelf) return;
       const swallow = (clickEvent: MouseEvent): void => {
         clickEvent.stopPropagation();
         clickEvent.preventDefault();
@@ -253,13 +281,19 @@ export const PinsMenu: VoidComponent = () => {
       window.addEventListener('click', swallow, { capture: true, once: true });
       window.setTimeout(() => window.removeEventListener('click', swallow, { capture: true }), 50);
 
-      if (commit && source.kind === 'shelf' && dropTargetIndex !== null) {
-        theme.placeInSlot(dropTargetIndex, source.id);
+      if (commit && source.kind === 'shelf' && finalTarget !== null) {
+        theme.placeInSlot(finalTarget, source.id);
       }
     };
 
-    const onUp = (): void => finish(true);
-    const onCancel = (): void => finish(false);
+    const onUp = (e: PointerEvent): void => {
+      if (e.pointerId !== pointerId) return;
+      finish(true, e);
+    };
+    const onCancel = (e: PointerEvent): void => {
+      if (e.pointerId !== pointerId) return;
+      finish(false);
+    };
     window.addEventListener('pointermove', onMove, { passive: false });
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onCancel);
@@ -284,7 +318,7 @@ export const PinsMenu: VoidComponent = () => {
         aria-label={slotIdx() !== -1 ? `${label()} (pinned in slot ${slotIdx() + 1})` : `${label()} (drag or click to pin)`}
         title={slotIdx() !== -1 ? `${label()} — Main slot ${slotIdx() + 1}` : `${label()} — drag onto a slot above`}
         class={[
-          'shelf-swatch relative w-[24px] h-[24px] p-0 border-0 rounded-full bg-transparent grid place-items-center flex-none cursor-grab active:cursor-grabbing touch-pan-x select-none transition-[transform,box-shadow,opacity] duration-150 hover:scale-110 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
+          'shelf-swatch relative w-[24px] h-[24px] p-0 border-0 rounded-full bg-transparent grid place-items-center flex-none cursor-grab active:cursor-grabbing touch-none select-none transition-[transform,box-shadow,opacity] duration-150 hover:scale-110 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2',
           {
             'opacity-[0.35] scale-[0.92]': isDragging(),
             'shadow-[0_0_0_2px_var(--surface),0_0_0_3.75px_var(--accent)]': isSelected(),
