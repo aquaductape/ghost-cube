@@ -1,0 +1,646 @@
+// Reactive single source of truth for cube theme, CustomTheme editing,
+// saved swatches, pinned main-menu slots, menu navigation, popovers,
+// localStorage / ?color= URL sync, favicon updates, and DevTools console API.
+
+import { createSignal, createStore, onSettled } from 'solid-js';
+import { isHexColor, stripHexAlpha } from '../color';
+import { createColorConsole } from '../color-console';
+import type { MainSlots, MenuView } from '../color-console';
+import { loadCssToSvg, onCssToSvgLoaded } from '../css-svg-loader';
+import { setFavicon } from '../favicon';
+import {
+  BUILTIN_CUSTOM_BASES,
+  DEFAULT_CUSTOM_THEME,
+  THEMES,
+  decodeCustomTheme,
+  encodeCustomTheme,
+  normalizeFaceRot,
+  normalizeLogoOutline,
+} from '../renderer';
+import type { CustomTheme, ThemeName } from '../renderer';
+import { loadStickerInset, onStickerInsetLoaded } from '../sticker-inset-loader';
+import type { GhostEngine } from './engine';
+
+export type BuiltinTheme = keyof typeof THEMES;
+export type SurfaceTarget = 'stickers' | 'plastic';
+export type PickerTarget = 'stickers' | 'plastic' | 'logo' | 'logo-film' | 'finish' | 'inset-stop';
+
+export interface SavedColor extends CustomTheme {
+  code: string;
+}
+
+export interface ColorPopoverRequest {
+  kind: 'color';
+  target: PickerTarget;
+  anchor: HTMLElement;
+  label: string;
+  hex: string;
+  alpha: boolean;
+  alphaValue: number;
+  onChange?: (hex: string, alpha: number) => void;
+  onCommit?: (hex: string, alpha: number) => void;
+}
+
+export interface FaceAlignPopoverRequest {
+  kind: 'face-align';
+  target: SurfaceTarget;
+  anchor: HTMLElement;
+}
+
+export type ActivePopover = ColorPopoverRequest | FaceAlignPopoverRequest;
+
+export const BUILTIN_THEMES: readonly BuiltinTheme[] = ['black', 'white', 'silver'];
+export const BUILTIN_LABELS: Record<BuiltinTheme, string> = {
+  black: 'Black',
+  white: 'White',
+  silver: 'Silver',
+};
+
+const THEME_KEY = 'ghost-cube-theme';
+const CUSTOM_THEME_KEY = 'ghost-cube-custom-theme';
+const SAVED_COLORS_KEY = 'ghost-cube-saved-colors';
+const MAIN_COLORS_KEY = 'ghost-cube-main-colors';
+const MAX_MAIN_COLORS = 3;
+const BOOT_GATE_CAP_MS = 250;
+
+const VIEW_ORDER: Record<MenuView, number> = {
+  main: 0,
+  colors: 1,
+  surface: 2,
+  logo: 2,
+  pins: 2,
+};
+
+export const isBuiltinTheme = (name: string): name is BuiltinTheme => name in THEMES;
+export const isThemeName = (name: string): name is ThemeName => name === 'custom' || isBuiltinTheme(name);
+
+export function shortCode(code: string): string {
+  const tilde = code.indexOf('~');
+  return tilde === -1 ? code : code.slice(0, tilde);
+}
+
+export function sanitizeCustom(raw: unknown): CustomTheme | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rec = raw as Record<string, unknown>;
+  if (!isHexColor(rec.stickers) || !isHexColor(rec.plastic)) return null;
+  const stickerCss = typeof rec.stickerCss === 'string' && rec.stickerCss.trim() ? rec.stickerCss.trim() : null;
+  const plasticCss = typeof rec.plasticCss === 'string' && rec.plasticCss.trim() ? rec.plasticCss.trim() : null;
+  const stickerInset = Boolean(stickerCss && rec.stickerInset === true);
+  return {
+    stickers: rec.stickers.toLowerCase(),
+    plastic: rec.plastic.toLowerCase(),
+    metallic: typeof rec.metallic === 'boolean' ? rec.metallic : false,
+    logo: typeof rec.logo === 'boolean' ? rec.logo : true,
+    logoColor: isHexColor(rec.logoColor) ? rec.logoColor.toLowerCase() : null,
+    logoFilmColor: isHexColor(rec.logoFilmColor) ? rec.logoFilmColor.toLowerCase() : null,
+    logoOutline: normalizeLogoOutline(rec.logoOutline as number | null | undefined),
+    stickerCss,
+    stickerAlign: Boolean(stickerCss && !stickerInset && rec.stickerAlign === true),
+    stickerFaceRot: stickerCss && !stickerInset ? normalizeFaceRot(rec.stickerFaceRot as number[] | null | undefined) : null,
+    stickerInset,
+    plasticCss,
+    plasticAlign: Boolean(plasticCss && rec.plasticAlign === true),
+    plasticFaceRot: plasticCss ? normalizeFaceRot(rec.plasticFaceRot as number[] | null | undefined) : null,
+  };
+}
+
+function loadInitialSaved(): { saved: SavedColor[]; legacyPinned: string[] } {
+  const saved: SavedColor[] = [];
+  const legacyPinned: string[] = [];
+  try {
+    const rawList = localStorage.getItem(SAVED_COLORS_KEY);
+    if (rawList) {
+      const parsed: unknown = JSON.parse(rawList);
+      if (Array.isArray(parsed)) {
+        const seen = new Set<string>();
+        for (const entry of parsed) {
+          const clean = sanitizeCustom(entry);
+          if (!clean) continue;
+          const code = encodeCustomTheme(clean);
+          if (seen.has(code)) continue;
+          seen.add(code);
+          saved.push({ ...clean, code });
+          if (Boolean((entry as Record<string, unknown>).pinned) && legacyPinned.length < MAX_MAIN_COLORS) {
+            legacyPinned.push(code);
+          }
+        }
+      }
+    }
+  } catch { /* storage unavailable */ }
+  return { saved, legacyPinned };
+}
+
+function loadInitialCustom(): CustomTheme {
+  try {
+    const savedCustom = localStorage.getItem(CUSTOM_THEME_KEY);
+    const parsed = savedCustom ? sanitizeCustom(JSON.parse(savedCustom)) : null;
+    if (parsed) return parsed;
+  } catch { /* storage unavailable */ }
+  return { ...DEFAULT_CUSTOM_THEME };
+}
+
+function normalizeSlots(raw: readonly unknown[], saved: readonly SavedColor[]): MainSlots {
+  const valid = (id: string): boolean => isBuiltinTheme(id) || saved.some((item) => item.code === id);
+  const out: string[] = [];
+  for (const id of raw) {
+    if (typeof id === 'string' && valid(id) && !out.includes(id)) {
+      out.push(id);
+      if (out.length === MAX_MAIN_COLORS) break;
+    }
+  }
+  for (const fallback of BUILTIN_THEMES) {
+    if (out.length === MAX_MAIN_COLORS) break;
+    if (!out.includes(fallback)) out.push(fallback);
+  }
+  return [out[0], out[1], out[2]];
+}
+
+function loadInitialMainSlots(saved: readonly SavedColor[], legacyPinned: readonly string[]): MainSlots {
+  try {
+    const rawMain = localStorage.getItem(MAIN_COLORS_KEY);
+    if (rawMain !== null) {
+      const parsed: unknown = JSON.parse(rawMain);
+      if (Array.isArray(parsed)) return normalizeSlots(parsed, saved);
+    } else if (legacyPinned.length) {
+      return normalizeSlots(legacyPinned, saved);
+    }
+  } catch { /* storage unavailable */ }
+  return ['black', 'white', 'silver'];
+}
+
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.append(area);
+    area.select();
+    const ok = document.execCommand('copy');
+    area.remove();
+    return ok;
+  }
+}
+
+export interface ThemeStore {
+  readonly theme: () => ThemeName;
+  readonly custom: CustomTheme;
+  readonly savedColors: () => readonly SavedColor[];
+  readonly mainSlots: () => MainSlots;
+  readonly menuView: () => MenuView;
+  readonly navDirection: () => 'forward' | 'back' | null;
+  readonly surfaceTarget: () => SurfaceTarget;
+  readonly activePopover: () => ActivePopover | null;
+  readonly patternRevision: () => number;
+  readonly shareCopied: () => boolean;
+  readonly lastLogoFilmRgb: () => string;
+  setLastLogoFilmRgb(hex: string): void;
+  getCustomSnapshot(): CustomTheme;
+  applyTheme(name: ThemeName, save?: boolean): void;
+  applyCustom(next: Partial<CustomTheme>, opts?: { save?: boolean; immediateFavicon?: boolean }): void;
+  setMenuView(view: MenuView, animate?: boolean): void;
+  openCustomize(): void;
+  openSurfaceMenu(target: SurfaceTarget): void;
+  openPopover(popover: ActivePopover | null): void;
+  closePopover(): void;
+  saveCurrent(): string | null;
+  saveCustomEntry(item: CustomTheme): string;
+  deleteSavedColor(code: string): boolean;
+  placeInSlot(slotIndex: number, id: string): void;
+  setMainSlots(slots: MainSlots): void;
+  reorderMainSlots(fromIndex: number, toIndex: number): void;
+  orbSpecFor(id: string): BuiltinTheme | CustomTheme | null;
+  labelForId(id: string): string;
+  refreshFavicon(immediate?: boolean): void;
+  copyShareLink(): void;
+  readonly prefetchCallbacks: Set<() => void>;
+}
+
+export function createThemeStore(engine: GhostEngine, say: (text: string) => void): ThemeStore {
+  const { cube } = engine;
+
+  const { saved: initialSaved, legacyPinned } = loadInitialSaved();
+  const initialCustom = loadInitialCustom();
+  const initialSlots = loadInitialMainSlots(initialSaved, legacyPinned);
+
+  // Check ?color= share parameter before rendering initial theme.
+  const sharedParam = new URLSearchParams(location.search).get('color');
+  const sharedCustom = sharedParam ? decodeCustomTheme(sharedParam) : null;
+
+  let bootCustom: CustomTheme = sharedCustom ?? initialCustom;
+  let bootTheme: ThemeName = cube.renderer.theme;
+  if (sharedCustom) {
+    bootTheme = 'custom';
+  } else {
+    try {
+      const savedTheme = localStorage.getItem(THEME_KEY);
+      if (savedTheme && isThemeName(savedTheme)) bootTheme = savedTheme;
+    } catch { /* storage unavailable */ }
+  }
+
+  // Synchronous mirrors keep imperative callers (console API, localStorage, favicon)
+  // consistent even before Solid 2.0's microtask flush lands.
+  let themeNow: ThemeName = bootTheme;
+  let customNow: CustomTheme = { ...bootCustom };
+  let savedNow: SavedColor[] = [...initialSaved];
+  let slotsNow: MainSlots = [...initialSlots];
+  let viewNow: MenuView = 'main';
+  let activePopoverNow: ActivePopover | null = null;
+  let lastFilmRgbNow: string = bootCustom.logoFilmColor ? stripHexAlpha(bootCustom.logoFilmColor) : '#ffffff';
+
+  const [theme, setThemeSignal] = createSignal<ThemeName>(bootTheme);
+  const [custom, setCustomStore] = createStore<CustomTheme>({ ...bootCustom });
+  const [savedColors, setSavedColorsSignal] = createSignal<SavedColor[]>([...initialSaved]);
+  const [mainSlots, setMainSlotsSignal] = createSignal<MainSlots>([...initialSlots]);
+  const [menuView, setMenuViewSignal] = createSignal<MenuView>('main');
+  const [navDirection, setNavDirection] = createSignal<'forward' | 'back' | null>(null);
+  const [surfaceTarget, setSurfaceTarget] = createSignal<SurfaceTarget>('stickers');
+  const [activePopover, setActivePopover] = createSignal<ActivePopover | null>(null);
+  const [patternRevision, setPatternRevision] = createSignal(0);
+  const [shareCopied, setShareCopied] = createSignal(false);
+  const [lastLogoFilmRgb, setLastLogoFilmRgbSignal] = createSignal(lastFilmRgbNow);
+
+  const prefetchCallbacks = new Set<() => void>();
+  let chunksPrefetched = false;
+  let faviconTimer: number | undefined;
+  let shareResetTimer: number | undefined;
+
+  const setLastLogoFilmRgb = (hex: string): void => {
+    const clean = stripHexAlpha(hex);
+    if (clean === lastFilmRgbNow) return;
+    lastFilmRgbNow = clean;
+    setLastLogoFilmRgbSignal(clean);
+  };
+
+  const persistSaved = (): void => {
+    try { localStorage.setItem(SAVED_COLORS_KEY, JSON.stringify(savedNow)); } catch { /* not remembered */ }
+  };
+
+  const persistSlots = (): void => {
+    try { localStorage.setItem(MAIN_COLORS_KEY, JSON.stringify(slotsNow)); } catch { /* not remembered */ }
+  };
+
+  const refreshFavicon = (immediate = true): void => {
+    clearTimeout(faviconTimer);
+    const sizes = cube.renderer.customImageSizes;
+    if (immediate) setFavicon(cube.puzzle, themeNow, customNow, sizes);
+    else faviconTimer = window.setTimeout(() => setFavicon(cube.puzzle, themeNow, customNow, sizes), 120);
+  };
+
+  const closePopover = (): void => {
+    activePopoverNow = null;
+    setActivePopover(null);
+  };
+  const openPopover = (popover: ActivePopover | null): void => {
+    activePopoverNow = popover;
+    setActivePopover(popover);
+  };
+
+  const writeCustomStore = (next: CustomTheme): void => {
+    setCustomStore((draft) => {
+      if (draft.stickers !== next.stickers) draft.stickers = next.stickers;
+      if (draft.plastic !== next.plastic) draft.plastic = next.plastic;
+      if (draft.metallic !== next.metallic) draft.metallic = next.metallic;
+      if (draft.logo !== next.logo) draft.logo = next.logo;
+      if (draft.logoColor !== next.logoColor) draft.logoColor = next.logoColor;
+      if (draft.logoFilmColor !== next.logoFilmColor) draft.logoFilmColor = next.logoFilmColor;
+      if (draft.logoOutline !== next.logoOutline) draft.logoOutline = next.logoOutline;
+      if (draft.stickerCss !== next.stickerCss) draft.stickerCss = next.stickerCss;
+      if (draft.stickerAlign !== next.stickerAlign) draft.stickerAlign = next.stickerAlign;
+      if (JSON.stringify(draft.stickerFaceRot) !== JSON.stringify(next.stickerFaceRot)) {
+        draft.stickerFaceRot = next.stickerFaceRot ? [...next.stickerFaceRot] : null;
+      }
+      if (draft.stickerInset !== next.stickerInset) draft.stickerInset = next.stickerInset;
+      if (draft.plasticCss !== next.plasticCss) draft.plasticCss = next.plasticCss;
+      if (draft.plasticAlign !== next.plasticAlign) draft.plasticAlign = next.plasticAlign;
+      if (JSON.stringify(draft.plasticFaceRot) !== JSON.stringify(next.plasticFaceRot)) {
+        draft.plasticFaceRot = next.plasticFaceRot ? [...next.plasticFaceRot] : null;
+      }
+    });
+  };
+
+  const applyCustom = (
+    next: Partial<CustomTheme>,
+    { save = true, immediateFavicon = true } = {},
+  ): void => {
+    const stickerCss = 'stickerCss' in next
+      ? (next.stickerCss?.trim() || null)
+      : (customNow.stickerCss ?? null);
+    const plasticCss = 'plasticCss' in next
+      ? (next.plasticCss?.trim() || null)
+      : (customNow.plasticCss ?? null);
+    const stickerInset = Boolean(stickerCss && ('stickerInset' in next ? next.stickerInset : customNow.stickerInset));
+    const merged: CustomTheme = {
+      stickers: next.stickers ? next.stickers.toLowerCase() : customNow.stickers,
+      plastic: next.plastic ? next.plastic.toLowerCase() : customNow.plastic,
+      metallic: next.metallic ?? customNow.metallic,
+      logo: next.logo ?? customNow.logo,
+      logoColor: 'logoColor' in next
+        ? (next.logoColor ? next.logoColor.toLowerCase() : null)
+        : customNow.logoColor,
+      logoFilmColor: 'logoFilmColor' in next
+        ? (next.logoFilmColor ? next.logoFilmColor.toLowerCase() : null)
+        : (customNow.logoFilmColor ?? null),
+      logoOutline: normalizeLogoOutline('logoOutline' in next ? next.logoOutline : customNow.logoOutline),
+      stickerCss,
+      stickerAlign: Boolean(stickerCss && !stickerInset && ('stickerAlign' in next ? next.stickerAlign : customNow.stickerAlign)),
+      stickerFaceRot: stickerCss && !stickerInset
+        ? normalizeFaceRot('stickerFaceRot' in next ? next.stickerFaceRot : customNow.stickerFaceRot)
+        : null,
+      stickerInset,
+      plasticCss,
+      plasticAlign: Boolean(plasticCss && ('plasticAlign' in next ? next.plasticAlign : customNow.plasticAlign)),
+      plasticFaceRot: plasticCss
+        ? normalizeFaceRot('plasticFaceRot' in next ? next.plasticFaceRot : customNow.plasticFaceRot)
+        : null,
+    };
+
+    customNow = merged;
+    if (merged.logoFilmColor) setLastLogoFilmRgb(merged.logoFilmColor);
+    writeCustomStore(merged);
+
+    // Close incompatible open popovers when modes switch (e.g. toggling Metallic or hiding Logo).
+    const pop = activePopoverNow;
+    if (pop?.kind === 'color') {
+      if (
+        (pop.target === 'plastic' && merged.metallic)
+        || (pop.target === 'finish' && !merged.metallic)
+        || ((pop.target === 'logo' || pop.target === 'logo-film') && !merged.logo)
+        || (pop.target === 'inset-stop' && (!merged.stickerInset || merged.metallic))
+      ) {
+        closePopover();
+      }
+    } else if (pop?.kind === 'face-align') {
+      const hasCss = pop.target === 'stickers' ? Boolean(merged.stickerCss) && !merged.stickerInset : Boolean(merged.plasticCss);
+      if (merged.metallic || !hasCss) closePopover();
+    }
+
+    cube.setCustomTheme(merged);
+    if (themeNow === 'custom') cube.toggleLogo(merged.logo);
+    if (save) {
+      try { localStorage.setItem(CUSTOM_THEME_KEY, JSON.stringify(merged)); } catch { /* not remembered */ }
+    }
+    if (themeNow === 'custom') refreshFavicon(immediateFavicon);
+  };
+
+  const applyTheme = (name: ThemeName, save = true): void => {
+    themeNow = name;
+    setThemeSignal(name);
+    cube.setTheme(name);
+    cube.toggleLogo(name === 'custom' ? customNow.logo : true);
+    if (name !== 'custom' && activePopoverNow?.kind === 'face-align') {
+      closePopover();
+    }
+    refreshFavicon(true);
+    if (save) {
+      try { localStorage.setItem(THEME_KEY, name); } catch { /* not remembered */ }
+    }
+  };
+
+  const setMenuView = (view: MenuView, animate = true): void => {
+    const dir = VIEW_ORDER[view] >= VIEW_ORDER[viewNow] ? 'forward' : 'back';
+    viewNow = view;
+    closePopover();
+    setNavDirection(animate ? dir : null);
+    setMenuViewSignal(view);
+    if (view === 'colors' && !chunksPrefetched) {
+      chunksPrefetched = true;
+      requestAnimationFrame(() => {
+        void loadCssToSvg();
+        void loadStickerInset();
+        for (const fn of prefetchCallbacks) fn();
+      });
+    }
+  };
+
+  const openCustomize = (): void => {
+    if (themeNow !== 'custom') applyCustom(BUILTIN_CUSTOM_BASES[themeNow], { save: false });
+    setMenuView('colors');
+  };
+
+  const openSurfaceMenu = (target: SurfaceTarget): void => {
+    if (target === 'plastic' && customNow.metallic) return;
+    setSurfaceTarget(target);
+    if (target === 'stickers' && customNow.stickerInset) {
+      void loadStickerInset();
+    }
+    setMenuView('surface');
+  };
+
+  const saveCustomEntry = (item: CustomTheme): string => {
+    const clean = sanitizeCustom(item) ?? { ...DEFAULT_CUSTOM_THEME };
+    const code = encodeCustomTheme(clean);
+    if (!savedNow.some((entry) => entry.code === code)) {
+      savedNow = [{ ...clean, code }, ...savedNow];
+      setSavedColorsSignal(savedNow);
+      persistSaved();
+    }
+    return code;
+  };
+
+  const saveCurrent = (): string | null => {
+    if (themeNow !== 'custom') return null;
+    const code = encodeCustomTheme(customNow);
+    if (savedNow.some((entry) => entry.code === code)) return null;
+    return saveCustomEntry(customNow);
+  };
+
+  const deleteSavedColor = (code: string): boolean => {
+    const idx = savedNow.findIndex((entry) => entry.code === code);
+    if (idx === -1) return false;
+    savedNow = savedNow.filter((entry) => entry.code !== code);
+    setSavedColorsSignal(savedNow);
+    persistSaved();
+    if (slotsNow.includes(code)) {
+      slotsNow = normalizeSlots(slotsNow, savedNow);
+      setMainSlotsSignal(slotsNow);
+      persistSlots();
+    }
+    return true;
+  };
+
+  const placeInSlot = (slotIndex: number, id: string): void => {
+    const valid = isBuiltinTheme(id) || savedNow.some((item) => item.code === id);
+    if (!valid) return;
+    const existing = slotsNow.indexOf(id);
+    if (existing === slotIndex) return;
+    const next: MainSlots = [...slotsNow];
+    if (existing !== -1) {
+      const [moved] = next.splice(existing, 1);
+      next.splice(slotIndex, 0, moved);
+    } else {
+      next[slotIndex] = id;
+    }
+    slotsNow = next;
+    setMainSlotsSignal(next);
+    persistSlots();
+  };
+
+  const setMainSlots = (slots: MainSlots): void => {
+    slotsNow = normalizeSlots(slots, savedNow);
+    setMainSlotsSignal(slotsNow);
+    persistSlots();
+  };
+
+  const reorderMainSlots = (fromIndex: number, toIndex: number): void => {
+    if (fromIndex === toIndex) return;
+    const next: MainSlots = [...slotsNow];
+    const [moved] = next.splice(fromIndex, 1);
+    next.splice(toIndex, 0, moved);
+    slotsNow = next;
+    setMainSlotsSignal(next);
+    persistSlots();
+  };
+
+  const orbSpecFor = (id: string): BuiltinTheme | CustomTheme | null => {
+    if (isBuiltinTheme(id)) return id;
+    return savedColors().find((item) => item.code === id) ?? null;
+  };
+
+  const labelForId = (id: string): string => {
+    if (isBuiltinTheme(id)) return BUILTIN_LABELS[id];
+    const item = savedColors().find((c) => c.code === id);
+    if (!item) return shortCode(id);
+    const kind = item.metallic ? 'Metallic' : (item.stickerCss || item.plasticCss) ? 'Pattern' : 'Custom';
+    return `${kind} (${shortCode(item.code)})`;
+  };
+
+  const copyShareLink = (): void => {
+    const code = encodeCustomTheme(customNow);
+    const url = new URL(location.href);
+    url.search = '';
+    url.hash = '';
+    url.searchParams.set('color', code);
+    void copyText(url.toString()).then((copied) => {
+      const label = customNow.stickerCss || customNow.plasticCss ? 'pattern' : shortCode(code);
+      say(copied ? `Color link copied (${label})` : `Color code: ${shortCode(code)}`);
+      if (copied) {
+        setShareCopied(true);
+        clearTimeout(shareResetTimer);
+        shareResetTimer = window.setTimeout(() => setShareCopied(false), 1600);
+      }
+    });
+  };
+
+  // Boot theme, async texture boot-gate, pattern listeners, and console API on settle.
+  onSettled(() => {
+    if (sharedCustom) {
+      applyCustom(sharedCustom, { save: true });
+      applyTheme('custom', true);
+      try {
+        const clean = new URL(location.href);
+        clean.searchParams.delete('color');
+        history.replaceState(null, '', clean.toString());
+      } catch { /* ignore history restrictions */ }
+    } else {
+      applyCustom(customNow, { save: false });
+      applyTheme(themeNow, false);
+    }
+
+    // Capped boot gate so initial custom pattern cubes paint already textured without flash.
+    if (themeNow === 'custom' && !customNow.metallic) {
+      const sCss = customNow.stickerCss?.trim() ?? '';
+      const pCss = customNow.plasticCss?.trim() ?? '';
+      const needed: Promise<unknown>[] = [];
+      if (sCss && customNow.stickerInset) {
+        needed.push(
+          loadStickerInset().then((mod) => (
+            mod.parseLinearGradientSpec(sCss) ? null : loadCssToSvg()
+          )),
+        );
+      } else if (sCss) {
+        needed.push(loadCssToSvg());
+      }
+      if (pCss) needed.push(loadCssToSvg());
+      if (needed.length) {
+        const page = document.documentElement;
+        page.dataset.bootWait = '';
+        cube.setBootHold(true);
+        let capTimer: number | undefined;
+        const cap = new Promise<void>((resolve) => {
+          capTimer = window.setTimeout(resolve, BOOT_GATE_CAP_MS);
+        });
+        void Promise.race([Promise.allSettled(needed), cap]).then(() => {
+          clearTimeout(capTimer);
+          delete page.dataset.bootWait;
+          cube.setBootHold(false);
+        });
+      }
+    }
+
+    const bumpPattern = (): void => {
+      setPatternRevision((n) => n + 1);
+      if (themeNow === 'custom') refreshFavicon(true);
+    };
+
+    const onPattern = (): void => {
+      if (themeNow === 'custom') bumpPattern();
+    };
+    cube.addEventListener('pattern', onPattern);
+    onCssToSvgLoaded(bumpPattern);
+    onStickerInsetLoaded(bumpPattern);
+
+    Object.assign(window.cube, createColorConsole({
+      getTheme: () => themeNow,
+      getCustom: () => ({ ...customNow }),
+      getCssResult: () => cube.renderer.customCssResult,
+      getPlasticCssResult: () => cube.renderer.customPlasticCssResult,
+      getImageSizes: () => cube.renderer.customImageSizes,
+      getSaved: () => savedNow,
+      getMainSlots: () => slotsNow,
+      applyTheme,
+      applyCustom,
+      saveCurrent,
+      saveCustom: saveCustomEntry,
+      removeSaved: deleteSavedColor,
+      placeInSlot,
+      setMainSlots,
+      reorderMainSlots,
+      setMenuView,
+      copyText,
+    }));
+
+    return () => {
+      clearTimeout(faviconTimer);
+      clearTimeout(shareResetTimer);
+      cube.removeEventListener('pattern', onPattern);
+    };
+  });
+
+  return {
+    theme,
+    custom,
+    savedColors,
+    mainSlots,
+    menuView,
+    navDirection,
+    surfaceTarget,
+    activePopover,
+    patternRevision,
+    shareCopied,
+    lastLogoFilmRgb,
+    setLastLogoFilmRgb,
+    getCustomSnapshot: () => ({ ...customNow }),
+    applyTheme,
+    applyCustom,
+    setMenuView,
+    openCustomize,
+    openSurfaceMenu,
+    openPopover,
+    closePopover,
+    saveCurrent,
+    saveCustomEntry,
+    deleteSavedColor,
+    placeInSlot,
+    setMainSlots,
+    reorderMainSlots,
+    orbSpecFor,
+    labelForId,
+    refreshFavicon,
+    copyShareLink,
+    prefetchCallbacks,
+  };
+}
