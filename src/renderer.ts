@@ -1486,20 +1486,12 @@ export class Renderer {
           }
         }
         if (!st.insetGeom) continue;
-        const art = insetMod.buildStickerInsetArt(st.insetGeom, spec);
+        const art = insetMod.buildStickerInsetArt(st.insetGeom, spec, `st-ig-${st.pieceIndex}-${st.faceIndex}`);
         st.insetArt = art;
         const g = el('g', { id: `st-inset-${st.pieceIndex}-${st.faceIndex}` });
-        for (const band of art.bands) {
-          const attrs: Record<string, string | number> = {
-            d: band.d,
-            fill: band.fill,
-          };
-          if (band.opacity < 0.996) attrs['fill-opacity'] = band.opacity.toFixed(3);
-          if (band.evenOdd) attrs['fill-rule'] = 'evenodd';
-          g.append(el('path', attrs));
-        }
+        const defNodes = insetMod.appendInsetArtDom(this.#gradients, g, art);
         this.#gradients.append(g);
-        this.#stickerInsetDefs.push(g);
+        this.#stickerInsetDefs.push(...defNodes, g);
       }
     }
     this.#stickerInsetVersion++;

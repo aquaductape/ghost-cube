@@ -47,23 +47,49 @@ export interface StickerInsetGeometry {
   maxV: number;
 }
 
+export interface InsetGradientStop {
+  offset: number;  // 0..1
+  color: string;   // canonical #rrggbb
+  opacity: number; // 0..1
+}
+
+export interface InsetGradientDef {
+  id: string;
+  kind: 'linear' | 'radial';
+  // linear: [x1, y1, x2, y2], radial: [cx, cy, r]
+  coords: readonly number[];
+  stops: readonly InsetGradientStop[];
+}
+
 export interface InsetBandPath {
   d: string;
   fill: string;
   opacity: number;
   evenOdd: boolean;
+  stroke?: string;
+  strokeWidth?: number;
 }
 
 export interface StickerInsetArt {
+  defs: InsetGradientDef[];
   bands: InsetBandPath[];
   shadePath: string | null; // non-null when transparent cutouts exist, so lighting avoids the hole
   outerHex: string;
   hasTransparency: boolean;
 }
 
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
 const fmtNum = (n: number): string => {
   if (!Number.isFinite(n)) return '0';
   const r = Math.round(n * 100) / 100;
+  return Object.is(r, -0) ? '0' : String(r);
+};
+
+const fmtPrec = (n: number, digits = 4): string => {
+  if (!Number.isFinite(n)) return '0';
+  const factor = 10 ** digits;
+  const r = Math.round(n * factor) / factor;
   return Object.is(r, -0) ? '0' : String(r);
 };
 
@@ -596,16 +622,290 @@ function sameStopColor(a: DepthStop, b: DepthStop): boolean {
   return Math.abs(a.r - b.r) <= 1 && Math.abs(a.g - b.g) <= 1 && Math.abs(a.b - b.b) <= 1 && Math.abs(a.a - b.a) <= 0.005;
 }
 
+function lerpDepthStop(a: DepthStop, b: DepthStop, d: number): DepthStop {
+  const span = b.d - a.d;
+  const t = span > 1e-7 ? clamp((d - a.d) / span, 0, 1) : 0;
+  const r = a.r + (b.r - a.r) * t;
+  const g = a.g + (b.g - a.g) * t;
+  const bl = a.b + (b.b - a.b) * t;
+  const al = a.a + (b.a - a.a) * t;
+  return { d, r, g, b: bl, a: al, hex: rgbToHex(r, g, bl) };
+}
+
+// Clip a piecewise-linear depth-stop ramp strictly to [lo, hi], preserving
+// internal hard stops (coincident depth pairs) while truncating cleanly at bounds.
+function clipDepthStops(stops: readonly DepthStop[], lo: number, hi: number): DepthStop[] {
+  if (!stops.length || hi <= lo + 1e-6) return [];
+  const out: DepthStop[] = [];
+  const push = (st: DepthStop) => {
+    const last = out[out.length - 1];
+    if (last && Math.abs(last.d - st.d) <= 1e-6 && sameStopColor(last, st)) return;
+    out.push(st);
+  };
+  for (let i = 0; i < stops.length - 1; i++) {
+    const a = stops[i];
+    const b = stops[i + 1];
+    if (b.d < lo - 1e-6 || a.d > hi + 1e-6) continue;
+    if (Math.abs(b.d - a.d) <= 1e-6) {
+      if (a.d > lo + 1e-6 && a.d < hi - 1e-6) {
+        push(a);
+        push(b);
+      }
+      continue;
+    }
+    const s0 = a.d < lo ? lerpDepthStop(a, b, lo) : a;
+    const s1 = b.d > hi ? lerpDepthStop(a, b, hi) : b;
+    if (s1.d > s0.d + 1e-6) {
+      push(s0);
+      push(s1);
+    }
+  }
+  if (!out.length) {
+    const fallback = stops.find((st) => st.d >= lo - 1e-6) ?? stops[stops.length - 1];
+    return [{ ...fallback, d: lo }, { ...fallback, d: hi }];
+  }
+  return out;
+}
+
+function isUniformStops(stops: readonly DepthStop[]): boolean {
+  if (stops.length <= 1) return true;
+  const first = stops[0];
+  for (let i = 1; i < stops.length; i++) {
+    if (!sameStopColor(first, stops[i])) return false;
+  }
+  return true;
+}
+
+function buildVoronoiGradientBands(
+  edges: readonly Edge2d[],
+  cornerRadius: number,
+  maxInset: number,
+  stops: readonly DepthStop[],
+  scale: number,
+  bleed: number,
+  idPrefix: string,
+  defs: InsetGradientDef[],
+  bands: InsetBandPath[],
+): void {
+  const clipped = clipDepthStops(stops, 0, maxInset);
+  if (!clipped.length) return;
+  const hasTranslucent = clipped.some((st) => st.a > 0.004 && st.a < 0.996);
+  const seamStroke = (hasTranslucent ? 0.003 : 0.008) * scale;
+  const fmtPoly = (poly: readonly Vec2[]): string => {
+    if (poly.length < 3) return '';
+    const f = scale >= 10 ? fmtNum : (v: number) => fmtPrec(v, 4);
+    let d = `M${f(poly[0][0] * scale)} ${f(poly[0][1] * scale)}`;
+    for (let i = 1; i < poly.length; i++) {
+      d += `L${f(poly[i][0] * scale)} ${f(poly[i][1] * scale)}`;
+    }
+    return `${d}Z`;
+  };
+
+  // Single uniform color across the entire sticker depth -> one flat polygon, zero gradients.
+  if (isUniformStops(clipped)) {
+    const st = clipped[0];
+    if (st.a <= 0.004) return;
+    const outer = insetPoly2d(edges, -bleed, cornerRadius);
+    if (outer.length >= 3) {
+      bands.push({ d: fmtPoly(outer), fill: st.hex, opacity: st.a, evenOdd: false });
+    }
+    return;
+  }
+
+  const linearStops: InsetGradientStop[] = clipped.map((st) => ({
+    offset: clamp(st.d / maxInset, 0, 1),
+    color: st.hex,
+    opacity: st.a,
+  }));
+
+  // Check if the rounded inset core survives at depth = cornerRadius (matching geometry.ts).
+  const r = cornerRadius;
+  let core: Vec2[] = [];
+  if (r > 0.004 && r < maxInset - 1e-4) {
+    const box = 6;
+    core = [[-box, -box], [box, -box], [box, box], [-box, box]];
+    for (const e of edges) {
+      core = clipHalfPlane2d(core, e.nx, e.ny, e.k + r);
+      if (!core.length) break;
+    }
+  }
+
+  if (core.length >= 3) {
+    // Exact Minkowski decomposition of a rounded convex polygon S = core ⊕ B(0, r):
+    // Each surviving core edge gets one spliced straight-skeleton Voronoi cell + outer strip
+    // filled with one native SVG <linearGradient>, and each core corner gets an exact circular
+    // pie sector filled with one native SVG <radialGradient>.
+    const nc = core.length;
+    const coreEdges: { a: Vec2; b: Vec2; nx: number; ny: number; ux: number; uy: number; kOuter: number }[] = [];
+    for (let i = 0; i < nc; i++) {
+      const a = core[i];
+      const b = core[(i + 1) % nc];
+      const dx = b[0] - a[0];
+      const dy = b[1] - a[1];
+      const len = Math.hypot(dx, dy);
+      if (len < 1e-6) continue;
+      // `core` is CCW (from clipping a CCW box), so inward normal is (-dy/len, dx/len).
+      const nx = -dy / len;
+      const ny = dx / len;
+      const kOuter = nx * a[0] + ny * a[1] - r;
+      coreEdges.push({ a, b, nx, ny, ux: -nx, uy: -ny, kOuter });
+    }
+
+    const R = r + bleed;
+    const fCoord = scale >= 10 ? fmtNum : (v: number) => fmtPrec(v, 4);
+
+    for (let i = 0; i < coreEdges.length; i++) {
+      const ei = coreEdges[i];
+      let cell: Vec2[] = core;
+      for (let j = 0; j < coreEdges.length; j++) {
+        if (j === i) continue;
+        const ej = coreEdges[j];
+        const dnx = ej.nx - ei.nx;
+        const dny = ej.ny - ei.ny;
+        const dlen = Math.hypot(dnx, dny);
+        if (dlen < 1e-7) continue;
+        cell = clipHalfPlane2d(cell, dnx / dlen, dny / dlen, (ej.kOuter - ei.kOuter) / dlen);
+        if (!cell.length) break;
+      }
+
+      const gradId = `${idPrefix}-e${i}`;
+      defs.push({
+        id: gradId,
+        kind: 'linear',
+        coords: [
+          ei.nx * ei.kOuter * scale,
+          ei.ny * ei.kOuter * scale,
+          ei.nx * (ei.kOuter + maxInset) * scale,
+          ei.ny * (ei.kOuter + maxInset) * scale,
+        ],
+        stops: linearStops,
+      });
+      const fill = `url(#${gradId})`;
+      const aOut: Vec2 = [ei.a[0] + ei.ux * R, ei.a[1] + ei.uy * R];
+      const bOut: Vec2 = [ei.b[0] + ei.ux * R, ei.b[1] + ei.uy * R];
+
+      if (cell.length >= 3) {
+        let edgeIdx = -1;
+        for (let k = 0; k < cell.length; k++) {
+          const cur = cell[k];
+          const nxt = cell[(k + 1) % cell.length];
+          if (Math.hypot(cur[0] - ei.a[0], cur[1] - ei.a[1]) < 1e-3
+            && Math.hypot(nxt[0] - ei.b[0], nxt[1] - ei.b[1]) < 1e-3) {
+            edgeIdx = k;
+            break;
+          }
+        }
+        if (edgeIdx !== -1) {
+          const combined: Vec2[] = [];
+          for (let k = 0; k < cell.length; k++) {
+            combined.push(cell[k]);
+            if (k === edgeIdx) combined.push(aOut, bOut);
+          }
+          bands.push({ d: fmtPoly(combined), fill, opacity: 1, evenOdd: false, stroke: fill, strokeWidth: seamStroke });
+        } else {
+          bands.push({ d: fmtPoly(cell), fill, opacity: 1, evenOdd: false, stroke: fill, strokeWidth: seamStroke });
+          bands.push({ d: fmtPoly([ei.a, aOut, bOut, ei.b]), fill, opacity: 1, evenOdd: false, stroke: fill, strokeWidth: seamStroke });
+        }
+      } else {
+        bands.push({ d: fmtPoly([ei.a, aOut, bOut, ei.b]), fill, opacity: 1, evenOdd: false, stroke: fill, strokeWidth: seamStroke });
+      }
+    }
+
+    // Exact circular corner wedges (depth d = r - ||p - c|| in [0, r]).
+    const cornerClipped = clipDepthStops(stops, 0, r);
+    const cornerUniform = isUniformStops(cornerClipped);
+    const cornerUniformStop = cornerClipped[0];
+    const radialStops: InsetGradientStop[] = cornerUniform
+      ? []
+      : [...cornerClipped].reverse().map((st) => ({
+        offset: clamp(1 - st.d / r, 0, 1),
+        color: st.hex,
+        opacity: st.a,
+      }));
+
+    for (let k = 0; k < coreEdges.length; k++) {
+      if (cornerUniform && (!cornerUniformStop || cornerUniformStop.a <= 0.004)) continue;
+      const prev = coreEdges[(k + coreEdges.length - 1) % coreEdges.length];
+      const curr = coreEdges[k];
+      const c = curr.a;
+      const p0x = (c[0] + prev.ux * R) * scale;
+      const p0y = (c[1] + prev.uy * R) * scale;
+      const p1x = (c[0] + curr.ux * R) * scale;
+      const p1y = (c[1] + curr.uy * R) * scale;
+      const crossZ = prev.ux * curr.uy - prev.uy * curr.ux;
+      const sweep = crossZ >= 0 ? 1 : 0;
+      const rSvg = R * scale;
+      const wedgeD = `M${fCoord(c[0] * scale)} ${fCoord(c[1] * scale)}L${fCoord(p0x)} ${fCoord(p0y)}A${fCoord(rSvg)} ${fCoord(rSvg)} 0 0 ${sweep} ${fCoord(p1x)} ${fCoord(p1y)}Z`;
+
+      if (cornerUniform && cornerUniformStop) {
+        bands.push({
+          d: wedgeD,
+          fill: cornerUniformStop.hex,
+          opacity: cornerUniformStop.a,
+          evenOdd: false,
+          stroke: cornerUniformStop.hex,
+          strokeWidth: seamStroke,
+        });
+      } else {
+        const gradId = `${idPrefix}-c${k}`;
+        defs.push({
+          id: gradId,
+          kind: 'radial',
+          coords: [c[0] * scale, c[1] * scale, r * scale],
+          stops: radialStops,
+        });
+        const fill = `url(#${gradId})`;
+        bands.push({ d: wedgeD, fill, opacity: 1, evenOdd: false, stroke: fill, strokeWidth: seamStroke });
+      }
+    }
+    return;
+  }
+
+  // Sharp polygon (or tiny sliver where cornerRadius >= maxInset): pure straight-skeleton Voronoi cells.
+  const outer = insetPoly2d(edges, -bleed, 0);
+  if (outer.length < 3) return;
+  for (let i = 0; i < edges.length; i++) {
+    const ei = edges[i];
+    let cell: Vec2[] = outer;
+    for (let j = 0; j < edges.length; j++) {
+      if (j === i) continue;
+      const ej = edges[j];
+      const dnx = ej.nx - ei.nx;
+      const dny = ej.ny - ei.ny;
+      const dlen = Math.hypot(dnx, dny);
+      if (dlen < 1e-7) continue;
+      cell = clipHalfPlane2d(cell, dnx / dlen, dny / dlen, (ej.k - ei.k) / dlen);
+      if (!cell.length) break;
+    }
+    if (cell.length < 3) continue;
+    const gradId = `${idPrefix}-e${i}`;
+    defs.push({
+      id: gradId,
+      kind: 'linear',
+      coords: [
+        ei.nx * ei.k * scale,
+        ei.ny * ei.k * scale,
+        ei.nx * (ei.k + maxInset) * scale,
+        ei.ny * (ei.k + maxInset) * scale,
+      ],
+      stops: linearStops,
+    });
+    const fill = `url(#${gradId})`;
+    bands.push({ d: fmtPoly(cell), fill, opacity: 1, evenOdd: false, stroke: fill, strokeWidth: seamStroke });
+  }
+}
+
 export function buildInsetArtFromEdges(
   edges: readonly Edge2d[],
   cornerRadius: number,
   maxInset: number,
   spec: LinearGradientSpec,
-  { scale = INSET_SVG_SCALE, pxToUnits = PX_TO_CUBIES, bleed = 0.006 } = {},
+  { scale = INSET_SVG_SCALE, pxToUnits = PX_TO_CUBIES, bleed = 0.006, idPrefix = 'ig' } = {},
 ): StickerInsetArt {
   const stops = resolveDepthStops(spec, maxInset, pxToUnits);
   const outerHex = stops[0]?.hex ?? '#ffffff';
   const hasTransparency = stops.some((st) => st.a < 0.996);
+  const defs: InsetGradientDef[] = [];
   const bands: InsetBandPath[] = [];
 
   const polyAt = (depth: number): Vec2[] => {
@@ -615,61 +915,56 @@ export function buildInsetArtFromEdges(
     return insetPoly2d(edges, d, cornerRadius);
   };
 
-  const emitBand = (d0: number, d1: number, fill: string, opacity: number, solidStack: boolean) => {
-    if (opacity <= 0.004 || d1 <= d0 + 1e-5 || d0 >= maxInset - 1e-5) return;
-    const outer = polyAt(d0);
-    if (outer.length < 3) return;
-    const outerPath = polyPath2d(outer, scale);
-    if (solidStack || d1 >= maxInset - 1e-4) {
-      bands.push({ d: outerPath, fill, opacity, evenOdd: false });
-      return;
-    }
-    const inner = polyAt(d1);
-    if (inner.length < 3) {
-      bands.push({ d: outerPath, fill, opacity, evenOdd: false });
-      return;
-    }
-    const ring = `${outerPath} ${polyPath2d(inner, scale)}`;
-    bands.push({ d: ring, fill, opacity, evenOdd: true });
-  };
-
-  // Precompute whether ANY stop strictly inside depth `d` has alpha < 1.
-  // When everything inside is opaque, stacked nested polygons produce zero anti-aliasing seams!
-  const transparentInside = (index: number): boolean => {
-    for (let k = index + 1; k < stops.length; k++) {
-      if (stops[k].a < 0.996) return true;
-    }
-    return false;
-  };
-
+  let hasSmoothTransition = false;
   for (let i = 0; i < stops.length - 1; i++) {
     const a = stops[i];
     const b = stops[i + 1];
     if (b.d <= a.d + 1e-5 || a.d >= maxInset - 1e-5) continue;
-    const d0 = a.d;
-    const d1 = Math.min(b.d, maxInset);
-    const needHole = a.a < 0.996 || b.a < 0.996 || transparentInside(i);
+    if (!sameStopColor(a, b)) {
+      hasSmoothTransition = true;
+      break;
+    }
+  }
 
-    if (sameStopColor(a, b)) {
-      emitBand(d0, d1, a.hex, a.a, !needHole);
-    } else {
-      const frac = (d1 - d0) / Math.max(maxInset, 1e-4);
-      const steps = clamp(Math.ceil(frac * 22), 4, 24);
-      for (let s = 0; s < steps; s++) {
-        const t0 = s / steps;
-        const t1 = (s + 1) / steps;
-        const tm = (t0 + t1) * 0.5;
-        const sd0 = d0 + (d1 - d0) * t0;
-        // Slight overlap between consecutive semi-transparent gradient slices prevents hairline gaps.
-        const sd1 = needHole && s + 1 < steps
-          ? Math.min(d1, d0 + (d1 - d0) * t1 + 0.0012)
-          : d0 + (d1 - d0) * t1;
-        const r = a.r + (b.r - a.r) * tm;
-        const g = a.g + (b.g - a.g) * tm;
-        const bl = a.b + (b.b - a.b) * tm;
-        const al = a.a + (b.a - a.a) * tm;
-        emitBand(sd0, sd1, rgbToHex(r, g, bl), al, !needHole);
+  if (hasSmoothTransition) {
+    // True vector per-edge <linearGradient> Voronoi cells + rounded-corner <radialGradient>
+    // wedges: infinite-zoom smooth feathering with zero staircasing/banding.
+    buildVoronoiGradientBands(edges, cornerRadius, maxInset, stops, scale, bleed, idPrefix, defs, bands);
+  } else {
+    // Pure flat hard-stop contours: render as minimal nested polygons with zero internal seams.
+    const emitBand = (d0: number, d1: number, fill: string, opacity: number, solidStack: boolean) => {
+      if (opacity <= 0.004 || d1 <= d0 + 1e-5 || d0 >= maxInset - 1e-5) return;
+      const outer = polyAt(d0);
+      if (outer.length < 3) return;
+      const outerPath = polyPath2d(outer, scale);
+      if (solidStack || d1 >= maxInset - 1e-4) {
+        bands.push({ d: outerPath, fill, opacity, evenOdd: false });
+        return;
       }
+      const inner = polyAt(d1);
+      if (inner.length < 3) {
+        bands.push({ d: outerPath, fill, opacity, evenOdd: false });
+        return;
+      }
+      const ring = `${outerPath} ${polyPath2d(inner, scale)}`;
+      bands.push({ d: ring, fill, opacity, evenOdd: true });
+    };
+
+    const transparentInside = (index: number): boolean => {
+      for (let k = index + 1; k < stops.length; k++) {
+        if (stops[k].a < 0.996) return true;
+      }
+      return false;
+    };
+
+    for (let i = 0; i < stops.length - 1; i++) {
+      const a = stops[i];
+      const b = stops[i + 1];
+      if (b.d <= a.d + 1e-5 || a.d >= maxInset - 1e-5) continue;
+      const d0 = a.d;
+      const d1 = Math.min(b.d, maxInset);
+      const needHole = a.a < 0.996 || b.a < 0.996 || transparentInside(i);
+      emitBand(d0, d1, a.hex, a.a, !needHole);
     }
   }
 
@@ -705,6 +1000,7 @@ export function buildInsetArtFromEdges(
   }
 
   return {
+    defs,
     bands,
     shadePath,
     outerHex,
@@ -712,10 +1008,91 @@ export function buildInsetArtFromEdges(
   };
 }
 
-export function buildStickerInsetArt(geom: StickerInsetGeometry, spec: LinearGradientSpec): StickerInsetArt {
+export function buildStickerInsetArt(
+  geom: StickerInsetGeometry,
+  spec: LinearGradientSpec,
+  idPrefix = 'st-ig',
+): StickerInsetArt {
   return buildInsetArtFromEdges(geom.edges, geom.cornerRadius, geom.maxInset, spec, {
     scale: INSET_SVG_SCALE,
     pxToUnits: PX_TO_CUBIES,
     bleed: 0.006,
+    idPrefix,
   });
+}
+
+// Mount an inset art's gradient <defs> and <path> elements into SVG DOM containers.
+// Returns the appended def elements so callers (e.g. Renderer) can track & clean them up.
+export function appendInsetArtDom(defsTarget: Element, pathsTarget: Element, art: StickerInsetArt): Element[] {
+  const createdDefs: Element[] = [];
+  for (const def of art.defs) {
+    const grad = document.createElementNS(SVG_NS, def.kind === 'linear' ? 'linearGradient' : 'radialGradient');
+    grad.setAttribute('id', def.id);
+    grad.setAttribute('gradientUnits', 'userSpaceOnUse');
+    grad.setAttribute('spreadMethod', 'pad');
+    if (def.kind === 'linear') {
+      grad.setAttribute('x1', fmtPrec(def.coords[0], 4));
+      grad.setAttribute('y1', fmtPrec(def.coords[1], 4));
+      grad.setAttribute('x2', fmtPrec(def.coords[2], 4));
+      grad.setAttribute('y2', fmtPrec(def.coords[3], 4));
+    } else {
+      grad.setAttribute('cx', fmtPrec(def.coords[0], 4));
+      grad.setAttribute('cy', fmtPrec(def.coords[1], 4));
+      grad.setAttribute('r', fmtPrec(def.coords[2], 4));
+    }
+    for (const st of def.stops) {
+      const stopEl = document.createElementNS(SVG_NS, 'stop');
+      stopEl.setAttribute('offset', fmtPrec(st.offset, 4));
+      stopEl.setAttribute('stop-color', st.color);
+      if (st.opacity < 0.996) stopEl.setAttribute('stop-opacity', fmtPrec(st.opacity, 3));
+      grad.append(stopEl);
+    }
+    defsTarget.append(grad);
+    createdDefs.push(grad);
+  }
+  for (const band of art.bands) {
+    const p = document.createElementNS(SVG_NS, 'path');
+    p.setAttribute('d', band.d);
+    p.setAttribute('fill', band.fill);
+    if (band.opacity < 0.996) p.setAttribute('fill-opacity', band.opacity.toFixed(3));
+    if (band.evenOdd) p.setAttribute('fill-rule', 'evenodd');
+    if (band.stroke && band.strokeWidth) {
+      p.setAttribute('stroke', band.stroke);
+      p.setAttribute('stroke-width', fmtPrec(band.strokeWidth, 4));
+      p.setAttribute('stroke-linejoin', 'round');
+      if (band.opacity < 0.996) p.setAttribute('stroke-opacity', band.opacity.toFixed(3));
+    }
+    pathsTarget.append(p);
+  }
+  return createdDefs;
+}
+
+// Serialize an inset art's gradient <defs> and <path> elements to SVG markup strings (for favicon).
+export function formatInsetArtSvg(art: StickerInsetArt): { defs: string; paths: string } {
+  const defStrs: string[] = [];
+  for (const def of art.defs) {
+    const stops = def.stops.map((st) => {
+      const op = st.opacity < 0.996 ? ` stop-opacity="${fmtPrec(st.opacity, 3)}"` : '';
+      return `<stop offset="${fmtPrec(st.offset, 4)}" stop-color="${st.color}"${op}/>`;
+    }).join('');
+    if (def.kind === 'linear') {
+      defStrs.push(
+        `<linearGradient id="${def.id}" gradientUnits="userSpaceOnUse" spreadMethod="pad" x1="${fmtPrec(def.coords[0], 4)}" y1="${fmtPrec(def.coords[1], 4)}" x2="${fmtPrec(def.coords[2], 4)}" y2="${fmtPrec(def.coords[3], 4)}">${stops}</linearGradient>`,
+      );
+    } else {
+      defStrs.push(
+        `<radialGradient id="${def.id}" gradientUnits="userSpaceOnUse" spreadMethod="pad" cx="${fmtPrec(def.coords[0], 4)}" cy="${fmtPrec(def.coords[1], 4)}" r="${fmtPrec(def.coords[2], 4)}">${stops}</radialGradient>`,
+      );
+    }
+  }
+  const pathStrs: string[] = [];
+  for (const band of art.bands) {
+    const op = band.opacity < 0.996 ? ` fill-opacity="${band.opacity.toFixed(3)}"` : '';
+    const rule = band.evenOdd ? ' fill-rule="evenodd"' : '';
+    const stroke = band.stroke && band.strokeWidth
+      ? ` stroke="${band.stroke}" stroke-width="${fmtPrec(band.strokeWidth, 4)}" stroke-linejoin="round"${band.opacity < 0.996 ? ` stroke-opacity="${band.opacity.toFixed(3)}"` : ''}`
+      : '';
+    pathStrs.push(`<path d="${band.d}" fill="${band.fill}"${op}${rule}${stroke}/>`);
+  }
+  return { defs: defStrs.join(''), paths: pathStrs.join('') };
 }

@@ -4,6 +4,7 @@
 //   drag the background spin the whole puzzle (Steady turntable)
 //   wheel button        held down, drag anywhere to spin it the same way, pieces too
 //   two fingers         pinch to zoom, turn to turn the puzzle on the screen, drag to spin it
+//   double-tap & drag   on touch screens, drag down to zoom in, up to zoom out
 //   trackpad            drag two fingers to orbit the puzzle (in one of ORBIT_MODES), with Shift
 //                       to turn it on the screen, pinch to zoom
 //   mouse wheel         zoom
@@ -28,6 +29,12 @@ const ORBIT_SPEED = 0.0075;      // radians per pixel
 const PINCH_AFTER = 20;          // pixels
 const TWIST_AFTER = 10;          // degrees
 const TURNTABLE_SPEED = 0.4 * Math.PI / 180;   // radians per pixel, as Blender's turntable
+// One-finger touch zoom (double-tap then hold and drag vertically, as in Google Maps).
+const TAP_SLOP = 12;             // max finger travel (px) for the first tap to count as a tap
+const TAP_MAX_MS = 280;          // max duration (ms) of the first tap
+const DOUBLE_TAP_MS = 320;       // max gap (ms) from tap 1 release to tap 2 touchstart
+const DOUBLE_TAP_DIST = 48;      // max distance (px) between tap 1 and tap 2
+const ONE_FINGER_ZOOM_SPEED = 0.006;   // log-zoom per vertical pixel (down zooms in, up zooms out)
 
 // Telling, from a trackpad's scroll steps alone, when the fingers leave the
 // pad and when they come back. No browser says. Read off a Mac trackpad at
@@ -94,8 +101,10 @@ const ROLLS: Record<string, Vec2> = {
 // down after that it spins the puzzle.
 // `background` marks a press that spins the puzzle, by dragging the
 // background, and has yet to say so when it ends (see `spun`).
-type Press = { start: Vec2; background?: boolean } & (
-  | { mode: 'orbit' | 'twist' | 'idle' | 'pinched' }
+// `tap` marks a single-finger touch press that can still qualify as tap 1 of a
+// mobile double-tap-and-drag zoom when lifted cleanly.
+type Press = { start: Vec2; background?: boolean; tap?: { at: number; xy: Vec2 } } & (
+  | { mode: 'orbit' | 'twist' | 'zoom' | 'idle' | 'pinched' }
   | { mode: 'pending'; piece: number; point: Vec3 }
 );
 
@@ -134,6 +143,7 @@ export interface ControlSettings { orbitMode: OrbitMode; pickMode: PickMode }
 
 export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode = 'latched', pickMode = 'far' }: Partial<ControlSettings> = {}): ControlSettings {
   let press: Press | null = null;
+  let lastTap: { at: number; xy: Vec2 } | null = null;
   let spinning = false;   // whether the wheel events coming now are a trackpad's
   const settings: ControlSettings = { orbitMode, pickMode };
   // For Steady turntable: horizontal spin direction locked at the start of
@@ -240,20 +250,39 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     }
   };
 
+  const isTouch = (event: Event): boolean =>
+    event.type.startsWith('touch')
+    || ('pointerType' in event && (event as PointerEvent).pointerType === 'touch');
+
   // Touches go through touch events, not pointer events: the renderer moves
   // polygons about in the drawing to keep them in painting order, and a
   // pointer captured by a polygon that moves is let go of, which would end a
   // pinch part way.
   new Gesture(svg, {
-    onDrag: ({ first, last, xy, movement, delta, pinching, event }) => {
+    onDrag: ({ first, last, xy, movement, delta, pinching, canceled, event }) => {
       if (first) {
         // A mouse press would otherwise start selecting the page's text,
         // which the drag then carries across the controls it passes over.
         if (event.type === 'pointerdown') event.preventDefault();
-        if (cube.skipOpening()) return;   // a press during the opening only ends it
-        if (cube.celebrating || cube.resetting) return;   // a celebration or reset plays uninterrupted
+        if (cube.skipOpening()) { lastTap = null; return; }   // a press during the opening only ends it
+        if (cube.celebrating || cube.resetting) { lastTap = null; return; }   // a celebration or reset plays uninterrupted
         const at = local(xy);
-        press = { start: at, mode: 'orbit', background: true };
+        const touch = isTouch(event);
+        const multiTouch = typeof TouchEvent !== 'undefined' && event instanceof TouchEvent && event.touches.length > 1;
+        const now = performance.now();
+        if (touch && !multiTouch && lastTap
+          && now - lastTap.at <= DOUBLE_TAP_MS
+          && Math.hypot(xy[0] - lastTap.xy[0], xy[1] - lastTap.xy[1]) <= DOUBLE_TAP_DIST) {
+          // Second tap of a mobile double-tap-and-drag: hold and slide vertically to zoom.
+          if (event.cancelable) event.preventDefault();
+          lastTap = null;
+          press = { start: at, mode: 'zoom' };
+          svg.classList.add('grabbing');
+          return;
+        }
+        if (!touch || multiTouch) lastTap = null;
+        const tap = touch && !multiTouch ? { at: now, xy: [xy[0], xy[1]] as Vec2 } : undefined;
+        press = { start: at, mode: 'orbit', background: true, tap };
         latchTurntable();
         spun('spinstart');
         // Pressed with the wheel, a piece spins the puzzle as the background does.
@@ -269,13 +298,23 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       }
       if (!press) return;
       if (last) {
+        const dist = Math.hypot(...movement);
         if (press.mode === 'twist') cube.endDrag();
-        if (press.background && press.mode === 'orbit') spun('spinend', Math.hypot(...movement) > DRAG_THRESHOLD);
+        if (press.background && press.mode === 'orbit') spun('spinend', dist > DRAG_THRESHOLD);
+        const now = performance.now();
+        if (press.tap && !canceled && press.mode !== 'twist' && press.mode !== 'pinched' && press.mode !== 'zoom'
+          && dist <= TAP_SLOP && now - press.tap.at <= TAP_MAX_MS) {
+          lastTap = { at: now, xy: [xy[0], xy[1]] };
+        } else {
+          lastTap = null;
+        }
         release();
         return;
       }
       if (pinching || press.mode === 'pinched') return;
-      if (press.mode === 'pending') {
+      if (press.mode === 'zoom') {
+        if (delta[1]) cube.zoomBy(Math.exp(delta[1] * ONE_FINGER_ZOOM_SPEED));
+      } else if (press.mode === 'pending') {
         if (Math.hypot(...movement) > DRAG_THRESHOLD) {
           press = { start: press.start, mode: cube.beginDrag(press.piece, press.point, movement, settings.pickMode) ? 'twist' : 'idle' };
         }
@@ -294,6 +333,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       const fingers = type.startsWith('touch') || type.startsWith('pointer');
       let was = memo as Pinch | undefined;
       if (first) {
+        lastTap = null;
         if (cube.celebrating || cube.resetting) return undefined;
         if (type !== 'wheel') {
           if (press?.mode === 'twist') cube.endDrag();

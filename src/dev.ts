@@ -22,8 +22,6 @@ const SHOW_WHEEL = false;
 const WHEEL_GAP = 250;     // ms without a step that ends a scroll, for the readout
 const WHEEL_KEEP = 3000;   // steps kept for copying
 const AXIS_REACH = 2.7;   // cubies from the centre each way, the puzzle being 1.5
-// On a phone, or a window as narrow as one, the sections start closed.
-const SMALL = '(pointer: coarse), (max-width: 600px)';
 
 export function devPanel(settings: ControlSettings, cube: GhostCube): void {
   const panel = document.createElement('div');
@@ -32,12 +30,11 @@ export function devPanel(settings: ControlSettings, cube: GhostCube): void {
   panel.setAttribute('aria-label', 'Developer settings');
 
   // A part of the panel that folds away: its name, always shown, which opens
-  // and closes the rest.
-  const startOpen = !matchMedia(SMALL).matches;
+  // and closes the rest (starts collapsed).
   const section = (name: string, id: string, ...body: HTMLElement[]): HTMLDetailsElement => {
     const details = document.createElement('details');
     details.className = 'dev-section';
-    details.open = startOpen;
+    details.open = false;
     const head = document.createElement('summary');
     head.className = 'dev-head';
     const label = document.createElement('span');

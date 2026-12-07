@@ -277,23 +277,19 @@ export function ghostOrbSvg(
     defs.append(mask);
 
     const insetLayer = svgEl('g', { mask: `url(#${id}m)` });
-    for (const tile of polygons) {
+    polygons.forEach((tile, tileIdx) => {
       if (!tile.edges) {
         tile.edges = insetMod.edgesFromPoly2d(tile.sharp2d);
         tile.maxInset = insetMod.maxInsetDepth(tile.edges, 1.5);
       }
-      if (!tile.maxInset || tile.maxInset < 1e-4) continue;
+      if (!tile.maxInset || tile.maxInset < 1e-4) return;
       const art = insetMod.buildInsetArtFromEdges(tile.edges, tile.cornerRadius, tile.maxInset, insetSpec, {
         scale: 1,
         bleed: 0.045,
+        idPrefix: `${id}ig${tileIdx}`,
       });
-      for (const band of art.bands) {
-        const attrs: Record<string, string> = { d: band.d, fill: band.fill };
-        if (band.opacity < 0.996) attrs['fill-opacity'] = band.opacity.toFixed(3);
-        if (band.evenOdd) attrs['fill-rule'] = 'evenodd';
-        insetLayer.append(svgEl('path', attrs));
-      }
-    }
+      insetMod.appendInsetArtDom(defs, insetLayer, art);
+    });
     scaled.append(insetLayer);
   } else {
     for (const tile of polygons) {

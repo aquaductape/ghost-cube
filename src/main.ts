@@ -1125,12 +1125,14 @@ function renderPatternDotSvg(cssPattern: string, idPrefix: string): SVGSVGElemen
 
 let dotSquareEdges: readonly Edge2d[] | null = null;
 
-function renderInsetDotSvg(spec: LinearGradientSpec, backingHex: string, insetMod: StickerInsetModule): SVGSVGElement {
+function renderInsetDotSvg(spec: LinearGradientSpec, backingHex: string, insetMod: StickerInsetModule, idPrefix: string): SVGSVGElement {
   dotSquareEdges ??= insetMod.edgesFromPoly2d([[-1, -1], [1, -1], [1, 1], [-1, 1]]);
   const icon = document.createElementNS(SVG_NS, 'svg');
   icon.setAttribute('viewBox', '-1 -1 2 2');
   icon.setAttribute('aria-hidden', 'true');
   icon.classList.add('dot-svg');
+  const defs = document.createElementNS(SVG_NS, 'defs');
+  icon.append(defs);
   const bg = document.createElementNS(SVG_NS, 'rect');
   bg.setAttribute('x', '-1');
   bg.setAttribute('y', '-1');
@@ -1138,15 +1140,13 @@ function renderInsetDotSvg(spec: LinearGradientSpec, backingHex: string, insetMo
   bg.setAttribute('height', '2');
   bg.setAttribute('fill', backingHex);
   icon.append(bg);
-  const art = insetMod.buildInsetArtFromEdges(dotSquareEdges, 0.2, 1, spec, { scale: 1, pxToUnits: 1 / 48, bleed: 0.04 });
-  for (const band of art.bands) {
-    const p = document.createElementNS(SVG_NS, 'path');
-    p.setAttribute('d', band.d);
-    p.setAttribute('fill', band.fill);
-    if (band.opacity < 0.996) p.setAttribute('fill-opacity', band.opacity.toFixed(3));
-    if (band.evenOdd) p.setAttribute('fill-rule', 'evenodd');
-    icon.append(p);
-  }
+  const art = insetMod.buildInsetArtFromEdges(dotSquareEdges, 0.2, 1, spec, {
+    scale: 1,
+    pxToUnits: 1 / 48,
+    bleed: 0.04,
+    idPrefix: `${idPrefix}-ig`,
+  });
+  insetMod.appendInsetArtDom(defs, icon, art);
   return icon;
 }
 
@@ -1169,7 +1169,7 @@ function setDotPreview(
       }
       const insetSpec = insetMod.parseLinearGradientSpec(cssPattern);
       const dotSvg = insetSpec
-        ? renderInsetDotSvg(insetSpec, custom.plastic, insetMod)
+        ? renderInsetDotSvg(insetSpec, custom.plastic, insetMod, idPrefix)
         : renderPatternDotSvg(cssPattern, idPrefix);
       if (dotSvg) dot.prepend(dotSvg);
       return;
@@ -1203,16 +1203,14 @@ function loadInsetGradientForm(): Promise<InsetGradientFormHandle> {
                 anchor: opts.anchor,
                 label: opts.label,
                 hex: opts.hex,
-                alpha: true,
-                alphaValue: opts.alphaValue,
                 onChange: opts.onChange,
                 onCommit: opts.onCommit,
               });
             });
           },
-          syncColorPicker: (target, hex, alphaValue) => {
+          syncColorPicker: (target, hex) => {
             if (pickerModule?.getActivePickerTarget() === target) {
-              pickerModule.syncColorPicker(hex, undefined, alphaValue);
+              pickerModule.syncColorPicker(hex);
             }
           },
           onChange: (spec, css, commit) => {

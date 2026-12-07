@@ -132,19 +132,8 @@ export interface ColorConsoleBridge {
 
 const isBuiltin = (name: string): name is BuiltinTheme => name in THEMES;
 
-// Fresh baseline for every new `cube.color(...)` input so nothing leaks from previous calls.
-const CLEAN_SLATE: CustomTheme = {
-  stickers: '#ffffff',
-  plastic: '#15171c',
-  metallic: false,
-  logo: true,
-  logoColor: null,
-  stickerCss: null,
-  stickerAlign: false,
-  stickerInset: false,
-  plasticCss: null,
-  plasticAlign: false,
-};
+// Clean white canvas under transparent sticker patterns (rather than inheriting a prior sticker colour).
+const TRANSPARENT_STICKER_CANVAS = '#ffffff';
 
 function resolveColor(input: ColorInput, field: string): string {
   const hex = parseColorInput(input);
@@ -251,7 +240,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
         }
       });
       return target === 'stickers'
-        ? { stickers: CLEAN_SLATE.stickers, stickerCss: normalized, metallic: false }
+        ? { stickers: TRANSPARENT_STICKER_CANVAS, stickerCss: normalized, metallic: false }
         : { plasticCss: normalized, metallic: false };
     }
     const res = compile(normalized, {
@@ -280,19 +269,12 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
     }
     if (target === 'stickers') {
       // Always use a clean white canvas under transparent patterns rather than inheriting a prior sticker colour.
-      const stickers = res.opaque && res.representativeColor ? res.representativeColor : CLEAN_SLATE.stickers;
+      const stickers = res.opaque && res.representativeColor ? res.representativeColor : TRANSPARENT_STICKER_CANVAS;
       return { stickers, stickerCss: normalized, metallic: false };
     }
     const patch: Partial<CustomTheme> = { plasticCss: normalized, metallic: false };
     if (res.opaque && res.representativeColor) patch.plastic = res.representativeColor;
     return patch;
-  };
-
-  // Apply a fresh custom theme from a clean slate (no leftover body/logo/metallic/sticker colours).
-  const freshCustom = (patch: Partial<CustomTheme>): ColorStateSnapshot => {
-    bridge.applyCustom({ ...CLEAN_SLATE, ...patch });
-    if (bridge.getTheme() !== 'custom') bridge.applyTheme('custom');
-    return snapshot();
   };
 
   // Seed custom state from the active built-in before applying a partial edit.
@@ -302,6 +284,17 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
     bridge.applyCustom({ ...base, ...patch });
     if (active !== 'custom') bridge.applyTheme('custom');
     return snapshot();
+  };
+
+  const applyBodyArg = (patch: Partial<CustomTheme>, body: ColorInput): void => {
+    if (typeof body === 'string' && isSurfaceArt(body)) {
+      Object.assign(patch, { plasticAlign: false }, patchFromArt(body, 'plastic'));
+    } else {
+      patch.plastic = resolveColor(body, 'body');
+      patch.plasticCss = null;
+      patch.plasticAlign = false;
+      patch.metallic = false;
+    }
   };
 
   const extractCode = (codeOrUrl: string): CustomTheme | null => {
@@ -335,33 +328,36 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
         return snapshot();
       }
       if (isSurfaceArt(input)) {
-        const patch = patchFromArt(input, 'stickers');
-        if (body !== undefined) {
-          if (typeof body === 'string' && isSurfaceArt(body)) Object.assign(patch, patchFromArt(body, 'plastic'));
-          else patch.plastic = resolveColor(body, 'body');
-        }
-        return freshCustom(patch);
+        const patch: Partial<CustomTheme> = {
+          stickerAlign: false,
+          stickerInset: false,
+          ...patchFromArt(input, 'stickers'),
+        };
+        if (body !== undefined) applyBodyArg(patch, body);
+        return editCustom(patch);
       }
-      const stickers = resolveColor(input, 'sticker');
-      if (body !== undefined) {
-        if (typeof body === 'string' && isSurfaceArt(body)) {
-          return freshCustom({ stickers, ...patchFromArt(body, 'plastic') });
-        }
-        return freshCustom({ stickers, plastic: resolveColor(body, 'body') });
-      }
-      return freshCustom({ stickers });
+      const patch: Partial<CustomTheme> = {
+        stickers: resolveColor(input, 'sticker'),
+        stickerCss: null,
+        stickerAlign: false,
+        stickerInset: false,
+        metallic: false,
+      };
+      if (body !== undefined) applyBodyArg(patch, body);
+      return editCustom(patch);
     }
 
     if (typeof input === 'object' && input !== null) {
       if ('l' in input && 'c' in input && 'h' in input) {
-        const stickers = resolveColor(input as Oklch, 'sticker');
-        if (body !== undefined) {
-          if (typeof body === 'string' && isSurfaceArt(body)) {
-            return freshCustom({ stickers, ...patchFromArt(body, 'plastic') });
-          }
-          return freshCustom({ stickers, plastic: resolveColor(body, 'body') });
-        }
-        return freshCustom({ stickers });
+        const patch: Partial<CustomTheme> = {
+          stickers: resolveColor(input as Oklch, 'sticker'),
+          stickerCss: null,
+          stickerAlign: false,
+          stickerInset: false,
+          metallic: false,
+        };
+        if (body !== undefined) applyBodyArg(patch, body);
+        return editCustom(patch);
       }
       const rec = input as ColorPatch;
       const patch: Partial<CustomTheme> = {};
@@ -369,7 +365,6 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       const bodyArtInput = 'bodySvg' in rec ? rec.bodySvg : ('bodyCss' in rec ? rec.bodyCss : ('plasticCss' in rec ? rec.plasticCss : undefined));
       const stickerInput = rec.stickers ?? rec.finish;
       const bodyInput = rec.body ?? rec.plastic;
-      const resetsSurface = artInput !== undefined || stickerInput !== undefined;
       if (artInput !== undefined) {
         if (artInput === null || !artInput.trim()) {
           patch.stickerCss = null;
@@ -432,7 +427,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       if ('logoColor' in rec && rec.logoColor !== undefined) {
         patch.logoColor = resolveLogoColor(rec.logoColor);
       }
-      return resetsSurface ? freshCustom(patch) : editCustom(patch);
+      return editCustom(patch);
     }
 
     throw new Error('Expected a theme name, colour string/OKLCH object, share code, or options object.');

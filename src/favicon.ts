@@ -108,17 +108,19 @@ export function faviconSvg(
     if (insetSpec && insetMod) {
       defsParts.push(`<clipPath id="fav-stickers">${polygons.join('')}</clipPath>`);
       const paths: string[] = [];
-      for (const tile of tiles) {
+      tiles.forEach((tile, tileIdx) => {
         const edges = insetMod.edgesFromPoly2d(tile.sharp2d);
         const maxInset = insetMod.maxInsetDepth(edges, 1.5);
-        if (maxInset < 1e-4) continue;
-        const art = insetMod.buildInsetArtFromEdges(edges, tile.cornerRadius, maxInset, insetSpec, { scale: 1, bleed: 0.01 });
-        for (const band of art.bands) {
-          const op = band.opacity < 0.996 ? ` fill-opacity="${band.opacity.toFixed(3)}"` : '';
-          const rule = band.evenOdd ? ' fill-rule="evenodd"' : '';
-          paths.push(`<path d="${band.d}" fill="${band.fill}"${op}${rule}/>`);
-        }
-      }
+        if (maxInset < 1e-4) return;
+        const art = insetMod.buildInsetArtFromEdges(edges, tile.cornerRadius, maxInset, insetSpec, {
+          scale: 1,
+          bleed: 0.01,
+          idPrefix: `fav-ig-${tileIdx}`,
+        });
+        const rendered = insetMod.formatInsetArtSvg(art);
+        if (rendered.defs) defsParts.push(rendered.defs);
+        if (rendered.paths) paths.push(rendered.paths);
+      });
       baseStickers = '';
       stickerLayer = `<g clip-path="url(#fav-stickers)">${paths.join('')}</g>`;
     } else if (cssPattern && !awaitingInset) {
