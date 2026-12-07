@@ -191,7 +191,16 @@ export const InsetGradientForm: VoidComponent<InsetGradientFormProps> = (props) 
   const clampedIdx = createMemo(() => clamp(activeIdx(), 0, Math.max(0, props.spec.stops.length - 1)));
   const range = createMemo(() => trackRange(props.spec));
   const activeStop = createMemo(() => props.spec.stops[clampedIdx()]);
-  const clusters = createMemo(() => buildStopClusters(props.spec.stops));
+  const clusters = createMemo(() => buildStopClusters(props.spec.stops), {
+    equals: (a, b) =>
+      a.length === b.length &&
+      a.every((c, i) => (
+        c.start === b[i].start &&
+        c.end === b[i].end &&
+        c.leftIdx === b[i].leftIdx &&
+        c.rightIdx === b[i].rightIdx
+      )),
+  });
   const activeCluster = createMemo(() => clusterForIndex(props.spec.stops, clampedIdx()));
   const isPair = createMemo(() => {
     const c = activeCluster();
@@ -221,14 +230,11 @@ export const InsetGradientForm: VoidComponent<InsetGradientFormProps> = (props) 
 
   // Keep open inset-stop color picker synced when switching selected stop pin/pair side.
   createEffect(
-    () => ({ st: activeStop(), open: isSwatchPickerOpen() }),
-    ({ st, open }) => {
-      if (!st || !open) return;
-      const curPop = theme.activePopover();
-      if (curPop?.kind === 'color' && curPop.target === 'inset-stop') {
-        if (curPop.hex !== st.color || Math.abs(curPop.alphaValue - st.alpha) > 0.002) {
-          theme.openPopover({ ...curPop, hex: st.color, alphaValue: st.alpha });
-        }
+    () => ({ st: activeStop(), curPop: theme.activePopover() }),
+    ({ st, curPop }) => {
+      if (!st || curPop?.kind !== 'color' || curPop.target !== 'inset-stop') return;
+      if (curPop.hex !== st.color || Math.abs(curPop.alphaValue - st.alpha) > 0.002) {
+        theme.openPopover({ ...curPop, hex: st.color, alphaValue: st.alpha });
       }
     },
   );

@@ -216,8 +216,8 @@ function hardPairForIndex(stops: readonly PatternStop[], targetIdx: number): [nu
 }
 
 type PinEntry =
-  | { kind: 'single'; idx: number; stop: PatternStop }
-  | { kind: 'split'; leftIdx: number; rightIdx: number; left: PatternStop; right: PatternStop };
+  | { kind: 'single'; idx: number }
+  | { kind: 'split'; leftIdx: number; rightIdx: number };
 
 type ActivePicker = { target: 'pe-base' | 'pe-stop'; anchor: HTMLElement } | null;
 
@@ -422,22 +422,35 @@ export const PatternEditor: VoidComponent<PatternEditorProps> = (props) => {
     return `${l.repeating ? 'repeating-' : ''}linear-gradient(90deg, ${rampStops})`;
   });
 
-  const pinEntries = createMemo<PinEntry[]>(() => {
-    const l = activeLayer();
-    if (!l) return [];
-    const out: PinEntry[] = [];
-    let i = 0;
-    while (i < l.stops.length) {
-      if (isHardPair(l.stops, i)) {
-        out.push({ kind: 'split', leftIdx: i, rightIdx: i + 1, left: l.stops[i], right: l.stops[i + 1] });
-        i += 2;
-      } else {
-        out.push({ kind: 'single', idx: i, stop: l.stops[i] });
-        i += 1;
+  const pinEntries = createMemo<PinEntry[]>(
+    () => {
+      const l = activeLayer();
+      if (!l) return [];
+      const out: PinEntry[] = [];
+      let i = 0;
+      while (i < l.stops.length) {
+        if (isHardPair(l.stops, i)) {
+          out.push({ kind: 'split', leftIdx: i, rightIdx: i + 1 });
+          i += 2;
+        } else {
+          out.push({ kind: 'single', idx: i });
+          i += 1;
+        }
       }
-    }
-    return out;
-  });
+      return out;
+    },
+    {
+      equals: (a, b) =>
+        a.length === b.length &&
+        a.every((e, i) => {
+          const o = b[i];
+          if (e.kind !== o.kind) return false;
+          return e.kind === 'single'
+            ? e.idx === (o as typeof e).idx
+            : e.leftIdx === (o as typeof e).leftIdx && e.rightIdx === (o as typeof e).rightIdx;
+        }),
+    },
+  );
 
   const activeHardPair = createMemo(() => {
     const l = activeLayer();
@@ -935,29 +948,36 @@ export const PatternEditor: VoidComponent<PatternEditorProps> = (props) => {
                         when={entry.kind === 'split' ? entry : null}
                         fallback={(() => {
                           const single = entry as Extract<PinEntry, { kind: 'single' }>;
+                          const stop = () => layer().stops[single.idx];
                           const isActive = () => single.idx === safeStopIdx();
                           return (
-                            <button
-                              type="button"
-                              class={[
-                                'pe-pin absolute top-0 w-[18px] h-[24px] p-0 border-0 bg-transparent -translate-x-1/2 pointer-events-auto cursor-ew-resize touch-none transition-transform duration-100 hover:z-[3] hover:-translate-y-[1px]',
-                                isActive() ? 'z-[4]' : 'z-[1]',
-                              ]}
-                              style={{ left: `${stopToTrackPct(single.stop, trackRange().max)}%` }}
-                              title={`${stopColorCss(single.stop)} @ ${fmt(single.stop.pos)}${single.stop.unit} (drag to neighbor for hard stop)`}
-                              aria-label={`Stop ${single.idx + 1} at ${fmt(single.stop.pos)}${single.stop.unit}`}
-                              onPointerDown={(ev) => onSinglePinDown(ev, single.idx)}
-                              onDblClick={(ev) => {
-                                ev.stopPropagation();
-                                deleteStopAt(single.idx);
-                              }}
-                            >
-                              <SinglePinSvg stop={single.stop} active={isActive()} />
-                            </button>
+                            <Show when={stop()}>
+                              {(st) => (
+                                <button
+                                  type="button"
+                                  class={[
+                                    'pe-pin absolute top-0 w-[18px] h-[24px] p-0 border-0 bg-transparent -translate-x-1/2 pointer-events-auto cursor-ew-resize touch-none transition-transform duration-100 hover:z-[3] hover:-translate-y-[1px]',
+                                    isActive() ? 'z-[4]' : 'z-[1]',
+                                  ]}
+                                  style={{ left: `${stopToTrackPct(st(), trackRange().max)}%` }}
+                                  title={`${stopColorCss(st())} @ ${fmt(st().pos)}${st().unit} (drag to neighbor for hard stop)`}
+                                  aria-label={`Stop ${single.idx + 1} at ${fmt(st().pos)}${st().unit}`}
+                                  onPointerDown={(ev) => onSinglePinDown(ev, single.idx)}
+                                  onDblClick={(ev) => {
+                                    ev.stopPropagation();
+                                    deleteStopAt(single.idx);
+                                  }}
+                                >
+                                  <SinglePinSvg stop={st()} active={isActive()} />
+                                </button>
+                              )}
+                            </Show>
                           );
                         })()}
                       >
                         {(sp) => {
+                          const leftStop = () => layer().stops[sp().leftIdx];
+                          const rightStop = () => layer().stops[sp().rightIdx];
                           const activeSide = (): 'left' | 'right' | null => {
                             const si = safeStopIdx();
                             if (si === sp().leftIdx) return 'left';
@@ -965,24 +985,26 @@ export const PatternEditor: VoidComponent<PatternEditorProps> = (props) => {
                             return null;
                           };
                           return (
-                            <button
-                              type="button"
-                              class={[
-                                'pe-pin absolute top-0 w-[20px] h-[24px] p-0 border-0 bg-transparent -translate-x-1/2 pointer-events-auto cursor-ew-resize touch-none transition-transform duration-100 hover:z-[3] hover:-translate-y-[1px]',
-                                activeSide() ? 'z-[4]' : 'z-[1]',
-                              ]}
-                              style={{ left: `${stopToTrackPct(sp().left, trackRange().max)}%` }}
-                              title={`Hard stop @ ${fmt(sp().left.pos)}${sp().left.unit} — tap to toggle left/right, drag left or right to peel`}
-                              aria-label={`Hard stop ${sp().leftIdx + 1} and ${sp().rightIdx + 1} at ${fmt(sp().left.pos)}${sp().left.unit}`}
-                              onPointerDown={(ev) => onSplitPinDown(ev, sp().leftIdx, sp().rightIdx)}
-                              onDblClick={(ev) => {
-                                ev.stopPropagation();
-                                const drop = safeStopIdx() === sp().rightIdx ? sp().rightIdx : sp().leftIdx;
-                                deleteStopAt(drop);
-                              }}
-                            >
-                              <SplitPinSvg left={sp().left} right={sp().right} activeSide={activeSide()} />
-                            </button>
+                            <Show when={leftStop() && rightStop()}>
+                              <button
+                                type="button"
+                                class={[
+                                  'pe-pin absolute top-0 w-[20px] h-[24px] p-0 border-0 bg-transparent -translate-x-1/2 pointer-events-auto cursor-ew-resize touch-none transition-transform duration-100 hover:z-[3] hover:-translate-y-[1px]',
+                                  activeSide() ? 'z-[4]' : 'z-[1]',
+                                ]}
+                                style={{ left: `${stopToTrackPct(leftStop(), trackRange().max)}%` }}
+                                title={`Hard stop @ ${fmt(leftStop().pos)}${leftStop().unit} — tap to toggle left/right, drag left or right to peel`}
+                                aria-label={`Hard stop ${sp().leftIdx + 1} and ${sp().rightIdx + 1} at ${fmt(leftStop().pos)}${leftStop().unit}`}
+                                onPointerDown={(ev) => onSplitPinDown(ev, sp().leftIdx, sp().rightIdx)}
+                                onDblClick={(ev) => {
+                                  ev.stopPropagation();
+                                  const drop = safeStopIdx() === sp().rightIdx ? sp().rightIdx : sp().leftIdx;
+                                  deleteStopAt(drop);
+                                }}
+                              >
+                                <SplitPinSvg left={leftStop()} right={rightStop()} activeSide={activeSide()} />
+                              </button>
+                            </Show>
                           );
                         }}
                       </Show>

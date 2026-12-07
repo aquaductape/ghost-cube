@@ -16,10 +16,11 @@ export interface PopoverProps {
 
 export const Popover: ParentComponent<PopoverProps> = (props) => {
   let hostEl: HTMLDivElement | undefined;
+  let currentAnchor: HTMLElement | undefined;
 
   const position = (): void => {
     const el = hostEl;
-    const anchor = props.anchor;
+    const anchor = currentAnchor;
     if (!el || !anchor) return;
     const anchorRect = anchor.getBoundingClientRect();
     const navRect = anchor.closest('nav')?.getBoundingClientRect();
@@ -43,9 +44,11 @@ export const Popover: ParentComponent<PopoverProps> = (props) => {
 
   createEffect(
     () => props.anchor,
-    () => {
+    (anchor) => {
+      currentAnchor = anchor;
       position();
-      requestAnimationFrame(position);
+      const raf = requestAnimationFrame(position);
+      return () => cancelAnimationFrame(raf);
     },
   );
 
@@ -56,7 +59,7 @@ export const Popover: ParentComponent<PopoverProps> = (props) => {
     const onOutsidePointerDown = (event: PointerEvent): void => {
       const target = event.target as Node | null;
       if (!target || !hostEl) return;
-      if (hostEl.contains(target) || props.anchor.contains(target)) return;
+      if (hostEl.contains(target) || currentAnchor?.contains(target)) return;
       // Let clicks on another popover trigger switch cleanly without double-toggling.
       if (target instanceof Element && target.closest('[data-popover-trigger]')) return;
       props.onClose();
@@ -66,9 +69,9 @@ export const Popover: ParentComponent<PopoverProps> = (props) => {
       if (event.key !== 'Escape') return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      const anchor = props.anchor;
+      const anchor = currentAnchor;
       props.onClose();
-      anchor.focus();
+      anchor?.focus();
     };
 
     const ro = new ResizeObserver(position);

@@ -1,7 +1,7 @@
 // Surface customization sub-menu (Stickers / Body): Color picker trigger,
 // Inset toggle + lazy Solid InsetGradientForm, Align faces trigger, and CSS/SVG/color paste bar.
 
-import { Loading, Show, createEffect, createMemo, createSignal, lazy, onSettled, useContext } from 'solid-js';
+import { Loading, Show, createEffect, createMemo, createSignal, onSettled, useContext } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
 import { hexAlpha, parseColorInput, stripHexAlpha } from '../color';
 import {
@@ -20,7 +20,7 @@ import { ColorDot } from '../ui/ColorDot';
 import { ChevronLeftIcon, CloseIcon } from '../ui/icons';
 import { BTN_COLOR_PICK, BTN_ICON, BTN_PILL, ariaBool } from '../ui/styles';
 
-const LazyInsetGradientForm = lazy(() => import('./editors/InsetGradientForm'));
+import { LazyInsetGradientForm } from './editors/lazy-editors';
 
 export const SurfaceMenu: VoidComponent = () => {
   const { engine, theme } = useContext(AppContext);
@@ -50,23 +50,23 @@ export const SurfaceMenu: VoidComponent = () => {
 
   const hideAlign = createMemo(() => !activeCss() || insetOn());
 
-  const [pasteDraft, setPasteDraft] = createSignal('');
-  const [invalidInput, setInvalidInput] = createSignal(false);
   const [pasteFocused, setPasteFocused] = createSignal(false);
+  const syncedCssText = createMemo(() => {
+    void theme.surfaceTarget();
+    const css = activeCss();
+    return css ? css.replace(/\s+/g, ' ').trim() : '';
+  });
+  const [localDraft, setLocalDraft] = createSignal('');
+  const pasteDraft = createMemo(() => (pasteFocused() ? localDraft() : syncedCssText()));
+  const [invalidInput, setInvalidInput] = createSignal(() => {
+    void syncedCssText();
+    void pasteFocused();
+    return false;
+  });
 
   let codeTimer: number | undefined;
   let applySeq = 0;
   let insetToggleSeq = 0;
-
-  // Keep draft synchronized with external CSS changes when the textarea is not focused.
-  createEffect(
-    () => ({ css: activeCss(), target: theme.surfaceTarget(), focused: pasteFocused() }),
-    ({ css, focused }) => {
-      if (focused) return;
-      setInvalidInput(false);
-      setPasteDraft(css ? css.replace(/\s+/g, ' ').trim() : '');
-    },
-  );
 
   // Trigger lazy inset chunk load if inset is active with CSS before the module has loaded.
   createEffect(
@@ -390,6 +390,7 @@ export const SurfaceMenu: VoidComponent = () => {
             value={pasteDraft()}
             class="flex-1 min-w-0 h-full py-[7px] border-0 outline-none bg-transparent text-ink font-mono text-[0.78rem] leading-[1.35] resize-none whitespace-nowrap overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden placeholder:text-muted placeholder:font-sans placeholder:text-[0.8rem]"
             onFocus={() => {
+              setLocalDraft(syncedCssText());
               setPasteFocused(true);
               void loadCssToSvg();
             }}
@@ -403,7 +404,7 @@ export const SurfaceMenu: VoidComponent = () => {
               const start = pasteEl.selectionStart ?? pasteEl.value.length;
               const end = pasteEl.selectionEnd ?? pasteEl.value.length;
               const nextVal = pasteEl.value.slice(0, start) + compact + pasteEl.value.slice(end);
-              setPasteDraft(nextVal);
+              setLocalDraft(nextVal);
               pasteEl.value = nextVal;
               const caret = start + compact.length;
               pasteEl.setSelectionRange(caret, caret);
@@ -421,7 +422,7 @@ export const SurfaceMenu: VoidComponent = () => {
                 el.value = val;
                 el.setSelectionRange(before.length, before.length);
               }
-              setPasteDraft(val);
+              setLocalDraft(val);
               setInvalidInput(false);
               codeTimer = window.setTimeout(() => {
                 codeTimer = undefined;
@@ -473,7 +474,7 @@ export const SurfaceMenu: VoidComponent = () => {
                 clearTimeout(codeTimer);
                 codeTimer = undefined;
                 setInvalidInput(false);
-                setPasteDraft('');
+                setLocalDraft('');
                 applySurfaceCode('', { commit: true });
                 pasteEl?.focus();
               }}

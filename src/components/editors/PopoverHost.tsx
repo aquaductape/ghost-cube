@@ -2,16 +2,14 @@
 // Mounts ColorPicker and FaceAlignPopover via Solid lazy() inside <Loading>
 // and our shared <Popover> primitive, preserving instant startup chunk splitting.
 
-import { Loading, Show, createEffect, createMemo, lazy, onSettled, useContext } from 'solid-js';
+import { Loading, Show, createEffect, createMemo, onSettled, useContext } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
 import { hexAlpha, stripHexAlpha, withHexAlpha } from '../../color';
 import { autoLogoColorForCustom } from '../../renderer';
 import { AppContext } from '../../state/app-context';
 import type { ColorPopoverRequest, PickerTarget } from '../../state/theme-store';
 import { Popover } from '../../ui/Popover';
-
-const LazyColorPickerBody = lazy(() => import('./ColorPicker'));
-const LazyFaceAlignPopover = lazy(() => import('./FaceAlignPopover'));
+import { LazyColorPickerBody, LazyFaceAlignPopover, LazyInsetGradientForm } from './lazy-editors';
 
 export const PopoverHost: VoidComponent = () => {
   const { theme } = useContext(AppContext);
@@ -39,9 +37,9 @@ export const PopoverHost: VoidComponent = () => {
 
   onSettled(() => {
     const prefetch = (): void => {
-      void import('./ColorPicker');
-      void import('./FaceAlignPopover');
-      void import('./InsetGradientForm');
+      void LazyColorPickerBody.preload();
+      void LazyFaceAlignPopover.preload();
+      void LazyInsetGradientForm.preload();
     };
     theme.prefetchCallbacks.add(prefetch);
     return () => { theme.prefetchCallbacks.delete(prefetch); };
