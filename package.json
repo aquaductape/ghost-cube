@@ -10,13 +10,19 @@
     "test:safari": "node tests/safari-input.mjs"
   },
   "devDependencies": {
+    "@solidjs/diagnostics": "^2.0.5",
+    "@solidjs/vite-plugin": "^3.0.1",
+    "@tailwindcss/vite": "^4.3.5",
     "selenium-webdriver": "^4.54.0",
+    "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
     "vite": "^8.4.1"
   },
   "dependencies": {
+    "@solidjs/web": "^2.0.5",
     "@use-gesture/vanilla": "^10.3.1",
     "preact": "^11.3.0",
-    "react-colorful": "^5.9.0"
+    "react-colorful": "^5.9.0",
+    "solid-js": "^2.0.5"
   }
 }

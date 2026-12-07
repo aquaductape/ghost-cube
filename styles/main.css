@@ -1,264 +1,7 @@
-/* Light and dark. Every colour is a light-dark() pair, so the page follows the
-   system setting by default; the toggle pins one or the other by setting
-   data-scheme on <html>. */
-:root {
-  color-scheme: light dark;
-  --ink: light-dark(#16181d, #eceef2);
-  --ink-inverse: light-dark(#fff, #16181d);
-  --muted: light-dark(#5f6672, #9ba2ae);
-  --surface: light-dark(#fff, #2b2e36);
-  --raised: light-dark(#fff, #23262d);
-  --well: light-dark(#f3f4f6, #191b20);
-  --panel: light-dark(rgb(255 255 255 / 0.72), rgb(30 33 39 / 0.72));
-  --line: light-dark(rgb(20 24 32 / 0.12), rgb(255 255 255 / 0.13));
-  --line-strong: light-dark(rgb(20 24 32 / 0.3), rgb(255 255 255 / 0.34));
-  --swatch-rim: light-dark(rgb(20 24 32 / 0.22), rgb(255 255 255 / 0.24));
-  --accent: light-dark(#2b59d9, #8fb0ff);
-  --accent-fill: light-dark(#2b59d9, #3d6be8);
-  --good: light-dark(#12804a, #4cc38a);
-  --stage: radial-gradient(120% 90% at 50% 38%,
-    light-dark(#fbfbfc, #3c404a) 0%,
-    light-dark(#e9ebef, #24272e) 55%,
-    light-dark(#cfd3da, #121418) 100%);
-  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
-  color: var(--ink);
+@import "./tokens.css";
+@import "./cube.css";
 
-  &[data-scheme="light"] { color-scheme: light; }
-  &[data-scheme="dark"] { color-scheme: dark; }
-}
-
-/* Fallback palette for browsers without CSS light-dark() support. */
-@supports not (color: light-dark(#fff, #000)) {
-  :root, :root[data-resolved-scheme="light"] {
-    --ink: #16181d;
-    --ink-inverse: #fff;
-    --muted: #5f6672;
-    --surface: #fff;
-    --raised: #fff;
-    --well: #f3f4f6;
-    --panel: rgba(255, 255, 255, 0.82);
-    --line: rgba(20, 24, 32, 0.12);
-    --line-strong: rgba(20, 24, 32, 0.3);
-    --swatch-rim: rgba(20, 24, 32, 0.22);
-    --accent: #2b59d9;
-    --accent-fill: #2b59d9;
-    --good: #12804a;
-    --stage: radial-gradient(120% 90% at 50% 38%, #fbfbfc 0%, #e9ebef 55%, #cfd3da 100%);
-  }
-  @media (prefers-color-scheme: dark) {
-    :root:not([data-resolved-scheme="light"]) {
-      --ink: #eceef2;
-      --ink-inverse: #16181d;
-      --muted: #9ba2ae;
-      --surface: #2b2e36;
-      --raised: #23262d;
-      --well: #191b20;
-      --panel: rgba(30, 33, 39, 0.82);
-      --line: rgba(255, 255, 255, 0.13);
-      --line-strong: rgba(255, 255, 255, 0.34);
-      --swatch-rim: rgba(255, 255, 255, 0.24);
-      --accent: #8fb0ff;
-      --accent-fill: #3d6be8;
-      --good: #4cc38a;
-      --stage: radial-gradient(120% 90% at 50% 38%, #3c404a 0%, #24272e 55%, #121418 100%);
-    }
-  }
-  :root[data-resolved-scheme="dark"] {
-    --ink: #eceef2;
-    --ink-inverse: #16181d;
-    --muted: #9ba2ae;
-    --surface: #2b2e36;
-    --raised: #23262d;
-    --well: #191b20;
-    --panel: rgba(30, 33, 39, 0.82);
-    --line: rgba(255, 255, 255, 0.13);
-    --line-strong: rgba(255, 255, 255, 0.34);
-    --swatch-rim: rgba(255, 255, 255, 0.24);
-    --accent: #8fb0ff;
-    --accent-fill: #3d6be8;
-    --good: #4cc38a;
-    --stage: radial-gradient(120% 90% at 50% 38%, #3c404a 0%, #24272e 55%, #121418 100%);
-  }
-}
-
-* { box-sizing: border-box; }
-
-html, body {
-  height: 100%;
-  margin: 0;
-  /* A sideways swipe on a trackpad spins the puzzle rather than going back a page. */
-  overscroll-behavior: none;
-}
-
-body {
-  overflow: hidden;
-  background: var(--stage);
-}
-
-/* ───── The puzzle ───── */
-
-#cube {
-  position: fixed;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  touch-action: none;
-  user-select: none;
-  cursor: grab;
-
-  &.grabbing { cursor: grabbing; }
-  .shadow { pointer-events: none; }
-  .shadow .ambient { fill: url(#shadow-fill); opacity: 0.24; }
-  .shadow .contact { fill: url(#shadow-fill); opacity: 0.19; }
-  /* The pulse: a subtle outer-silhouette echo emanating from behind the puzzle
-     and dissolving softly into the stage. (The middle of the puzzle is the
-     origin of the drawing.) */
-  .ghost {
-    fill: none;
-    stroke: var(--ink);
-    stroke-width: calc(0.95px - var(--wave) * 0.2px);
-    stroke-linejoin: round;
-    vector-effect: non-scaling-stroke;
-    pointer-events: none;
-    transform-origin: 0 0;
-    --peak: calc(0.22 - var(--wave) * 0.11);
-    --spread: calc(1.24 + var(--wave) * 0.10);
-    animation: ghost-out calc(1.15s + var(--wave) * 0.22s) cubic-bezier(0.16, 1, 0.3, 1) calc(var(--wave) * 160ms) both;
-  }
-  .body { stroke-width: 1px; stroke-linejoin: round; }
-  .bevel { stroke-width: 0.6px; stroke-linejoin: round; }
-  .sticker-tex, .sticker-tex-rim, .plate-tex { pointer-events: none; }
-  .decal { pointer-events: none; color: #14161b; fill: currentColor; }
-  .sticker-film .film-tint { fill: none; }
-  .sticker-film .film-shadow { stroke: rgb(28 24 20 / 0.13); }
-  .sticker-film .film-highlight { stroke: rgb(255 255 255 / 0.52); }
-  .sticker-film .film-edge { stroke: rgb(64 58 52 / 0.08); }
-  /* On dark stickers the printed marks turn white and the clear vinyl glint softens. */
-  &[data-surface="dark"] .decal { color: #ebe9e4; }
-  &[data-surface="dark"] .sticker-film .film-shadow { stroke: rgb(0 0 0 / 0.16); }
-  &[data-surface="dark"] .sticker-film .film-highlight { stroke: rgb(255 255 255 / 0.055); }
-  &[data-surface="dark"] .sticker-film .film-edge { stroke: rgb(255 255 255 / 0.018); }
-  &[data-theme="custom"][data-logo-custom="true"] .decal { color: var(--custom-decal); }
-  &[data-theme="custom"][data-logo-film="true"] .sticker-film .film-tint { fill: var(--custom-decal-film); }
-  &[data-theme="custom"][data-logo-outline="custom"] {
-    .sticker-film .film-shadow { stroke: var(--logo-film-shadow); }
-    .sticker-film .film-highlight { stroke: var(--logo-film-highlight); }
-    .sticker-film .film-edge { stroke: var(--logo-film-edge); }
-  }
-  .decal .wordmark { font-family: "Arial Black", "Helvetica Neue", Arial, sans-serif; font-weight: 900; letter-spacing: 0.05em; }
-  .decal .script { font-family: "Snell Roundhand", "Segoe Script", "Brush Script MT", cursive; font-weight: 700; }
-}
-
-/* ───── The opening ───── */
-
-/* While the puzzle makes its entrance the page's controls are held back.
-   They glide in once the story finishes (or is cut short). */
-.tools, nav { transition: opacity 0.7s ease, translate 0.8s cubic-bezier(0.2, 0.8, 0.2, 1); }
-.tools { transition-delay: 0.08s; }
-nav { transition-delay: 0.16s; }
-
-/* A shuffle brought back over a reload: everything is simply where it was
-   left, the controls included (see main.ts). */
-:root[data-resumed] *, :root[data-resumed] *::before, :root[data-resumed] *::after {
-  transition: none !important;
-  animation: none !important;
-}
-
-:root[data-boot-wait] #cube { visibility: hidden; }
-
-:root[data-opening] {
-  .tools, nav { opacity: 0; transition: none; }
-  .tools { translate: 0 -10px; }
-  nav { translate: -50% 26px; }
-  #cube { cursor: default; }
-}
-
-@keyframes ghost-out {
-  0% { opacity: 0; transform: scale(1); }
-  20% { opacity: var(--peak); }
-  100% { opacity: 0; transform: scale(var(--spread)); }
-}
-
-/* The story the puzzle tells once it has landed: a few words at a time, on a
-   board either side of it. Each character comes into focus out of a blur, one
-   after the next, and goes the same way.
-
-   The script sets --reach, how far the puzzle reaches from the middle of the
-   page, and data-layout: boards beside the puzzle where there is room, and
-   above and below it where there is not. */
-#story {
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  --reach: min(33vw, 29vh);
-  --halo: light-dark(rgb(238 240 243), rgb(34 37 44));
-
-  .board {
-    position: absolute;
-    margin: 0;
-    font-size: clamp(1.45rem, 4.2vmin, 3.2rem);
-    font-weight: 700;
-    line-height: 1.1;
-    letter-spacing: -0.025em;
-    white-space: pre;
-    color: var(--ink);
-    /* The page's own colour behind the words, should a piece pass under them. */
-    text-shadow: 0 0 18px var(--halo), 0 0 7px var(--halo);
-  }
-  &[data-layout="beside"] {
-    .board { top: 50%; translate: 0 -50%; }
-    .left { right: calc(50% + var(--reach) + 16px); text-align: right; }
-    .right { left: calc(50% + var(--reach) + 16px); }
-  }
-  &[data-layout="stack"] {
-    .board {
-      left: 50%;
-      width: max-content;
-      max-width: calc(100vw - 32px);
-      font-size: clamp(1.25rem, 3.6vmin, 2.55rem);
-      translate: -50% 0;
-      text-align: center;
-    }
-    .left { bottom: calc(50% + var(--reach) + 8px); }
-    .right { top: calc(50% + var(--reach) + 8px); }
-  }
-  .line { display: block; }
-  .ch {
-    display: inline-block;
-    white-space: pre;
-    animation: ch-in 0.52s cubic-bezier(0.22, 1, 0.36, 1) var(--after, 0ms) both;
-  }
-  .leaving .ch { animation: ch-out 0.32s cubic-bezier(0.4, 0, 0.2, 1) var(--after, 0ms) both; }
-
-  .skip {
-    position: absolute;
-    left: 50%;
-    bottom: 22px;
-    margin: 0;
-    translate: -50% 0;
-    font-size: 0.82rem;
-    letter-spacing: 0.04em;
-    color: var(--muted);
-    opacity: 0;
-    transition: opacity 0.4s ease;
-
-    /* A press of any key or a tap skips it: say whichever this device has. */
-    .by-touch { display: none; }
-    @media (hover: none) and (pointer: coarse) {
-      .by-key { display: none; }
-      .by-touch { display: inline; }
-    }
-  }
-}
-:root[data-story] #story .skip { opacity: 0.75; transition: opacity 1.2s ease 1.5s; }
-
-@keyframes ch-in {
-  from { opacity: 0; filter: blur(7px); translate: 0 0.18em; }
-}
-@keyframes ch-out {
-  to { opacity: 0; filter: blur(6px); translate: 0 -0.14em; }
-}
-
+@layer components {
 /* ───── Controls ───── */
 
 button, input { font: inherit; color: inherit; }
@@ -323,12 +66,6 @@ button {
   svg { width: 16px; height: 16px; }
 }
 
-/* Used with the mouse or a finger since the last key (see src/main.ts), the
-   focus stays where it was, but without its ring. */
-:root[data-modality="mouse"], :root[data-modality="touch"] {
-  & :focus-visible { outline: none; }
-}
-
 #shift {
   position: relative;
   z-index: 1;
@@ -344,37 +81,6 @@ button {
     .outer-layers { animation: shift-hint-outer 0.95s ease-in-out infinite; }
     .mid-layer { animation: shift-hint-mid 0.95s ease-in-out infinite; }
   }
-}
-
-@keyframes shift-pulse {
-  0% {
-    transform: scale(1);
-    box-shadow:
-      0 0 0 0 light-dark(rgb(43 89 217 / 0.72), rgb(120 165 255 / 0.78)),
-      0 0 12px 2px light-dark(rgb(43 89 217 / 0.45), rgb(100 150 255 / 0.5));
-  }
-  38% {
-    transform: scale(1.09);
-    box-shadow:
-      0 0 0 11px light-dark(rgb(43 89 217 / 0.24), rgb(120 165 255 / 0.28)),
-      0 0 18px 4px light-dark(rgb(43 89 217 / 0.45), rgb(100 150 255 / 0.5));
-  }
-  100% {
-    transform: scale(1);
-    box-shadow:
-      0 0 0 16px light-dark(rgb(43 89 217 / 0), rgb(120 165 255 / 0)),
-      0 0 10px 1px light-dark(rgb(43 89 217 / 0.3), rgb(100 150 255 / 0.35));
-  }
-}
-
-@keyframes shift-hint-outer {
-  0%, 100% { transform: translateX(0); }
-  45% { transform: translateX(1.1px); }
-}
-
-@keyframes shift-hint-mid {
-  0%, 100% { transform: translateX(0); }
-  45% { transform: translateX(-1.1px); }
 }
 
 /* The buttons at the top right. (Not `corner`: the puzzle's corner pieces
@@ -1356,6 +1062,7 @@ nav {
 /* ───── About ───── */
 
 dialog {
+  margin: auto;
   width: min(34rem, calc(100vw - 32px));
   padding: 24px 26px;
   border: 0;
@@ -1390,21 +1097,14 @@ dialog {
   }
 }
 
-@keyframes menu-slide-in {
-  from { opacity: 0; translate: 10px 0; }
-}
-
-@keyframes menu-slide-back {
-  from { opacity: 0; translate: -10px 0; }
-}
-
 @media (max-width: 640px) {
   nav { left: 8px; right: 8px; bottom: 8px; translate: none; width: auto; max-width: none; padding: 8px; }
   nav .menu-view { gap: 6px 10px; }
-  nav .menu-surface { width: auto; }
+  nav .menu-surface, nav .menu-logo { width: auto; }
   nav .surface-head { flex-wrap: wrap; row-gap: 6px; }
   nav .saved-bar { flex-wrap: wrap; gap: 6px; }
   nav .pin-mirror { padding: 5px 10px; }
   nav .logo-controls, nav .share-controls { padding-left: 0; border-left: 0; }
   nav .label { display: none; }
+}
 }

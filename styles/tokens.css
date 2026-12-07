@@ -1,0 +1,149 @@
+@import "tailwindcss";
+
+@theme {
+  --color-ink: var(--ink);
+  --color-ink-inverse: var(--ink-inverse);
+  --color-muted: var(--muted);
+  --color-surface: var(--surface);
+  --color-raised: var(--raised);
+  --color-well: var(--well);
+  --color-panel: var(--panel);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-swatch-rim: var(--swatch-rim);
+  --color-accent: var(--accent);
+  --color-accent-fill: var(--accent-fill);
+  --color-good: var(--good);
+  --color-danger: var(--danger);
+  --color-danger-line: var(--danger-line);
+}
+
+/* Light and dark. Every colour is a light-dark() pair, so the page follows the
+   system setting by default; the toggle pins one or the other by setting
+   data-scheme on <html>. */
+:root {
+  color-scheme: light dark;
+  --ink: light-dark(#16181d, #eceef2);
+  --ink-inverse: light-dark(#fff, #16181d);
+  --muted: light-dark(#5f6672, #9ba2ae);
+  --surface: light-dark(#fff, #2b2e36);
+  --raised: light-dark(#fff, #23262d);
+  --well: light-dark(#f3f4f6, #191b20);
+  --panel: light-dark(rgb(255 255 255 / 0.72), rgb(30 33 39 / 0.72));
+  --line: light-dark(rgb(20 24 32 / 0.12), rgb(255 255 255 / 0.13));
+  --line-strong: light-dark(rgb(20 24 32 / 0.3), rgb(255 255 255 / 0.34));
+  --swatch-rim: light-dark(rgb(20 24 32 / 0.22), rgb(255 255 255 / 0.24));
+  --dot-rim: light-dark(rgb(20 24 32 / 0.24), rgb(255 255 255 / 0.28));
+  --chk-a: light-dark(#d8dde8, #282d39);
+  --chk-b: light-dark(#fff, #171a22);
+  --accent: light-dark(#2b59d9, #8fb0ff);
+  --accent-fill: light-dark(#2b59d9, #3d6be8);
+  --good: light-dark(#12804a, #4cc38a);
+  --danger: light-dark(#c92a2a, #ff7b7b);
+  --danger-line: light-dark(rgb(201 42 42 / 0.35), rgb(255 123 123 / 0.4));
+  --backdrop: light-dark(rgb(20 24 32 / 0.35), rgb(0 0 0 / 0.55));
+  --stage: radial-gradient(120% 90% at 50% 38%,
+    light-dark(#fbfbfc, #3c404a) 0%,
+    light-dark(#e9ebef, #24272e) 55%,
+    light-dark(#cfd3da, #121418) 100%);
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  color: var(--ink);
+
+  &[data-scheme="light"] { color-scheme: light; }
+  &[data-scheme="dark"] { color-scheme: dark; }
+}
+
+/* Fallback palette for browsers without CSS light-dark() support. */
+@supports not (color: light-dark(#fff, #000)) {
+  :root, :root[data-resolved-scheme="light"] {
+    --ink: #16181d;
+    --ink-inverse: #fff;
+    --muted: #5f6672;
+    --surface: #fff;
+    --raised: #fff;
+    --well: #f3f4f6;
+    --panel: rgba(255, 255, 255, 0.82);
+    --line: rgba(20, 24, 32, 0.12);
+    --line-strong: rgba(20, 24, 32, 0.3);
+    --swatch-rim: rgba(20, 24, 32, 0.22);
+    --dot-rim: rgba(20, 24, 32, 0.24);
+    --chk-a: #d8dde8;
+    --chk-b: #fff;
+    --accent: #2b59d9;
+    --accent-fill: #2b59d9;
+    --good: #12804a;
+    --danger: #c92a2a;
+    --danger-line: rgba(201, 42, 42, 0.35);
+    --backdrop: rgba(20, 24, 32, 0.35);
+    --stage: radial-gradient(120% 90% at 50% 38%, #fbfbfc 0%, #e9ebef 55%, #cfd3da 100%);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-resolved-scheme="light"]) {
+      --ink: #eceef2;
+      --ink-inverse: #16181d;
+      --muted: #9ba2ae;
+      --surface: #2b2e36;
+      --raised: #23262d;
+      --well: #191b20;
+      --panel: rgba(30, 33, 39, 0.82);
+      --line: rgba(255, 255, 255, 0.13);
+      --line-strong: rgba(255, 255, 255, 0.34);
+      --swatch-rim: rgba(255, 255, 255, 0.24);
+      --dot-rim: rgba(255, 255, 255, 0.28);
+      --chk-a: #282d39;
+      --chk-b: #171a22;
+      --accent: #8fb0ff;
+      --accent-fill: #3d6be8;
+      --good: #4cc38a;
+      --danger: #ff7b7b;
+      --danger-line: rgba(255, 123, 123, 0.4);
+      --backdrop: rgba(0, 0, 0, 0.55);
+      --stage: radial-gradient(120% 90% at 50% 38%, #3c404a 0%, #24272e 55%, #121418 100%);
+    }
+  }
+  :root[data-resolved-scheme="dark"] {
+    --ink: #eceef2;
+    --ink-inverse: #16181d;
+    --muted: #9ba2ae;
+    --surface: #2b2e36;
+    --raised: #23262d;
+    --well: #191b20;
+    --panel: rgba(30, 33, 39, 0.82);
+    --line: rgba(255, 255, 255, 0.13);
+    --line-strong: rgba(255, 255, 255, 0.34);
+    --swatch-rim: rgba(255, 255, 255, 0.24);
+    --dot-rim: rgba(255, 255, 255, 0.28);
+    --chk-a: #282d39;
+    --chk-b: #171a22;
+    --accent: #8fb0ff;
+    --accent-fill: #3d6be8;
+    --good: #4cc38a;
+    --danger: #ff7b7b;
+    --danger-line: rgba(255, 123, 123, 0.4);
+    --backdrop: rgba(0, 0, 0, 0.55);
+    --stage: radial-gradient(120% 90% at 50% 38%, #3c404a 0%, #24272e 55%, #121418 100%);
+  }
+}
+
+@layer base {
+  * { box-sizing: border-box; }
+
+  html, body {
+    height: 100%;
+    margin: 0;
+    /* A sideways swipe on a trackpad spins the puzzle rather than going back a page. */
+    overscroll-behavior: none;
+  }
+
+  body {
+    overflow: hidden;
+    background: var(--stage);
+  }
+
+  /* Used with the mouse or a finger since the last key, the focus stays where
+     it was, but without its ring. */
+  :root[data-modality="mouse"] :focus-visible,
+  :root[data-modality="touch"] :focus-visible {
+    outline: none;
+  }
+}
