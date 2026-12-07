@@ -4,12 +4,12 @@
 // built-in finish names, and share codes, staying fully synced with the UI,
 // favicon, saved swatches, and 3 pinned main-menu slots.
 
-import { formatOklch, getCssColorSupport, hexToOklch, oklchToHex, parseColorInput } from './color';
+import { formatOklch, getCssColorSupport, hexAlpha, hexToOklch, oklchToHex, parseColorInput, stripHexAlpha } from './color';
 import type { ColorInput, CssColorSupport, Oklch } from './color';
 import { getCssToSvg, isCssBackgroundInput, isSvgMarkup, loadCssToSvg, normalizeCssBackground } from './css-svg-loader';
 import type { CssToSvgResult, ImageSize } from './css-svg-loader';
-import { BUILTIN_CUSTOM_BASES, STICKER_TEX_SIZE, THEMES, autoLogoColorForCustom, decodeCustomTheme, encodeCustomTheme } from './renderer';
-import type { CustomTheme, ThemeName } from './renderer';
+import { BUILTIN_CUSTOM_BASES, STICKER_TEX_SIZE, THEMES, autoLogoColorForCustom, decodeCustomTheme, encodeCustomTheme, normalizeFaceRot } from './renderer';
+import type { CustomTheme, FaceRotations, ThemeName } from './renderer';
 import { defaultInsetCss } from './sticker-inset-loader';
 
 type BuiltinTheme = keyof typeof THEMES;
@@ -31,6 +31,7 @@ export interface ColorPatch {
   pattern?: string | null;
   align?: boolean;
   stickerAlign?: boolean;
+  stickerFaceRot?: FaceRotations | null;
   inset?: boolean;
   stickerInset?: boolean;
   body?: ColorInput;
@@ -40,6 +41,7 @@ export interface ColorPatch {
   plasticCss?: string | null;
   bodyAlign?: boolean;
   plasticAlign?: boolean;
+  plasticFaceRot?: FaceRotations | null;
   metallic?: boolean;
   logo?: boolean;
   logoColor?: ColorInput | 'auto' | null;
@@ -52,6 +54,7 @@ export interface ColorStateSnapshot {
   readonly stickers: string;
   readonly stickerCss: string | null;
   readonly stickerAlign: boolean;
+  readonly stickerFaceRot: FaceRotations | null;
   readonly stickerInset: boolean;
   readonly svg: string | null;
   readonly body: string;
@@ -59,6 +62,7 @@ export interface ColorStateSnapshot {
   readonly bodyCss: string | null;
   readonly plasticCss: string | null;
   readonly plasticAlign: boolean;
+  readonly plasticFaceRot: FaceRotations | null;
   readonly bodySvg: string | null;
   readonly metallic: boolean;
   readonly logo: boolean;
@@ -132,8 +136,15 @@ export interface ColorConsoleBridge {
 
 const isBuiltin = (name: string): name is BuiltinTheme => name in THEMES;
 
-// Clean white canvas under transparent sticker patterns (rather than inheriting a prior sticker colour).
-const TRANSPARENT_STICKER_CANVAS = '#ffffff';
+// Transparent sticker patterns show the cube body underneath; keep a translucent
+// fallback colour for accurate auto-logo contrast and placeholder rendering.
+const TRANSPARENT_STICKER_FALLBACK = '#00000000';
+
+function stickerBackingForArt(res: { opaque: boolean; representativeColor: string | null }): string {
+  if (res.opaque && res.representativeColor) return res.representativeColor;
+  if (res.representativeColor) return `${stripHexAlpha(res.representativeColor)}80`;
+  return TRANSPARENT_STICKER_FALLBACK;
+}
 
 function resolveColor(input: ColorInput, field: string): string {
   const hex = parseColorInput(input);
@@ -146,8 +157,8 @@ function resolveLogoColor(input: ColorInput | 'auto' | null): string | null {
   return resolveColor(input, 'logo');
 }
 
-function fmtOklch(o: Oklch): string {
-  return formatOklch(o.l, o.c, o.h);
+function fmtOklch(o: Oklch, alpha = 1): string {
+  return formatOklch(o.l, o.c, o.h, alpha);
 }
 
 function swatchStyle(hex: string): string {
@@ -187,6 +198,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       stickers: eff.stickers,
       stickerCss,
       stickerAlign: Boolean(stickerCss && eff.stickerAlign && !eff.stickerInset),
+      stickerFaceRot: stickerCss && !eff.stickerInset ? normalizeFaceRot(eff.stickerFaceRot) : null,
       stickerInset: Boolean(stickerCss && eff.stickerInset),
       svg,
       body: eff.plastic,
@@ -194,6 +206,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       bodyCss: plasticCss,
       plasticCss,
       plasticAlign: Boolean(plasticCss && eff.plasticAlign),
+      plasticFaceRot: plasticCss ? normalizeFaceRot(eff.plasticFaceRot) : null,
       bodySvg,
       metallic: eff.metallic,
       logo: eff.logo,
@@ -233,14 +246,14 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
           idPrefix: target === 'stickers' ? 'cube-css' : 'cube-body-css',
           imageSizes: bridge.getImageSizes(),
         });
-        if (res.opaque && res.representativeColor) {
-          bridge.applyCustom(target === 'stickers'
-            ? { stickers: res.representativeColor }
-            : { plastic: res.representativeColor });
+        if (target === 'stickers') {
+          bridge.applyCustom({ stickers: stickerBackingForArt(res) });
+        } else if (res.opaque && res.representativeColor) {
+          bridge.applyCustom({ plastic: res.representativeColor });
         }
       });
       return target === 'stickers'
-        ? { stickers: TRANSPARENT_STICKER_CANVAS, stickerCss: normalized, metallic: false }
+        ? { stickers: TRANSPARENT_STICKER_FALLBACK, stickerCss: normalized, metallic: false }
         : { plasticCss: normalized, metallic: false };
     }
     const res = compile(normalized, {
@@ -268,9 +281,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       console.warn(`[Ghost Cube CSS→SVG] ${res.warnings.join(' · ')}`);
     }
     if (target === 'stickers') {
-      // Always use a clean white canvas under transparent patterns rather than inheriting a prior sticker colour.
-      const stickers = res.opaque && res.representativeColor ? res.representativeColor : TRANSPARENT_STICKER_CANVAS;
-      return { stickers, stickerCss: normalized, metallic: false };
+      return { stickers: stickerBackingForArt(res), stickerCss: normalized, metallic: false };
     }
     const patch: Partial<CustomTheme> = { plasticCss: normalized, metallic: false };
     if (res.opaque && res.representativeColor) patch.plastic = res.representativeColor;
@@ -330,6 +341,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       if (isSurfaceArt(input)) {
         const patch: Partial<CustomTheme> = {
           stickerAlign: false,
+          stickerFaceRot: null,
           stickerInset: false,
           ...patchFromArt(input, 'stickers'),
         };
@@ -340,6 +352,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
         stickers: resolveColor(input, 'sticker'),
         stickerCss: null,
         stickerAlign: false,
+        stickerFaceRot: null,
         stickerInset: false,
         metallic: false,
       };
@@ -353,6 +366,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
           stickers: resolveColor(input as Oklch, 'sticker'),
           stickerCss: null,
           stickerAlign: false,
+          stickerFaceRot: null,
           stickerInset: false,
           metallic: false,
         };
@@ -369,6 +383,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
         if (artInput === null || !artInput.trim()) {
           patch.stickerCss = null;
           patch.stickerAlign = false;
+          patch.stickerFaceRot = null;
           patch.stickerInset = false;
         } else {
           Object.assign(patch, patchFromArt(artInput, 'stickers'));
@@ -382,6 +397,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
           if (artInput === undefined) {
             patch.stickerCss = null;
             patch.stickerAlign = false;
+            patch.stickerFaceRot = null;
             patch.stickerInset = false;
           }
         }
@@ -390,6 +406,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
         if (bodyArtInput === null || !bodyArtInput.trim()) {
           patch.plasticCss = null;
           patch.plasticAlign = false;
+          patch.plasticFaceRot = null;
         } else {
           Object.assign(patch, patchFromArt(bodyArtInput, 'plastic'));
         }
@@ -402,16 +419,21 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
           if (bodyArtInput === undefined) {
             patch.plasticCss = null;
             patch.plasticAlign = false;
+            patch.plasticFaceRot = null;
           }
         }
       }
       const sAlign = rec.stickerAlign ?? rec.align;
       if (typeof sAlign === 'boolean') patch.stickerAlign = sAlign;
+      if ('stickerFaceRot' in rec && rec.stickerFaceRot !== undefined) {
+        patch.stickerFaceRot = normalizeFaceRot(rec.stickerFaceRot);
+      }
       const sInset = rec.stickerInset ?? rec.inset;
       if (typeof sInset === 'boolean') {
         patch.stickerInset = sInset;
         if (sInset) {
           patch.stickerAlign = false;
+          patch.stickerFaceRot = null;
           patch.metallic = false;
           if (!patch.stickerCss && !effectiveCustom().stickerCss) {
             const cur = effectiveCustom();
@@ -421,6 +443,9 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       }
       const pAlign = rec.plasticAlign ?? rec.bodyAlign;
       if (typeof pAlign === 'boolean') patch.plasticAlign = pAlign;
+      if ('plasticFaceRot' in rec && rec.plasticFaceRot !== undefined) {
+        patch.plasticFaceRot = normalizeFaceRot(rec.plasticFaceRot);
+      }
       if (typeof rec.metallic === 'boolean') patch.metallic = rec.metallic;
       else if ((bodyInput !== undefined || bodyArtInput !== undefined) && bridge.getTheme() === 'silver') patch.metallic = false;
       if (typeof rec.logo === 'boolean') patch.logo = rec.logo;
@@ -480,7 +505,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       line(`  Colour API fallback active (${sup.cubeMode.toUpperCase()})`, 'opacity:0.75;');
     }
 
-    parts.push(`%c  ${snap.metallic ? 'Finish  ' : 'Stickers'}   %c %c ${snap.stickers}   ${fmtOklch(snap.oklch.stickers)}\n`);
+    parts.push(`%c  ${snap.metallic ? 'Finish  ' : 'Stickers'}   %c %c ${snap.stickers}   ${fmtOklch(snap.oklch.stickers, hexAlpha(snap.stickers))}\n`);
     styles.push('opacity:0.75;', swatchStyle(snap.stickers), '');
 
     if (snap.stickerCss) {
@@ -496,7 +521,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
     }
 
     if (!snap.metallic) {
-      parts.push(`%c  Body       %c %c ${snap.body}   ${fmtOklch(snap.oklch.body)}\n`);
+      parts.push(`%c  Body       %c %c ${snap.body}   ${fmtOklch(snap.oklch.body, hexAlpha(snap.body))}\n`);
       styles.push('opacity:0.75;', swatchStyle(snap.body), '');
       if (snap.plasticCss) {
         const res = bridge.getPlasticCssResult();
@@ -565,20 +590,20 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       if (typeof color === 'string' && isSurfaceArt(color)) {
         return editCustom(patchFromArt(color, 'stickers'));
       }
-      return editCustom({ stickers: resolveColor(color, 'sticker'), stickerCss: null, stickerAlign: false, stickerInset: false });
+      return editCustom({ stickers: resolveColor(color, 'sticker'), stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false });
     },
     css(cssText) {
-      if (cssText === null || !cssText.trim()) return editCustom({ stickerCss: null, stickerAlign: false, stickerInset: false });
+      if (cssText === null || !cssText.trim()) return editCustom({ stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false });
       return editCustom(patchFromArt(cssText, 'stickers'));
     },
     svg(svgMarkup) {
-      if (svgMarkup === null || !svgMarkup.trim()) return editCustom({ stickerCss: null, stickerAlign: false, stickerInset: false });
+      if (svgMarkup === null || !svgMarkup.trim()) return editCustom({ stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false });
       return editCustom(patchFromArt(svgMarkup, 'stickers'));
     },
     align(on) {
       const current = Boolean(effectiveCustom().stickerAlign);
       const next = on ?? !current;
-      return editCustom({ stickerAlign: next, ...(next ? { stickerInset: false } : {}) });
+      return editCustom({ stickerAlign: next, stickerFaceRot: null, ...(next ? { stickerInset: false } : {}) });
     },
     inset(on) {
       const cur = effectiveCustom();
@@ -587,20 +612,20 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       const css = cur.stickerCss?.trim()
         ? cur.stickerCss
         : defaultInsetCss(cur.stickers, cur.plastic);
-      return editCustom({ stickerInset: true, stickerAlign: false, metallic: false, stickerCss: css });
+      return editCustom({ stickerInset: true, stickerAlign: false, stickerFaceRot: null, metallic: false, stickerCss: css });
     },
     body(color) {
       if (typeof color === 'string' && isSurfaceArt(color)) {
         return editCustom(patchFromArt(color, 'plastic'));
       }
-      return editCustom({ plastic: resolveColor(color, 'body'), plasticCss: null, plasticAlign: false, metallic: false });
+      return editCustom({ plastic: resolveColor(color, 'body'), plasticCss: null, plasticAlign: false, plasticFaceRot: null, metallic: false });
     },
     plastic(color) {
       return colors.body(color);
     },
     bodyAlign(on) {
       const current = Boolean(effectiveCustom().plasticAlign);
-      return editCustom({ plasticAlign: on ?? !current });
+      return editCustom({ plasticAlign: on ?? !current, plasticFaceRot: null });
     },
     metallic(on) {
       const current = effectiveCustom().metallic;

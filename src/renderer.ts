@@ -8,7 +8,7 @@
 
 import { AXES, DEG, add, sub, scale, dot, cross, normalize, clamp, mat3 } from './math';
 import type { Mat3, Vec2, Vec3 } from './math';
-import { chromaForLightness, hexToOklch, isDarkHex, oklchCss, oklchToRgb, parseHex } from './color';
+import { chromaForLightness, compositeHex, hexAlpha, hexToOklch, isDarkHex, oklchCss, oklchToRgb, parseHex, stripHexAlpha } from './color';
 import type { Oklch } from './color';
 import { getCssToSvg, loadCssToSvg } from './css-svg-loader';
 import type { CssToSvgResult, ImageSize } from './css-svg-loader';
@@ -170,7 +170,7 @@ export const STICKER_TEX_SIZE = 240;
 
 // 2D texture orientation for each of the 6 shell faces (+x, -x, +y, -y, +z, -z),
 // right-handed and upright in the default marks-in-front cube view (+Y = front).
-const SHELL_UV_UPRIGHT: readonly { across: Vec3; down: Vec3 }[] = [
+export const SHELL_UV_UPRIGHT: readonly { across: Vec3; down: Vec3 }[] = [
   { across: [0, -1, 0], down: [0, 0, 1] },  // 0: +X (Right)
   { across: [0, 1, 0], down: [0, 0, 1] },   // 1: -X (Left)
   { across: [1, 0, 0], down: [0, 0, 1] },   // 2: +Y (Front)
@@ -182,7 +182,7 @@ const SHELL_UV_UPRIGHT: readonly { across: Vec3; down: Vec3 }[] = [
 // Seam-aligned (mirrored) UV orientation: lines up adjacent faces 1:1 across
 // shared edges around Front (+Y) and the equator, placing Top, Left, and Front
 // origins (0, 0) together at the Front-Top-Left corner (-1, +1, -1).
-const SHELL_UV_ALIGNED: readonly { across: Vec3; down: Vec3 }[] = [
+export const SHELL_UV_ALIGNED: readonly { across: Vec3; down: Vec3 }[] = [
   { across: [0, 1, 0], down: [0, 0, 1] },   // 0: +X (Right)
   { across: [0, -1, 0], down: [0, 0, 1] },  // 1: -X (Left)
   { across: [1, 0, 0], down: [0, 0, 1] },   // 2: +Y (Front)
@@ -191,17 +191,34 @@ const SHELL_UV_ALIGNED: readonly { across: Vec3; down: Vec3 }[] = [
   { across: [1, 0, 0], down: [0, -1, 0] },  // 5: -Z (Up)
 ];
 
+// Per-face clockwise quarter-turns (0..3) indexed by shell face [R, L, F, B, D, U].
+export type FaceRotations = readonly [number, number, number, number, number, number];
+
+export function normalizeFaceRot(rot: readonly number[] | null | undefined): FaceRotations | null {
+  if (!Array.isArray(rot) || rot.length !== 6) return null;
+  let any = false;
+  const out: [number, number, number, number, number, number] = [0, 0, 0, 0, 0, 0];
+  for (let i = 0; i < 6; i++) {
+    const v = ((Math.round(Number(rot[i]) || 0) % 4) + 4) % 4;
+    out[i] = v;
+    if (v !== 0) any = true;
+  }
+  return any ? out : null;
+}
+
 export interface CustomTheme {
-  stickers: string;             // #rrggbb (solid color, or backing under CSS pattern)
-  plastic: string;              // #rrggbb (solid color, or backing under CSS pattern)
+  stickers: string;             // #rrggbb or #rrggbbaa (solid/translucent color, or backing under CSS pattern)
+  plastic: string;              // #rrggbb or #rrggbbaa (solid/translucent color, or backing under CSS pattern)
   metallic: boolean;
   logo: boolean;
-  logoColor: string | null;     // null = automatic contrast against stickers
+  logoColor: string | null;     // null = automatic contrast against stickers (#rrggbb or #rrggbbaa)
   stickerCss?: string | null;   // optional CSS background/gradient/image or <svg> for stickers
   stickerAlign?: boolean;       // line up sticker pattern seamlessly across adjacent cube faces
+  stickerFaceRot?: FaceRotations | null; // per-face 90° CW rotations [R, L, F, B, D, U]
   stickerInset?: boolean;       // inset CSS/SVG pattern per individual sticker polygon
   plasticCss?: string | null;   // optional CSS background/gradient/image or <svg> for body plastic
   plasticAlign?: boolean;       // line up body pattern seamlessly across adjacent cube faces
+  plasticFaceRot?: FaceRotations | null; // per-face 90° CW rotations [R, L, F, B, D, U]
 }
 
 export const DEFAULT_CUSTOM_THEME: CustomTheme = {
@@ -212,17 +229,19 @@ export const DEFAULT_CUSTOM_THEME: CustomTheme = {
   logoColor: null,
   stickerCss: null,
   stickerAlign: false,
+  stickerFaceRot: null,
   stickerInset: false,
   plasticCss: null,
   plasticAlign: false,
+  plasticFaceRot: null,
 };
 
 // Custom-theme equivalents of each built-in finish, used to seed the color
 // editor from whichever built-in finish was active when entering Customize.
 export const BUILTIN_CUSTOM_BASES: Record<keyof typeof THEMES, CustomTheme> = {
-  black: { stickers: '#1a1c20', plastic: '#f7f6f3', metallic: false, logo: true, logoColor: null, stickerCss: null, stickerAlign: false, stickerInset: false, plasticCss: null, plasticAlign: false },
-  white: { stickers: '#e7e4dc', plastic: '#15171c', metallic: false, logo: true, logoColor: null, stickerCss: null, stickerAlign: false, stickerInset: false, plasticCss: null, plasticAlign: false },
-  silver: { stickers: '#f4f5f7', plastic: '#15171c', metallic: true, logo: true, logoColor: null, stickerCss: null, stickerAlign: false, stickerInset: false, plasticCss: null, plasticAlign: false },
+  black: { stickers: '#1a1c20', plastic: '#f7f6f3', metallic: false, logo: true, logoColor: null, stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false, plasticCss: null, plasticAlign: false, plasticFaceRot: null },
+  white: { stickers: '#e7e4dc', plastic: '#15171c', metallic: false, logo: true, logoColor: null, stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false, plasticCss: null, plasticAlign: false, plasticFaceRot: null },
+  silver: { stickers: '#f4f5f7', plastic: '#15171c', metallic: true, logo: true, logoColor: null, stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false, plasticCss: null, plasticAlign: false, plasticFaceRot: null },
 };
 
 export function autoLogoColor(stickersHex: string): string {
@@ -237,7 +256,7 @@ export function autoLogoColorForCustom(custom: CustomTheme): string {
       if (spec) return autoLogoColor(insetMod.insetCenterHex(spec, custom.plastic));
     }
   }
-  return autoLogoColor(custom.stickers);
+  return autoLogoColor(compositeHex(custom.stickers, custom.plastic));
 }
 
 function encodeBase64Url(text: string): string {
@@ -260,16 +279,20 @@ function decodeBase64Url(encoded: string): string | null {
 }
 
 // Compact shareable code:
-//   "<stickers>-<plastic>[-<logoColor>]-<m|p><1|0>[a|i][b][~<b64(stickerCss)>][~<b64(plasticCss)>]"
-// Omits <logoColor> when using automatic contrast, omits align/inset flags when off,
+//   "<stickers>-<plastic>[-<logoColor>]-<m|p><1|0>[a|i][r<6×0-3>][b][q<6×0-3>][~<b64(stickerCss)>][~<b64(plasticCss)>]"
+// Omits <logoColor> when using automatic contrast, omits align/inset/rotation flags when off,
 // and omits ~<css> segments for solid colours (100% backward-compatible).
 export function encodeCustomTheme(custom: CustomTheme): string {
   const s = custom.stickers.replace(/^#/, '').toLowerCase();
   const p = custom.plastic.replace(/^#/, '').toLowerCase();
   const sCss = custom.stickerCss?.trim() || '';
   const pCss = custom.plasticCss?.trim() || '';
-  const stickerFlag = sCss ? (custom.stickerInset ? 'i' : custom.stickerAlign ? 'a' : '') : '';
-  const plasticFlag = pCss && custom.plasticAlign ? 'b' : '';
+  const sRot = sCss && !custom.stickerInset ? normalizeFaceRot(custom.stickerFaceRot) : null;
+  const pRot = pCss ? normalizeFaceRot(custom.plasticFaceRot) : null;
+  const stickerFlag = sCss
+    ? (custom.stickerInset ? 'i' : `${custom.stickerAlign ? 'a' : ''}${sRot ? `r${sRot.join('')}` : ''}`)
+    : '';
+  const plasticFlag = pCss ? `${custom.plasticAlign ? 'b' : ''}${pRot ? `q${pRot.join('')}` : ''}` : '';
   const mode = `${custom.metallic ? 'm' : 'p'}${custom.logo ? '1' : '0'}${stickerFlag}${plasticFlag}`;
   const base = custom.logoColor
     ? `${s}-${p}-${custom.logoColor.replace(/^#/, '').toLowerCase()}-${mode}`
@@ -285,7 +308,7 @@ export function decodeCustomTheme(code: string): CustomTheme | null {
   const parts = trimmed.split('~');
   if (parts.length > 3) return null;
   const basePart = parts[0];
-  const m = /^([0-9a-f]{6})-([0-9a-f]{6})(?:-([0-9a-f]{6}|auto))?(?:-([mp])([01])?([ai])?(b)?)?$/i.exec(basePart);
+  const m = /^([0-9a-f]{6}(?:[0-9a-f]{2})?)-([0-9a-f]{6}(?:[0-9a-f]{2})?)(?:-([0-9a-f]{6}(?:[0-9a-f]{2})?|auto))?(?:-([mp])([01])?([ai])?(?:r([0-3]{6}))?(b)?(?:q([0-3]{6}))?)?$/i.exec(basePart);
   if (!m) return null;
 
   let stickerCss: string | null = null;
@@ -315,8 +338,27 @@ export function decodeCustomTheme(code: string): CustomTheme | null {
   const sFlag = m[6]?.toLowerCase() ?? '';
   const stickerAlign = Boolean(stickerCss && sFlag === 'a');
   const stickerInset = Boolean(stickerCss && sFlag === 'i');
-  const plasticAlign = Boolean(plasticCss && m[7]);
-  return { stickers, plastic, metallic, logo, logoColor, stickerCss, stickerAlign, stickerInset, plasticCss, plasticAlign };
+  const stickerFaceRot = stickerCss && !stickerInset && m[7]
+    ? normalizeFaceRot([...m[7]].map(Number))
+    : null;
+  const plasticAlign = Boolean(plasticCss && m[8]);
+  const plasticFaceRot = plasticCss && m[9]
+    ? normalizeFaceRot([...m[9]].map(Number))
+    : null;
+  return {
+    stickers,
+    plastic,
+    metallic,
+    logo,
+    logoColor,
+    stickerCss,
+    stickerAlign,
+    stickerFaceRot,
+    stickerInset,
+    plasticCss,
+    plasticAlign,
+    plasticFaceRot,
+  };
 }
 
 export type ThemeName = keyof typeof THEMES | 'custom';
@@ -490,6 +532,24 @@ interface StickerFrame {
 
 type TileTexMode = 'slot' | 'inset';
 
+// Raised 3D textured edge lazily attached ONLY to transparent CSS/SVG/inset
+// stickers so opaque regions keep their raised rim while transparent regions
+// vanish cleanly into the cube body with zero ghost border.
+interface StickerTexRim {
+  frontGroup: SVGGElement;
+  frontContent: SVGGElement;
+  frontClip: SVGClipPathElement;
+  frontPath: SVGPathElement;
+  frontShown: boolean;
+  frontFilter: string;
+  underGroup: SVGGElement | null;
+  underContent: SVGGElement | null;
+  underClip: SVGClipPathElement | null;
+  underPoly: SVGPolygonElement | null;
+  underShown: boolean;
+  underFilter: string;
+}
+
 // Clipped SVG texture + 3D lighting overlay lazily attached to an outer tile
 // (sticker or plastic plate) when a CSS/SVG pattern or per-sticker inset is active.
 interface StickerTex {
@@ -502,7 +562,9 @@ interface StickerTex {
   shown: boolean;
   shadeFill: string;
   shadeOp: string;
+  filter: string;
   insetVersion: number;
+  rim: StickerTexRim | null;
 }
 
 type SurfaceSlot = 'sticker' | 'plastic';
@@ -582,6 +644,7 @@ interface TileNode {
   pieceIndex: number;
   faceIndex: number;
   frames: readonly [StickerFrame, StickerFrame] | null; // [upright, aligned] for outer tiles
+  rotFrames: (StickerFrame | null)[] | null;            // lazily cached rotated frames [aligned*4 + rot]
   insetGeom: StickerInsetGeometry | null;               // per-sticker inset contour geometry (outer stickers only)
   insetFrame: StickerFrame | null;                      // 2D local frame for concentric inset SVG (scale = INSET_SVG_SCALE)
   localFrame: StickerFrame | null;                      // 2D local bbox frame for non-linear CSS/SVG per-sticker inset
@@ -641,6 +704,8 @@ interface FaceNode {
 interface PieceNode {
   group: SVGGElement;
   faces: FaceNode[];
+  plasticAlpha: SVGGElement | null;
+  stickerAlpha: SVGGElement | null;
 }
 
 // A tile's edge stays in view until its face has turned this far past
@@ -878,6 +943,7 @@ export class Renderer {
   #cssLastAnimTick = 0;
   #cssAnimParity = false;
   #cssRevision = 0;
+  #hasAlphaGroups = false;
   #texInstanceMode: TexInstanceMode = 'auto';
   readonly #imageSizes: Record<string, ImageSize> = {};
   readonly #imageLoading = new Set<string>();
@@ -1035,7 +1101,7 @@ export class Renderer {
         return {
           under: part('rim', f), side: part('rim', f), top: part(name, f),
           mode: '', fill: '', sideRim: '', underRim: '', across: null, reflection: null, lean,
-          pieceIndex: p, faceIndex: f, frames, insetGeom, insetFrame, localFrame, insetArt: null, tex: null,
+          pieceIndex: p, faceIndex: f, frames, rotFrames: null, insetGeom, insetFrame, localFrame, insetArt: null, tex: null,
         };
       };
       const faces = piece.faces.map((face, f): FaceNode => ({
@@ -1069,7 +1135,7 @@ export class Renderer {
         ...faces.flatMap((node) => (node.decal ? [node.decal.group] : [])),
       );
       this.#root.append(group);
-      return { group, faces };
+      return { group, faces, plasticAlpha: null, stickerAlpha: null };
     });
     this.setTheme(this.#theme);
     this.resize();
@@ -1117,7 +1183,11 @@ export class Renderer {
       const insetMod = getStickerInset();
       if (insetMod) return isDarkHex(insetMod.insetCenterHex(this.#stickerInsetSpec, this.#custom.plastic));
     }
-    return isDarkHex(this.#custom.stickers);
+    if (this.#hasActiveStickerCss && this.#stickerSlot.result && !this.#stickerSlot.result.opaque) {
+      const rep = this.#stickerSlot.result.representativeColor;
+      return isDarkHex(compositeHex(rep ? `${stripHexAlpha(rep)}80` : '#00000000', this.#custom.plastic));
+    }
+    return isDarkHex(compositeHex(this.#custom.stickers, this.#custom.plastic));
   }
   get #hasActiveStickerCss(): boolean {
     return this.#theme === 'custom' && !this.#custom.metallic && this.#stickerSlot.active;
@@ -1155,15 +1225,37 @@ export class Renderer {
     }
   }
 
+  #destroyTileTex(tile: TileNode): void {
+    const tex = tile.tex;
+    if (!tex) return;
+    tex.group.remove();
+    tex.clip.remove();
+    if (tex.rim) {
+      tex.rim.frontGroup.remove();
+      tex.rim.frontClip.remove();
+      tex.rim.underGroup?.remove();
+      tex.rim.underClip?.remove();
+    }
+    tile.tex = null;
+  }
+
+  #hideTileTexRim(rim: StickerTexRim | null | undefined): void {
+    if (!rim) return;
+    if (rim.frontShown) {
+      rim.frontShown = false;
+      show(rim.frontGroup, false);
+    }
+    if (rim.underShown && rim.underGroup) {
+      rim.underShown = false;
+      show(rim.underGroup, false);
+    }
+  }
+
   #destroySlotTextures(kind: SurfaceSlot): void {
     for (const { faces } of this.#nodes) {
       for (const node of faces) {
         const tile = kind === 'sticker' ? node.sticker : node.plate;
-        const tex = tile?.tex;
-        if (!tex) continue;
-        tex.group.remove();
-        tex.clip.remove();
-        tile!.tex = null;
+        if (tile) this.#destroyTileTex(tile);
       }
     }
   }
@@ -1341,6 +1433,7 @@ export class Renderer {
       void loadCssToSvg().then(() => {
         if (this.#theme === 'custom' && !this.#custom.metallic) {
           this.#syncCssPattern();
+          this.#syncSurface();
           this.onPatternUpdate?.(false);
         }
       });
@@ -1548,6 +1641,77 @@ export class Renderer {
       this.#destroySlotTextures('plastic');
       this.#clearCssSlot(this.#plasticSlot);
     }
+
+    this.#syncAlphaGroups();
+  }
+
+  // Translucent solid surfaces need their raised tiles (edge hull + top) to
+  // composite atomically at the target alpha so the 3D rim stays crisp with
+  // zero double-blending or anti-alias seam. Built-in and opaque finishes
+  // skip this completely and keep the original flat minimal <polygon> DOM.
+  #syncAlphaGroups(): void {
+    const customPainted = this.#theme === 'custom' && !this.#custom.metallic;
+    const pAlpha = customPainted && !this.#hasActivePlasticCss ? hexAlpha(this.#custom.plastic) : 1;
+    const sAlpha = customPainted && !this.#hasActiveStickerCss && !this.#hasActiveStickerInsetContour
+      ? hexAlpha(this.#custom.stickers)
+      : 1;
+    const wantPlastic = pAlpha < 0.996;
+    const wantSticker = sAlpha < 0.996;
+    if (!wantPlastic && !wantSticker && !this.#hasAlphaGroups) return;
+
+    const pOp = wantPlastic ? (pAlpha <= 0.0005 ? '0' : pAlpha.toFixed(3)) : '';
+    const sOp = wantSticker ? (sAlpha <= 0.0005 ? '0' : sAlpha.toFixed(3)) : '';
+
+    for (const pieceNode of this.#nodes) {
+      const { group, faces } = pieceNode;
+      const plates = faces.flatMap((n) => (n.plate ? [n.plate] : []));
+      const stickers = faces.flatMap((n) => (n.sticker ? [n.sticker] : []));
+
+      if (wantPlastic) {
+        if (!pieceNode.plasticAlpha) {
+          const g = el('g', { class: 'alpha-plastic' });
+          faces[0].body.before(g);
+          g.append(
+            ...plates.map((n) => n.under),
+            ...faces.map((n) => n.body),
+            ...plates.map((n) => n.side),
+            ...plates.map((n) => n.top),
+          );
+          pieceNode.plasticAlpha = g;
+        }
+        pieceNode.plasticAlpha.setAttribute('opacity', pOp);
+      } else if (pieceNode.plasticAlpha) {
+        const g = pieceNode.plasticAlpha;
+        const bevels = faces.flatMap((n) => n.bevels.map((b) => b.polygon));
+        group.prepend(...plates.map((n) => n.under));
+        g.before(...faces.map((n) => n.body), ...plates.map((n) => n.side));
+        if (bevels.length > 0) bevels[bevels.length - 1].after(...plates.map((n) => n.top));
+        else g.before(...plates.map((n) => n.top));
+        g.remove();
+        pieceNode.plasticAlpha = null;
+      }
+
+      if (wantSticker) {
+        if (stickers.length > 0) {
+          if (!pieceNode.stickerAlpha) {
+            const g = el('g', { class: 'alpha-stickers' });
+            stickers[0].side.before(g);
+            g.append(...stickers.flatMap((n) => [n.side, n.top]));
+            pieceNode.stickerAlpha = g;
+          }
+          pieceNode.stickerAlpha.setAttribute('opacity', sOp);
+          for (const st of stickers) st.under.style.opacity = sOp;
+        }
+      } else if (pieceNode.stickerAlpha) {
+        const g = pieceNode.stickerAlpha;
+        g.before(...stickers.flatMap((n) => [n.side, n.top]));
+        g.remove();
+        pieceNode.stickerAlpha = null;
+        for (const st of stickers) st.under.style.opacity = '';
+      }
+    }
+
+    this.#hasAlphaGroups = wantPlastic || wantSticker;
   }
 
   #insetShadePathD(node: TileNode): string {
@@ -1563,6 +1727,28 @@ export class Renderer {
     return `M${x0} ${y0}H${x1}V${y1}H${x0}Z`;
   }
 
+  #createTexArtEl(node: TileNode, slot: CssTexSlot | null, mode: TileTexMode): Element {
+    if (mode === 'slot' && slot?.useDirectClone && slot.artNode) {
+      const clone = slot.artNode.cloneNode(true) as Element;
+      clone.removeAttribute('id');
+      for (const withId of clone.querySelectorAll('[id]')) {
+        withId.removeAttribute('id');
+      }
+      return clone;
+    }
+    if (mode === 'inset' && this.#texInstanceMode === 'clone') {
+      const def = this.#gradients.querySelector(`#st-inset-${node.pieceIndex}-${node.faceIndex}`);
+      if (def) {
+        const clone = def.cloneNode(true) as Element;
+        clone.removeAttribute('id');
+        return clone;
+      }
+      return el('use', { href: `#st-inset-${node.pieceIndex}-${node.faceIndex}` });
+    }
+    const href = mode === 'inset' ? `#st-inset-${node.pieceIndex}-${node.faceIndex}` : `#${slot!.artId}`;
+    return el('use', { href });
+  }
+
   #createTileTex(node: TileNode, slot: CssTexSlot | null, mode: TileTexMode): StickerTex {
     const clipPrefix = mode === 'inset' ? 'st-clip' : slot!.clipPrefix;
     const clipId = `${clipPrefix}-${node.pieceIndex}-${node.faceIndex}`;
@@ -1574,27 +1760,7 @@ export class Renderer {
     const groupClass = mode === 'inset' || slot?.kind === 'sticker' ? 'sticker-tex' : 'plate-tex';
     const group = el('g', { class: groupClass, 'clip-path': `url(#${clipId})` });
     const content = el('g');
-    let artEl: Element;
-    if (mode === 'slot' && slot?.useDirectClone && slot.artNode) {
-      const clone = slot.artNode.cloneNode(true) as Element;
-      clone.removeAttribute('id');
-      for (const withId of clone.querySelectorAll('[id]')) {
-        withId.removeAttribute('id');
-      }
-      artEl = clone;
-    } else if (mode === 'inset' && this.#texInstanceMode === 'clone') {
-      const def = this.#gradients.querySelector(`#st-inset-${node.pieceIndex}-${node.faceIndex}`);
-      if (def) {
-        const clone = def.cloneNode(true) as Element;
-        clone.removeAttribute('id');
-        artEl = clone;
-      } else {
-        artEl = el('use', { href: `#st-inset-${node.pieceIndex}-${node.faceIndex}` });
-      }
-    } else {
-      const href = mode === 'inset' ? `#st-inset-${node.pieceIndex}-${node.faceIndex}` : `#${slot!.artId}`;
-      artEl = el('use', { href });
-    }
+    const artEl = this.#createTexArtEl(node, slot, mode);
     let shade: SVGElement;
     if (mode === 'inset') {
       shade = el('path', {
@@ -1625,8 +1791,58 @@ export class Renderer {
       shown: true,
       shadeFill: '#000',
       shadeOp: '0',
+      filter: '',
       insetVersion: this.#stickerInsetVersion,
+      rim: null,
     };
+  }
+
+  #createTileTexRim(node: TileNode, slot: CssTexSlot | null, mode: TileTexMode): StickerTexRim {
+    const clipId = `st-rclip-${node.pieceIndex}-${node.faceIndex}`;
+    const frontClip = el('clipPath', { id: clipId });
+    const frontPath = el('path', { 'clip-rule': 'evenodd' });
+    frontClip.append(frontPath);
+    this.#gradients.append(frontClip);
+
+    const frontGroup = el('g', { class: 'sticker-tex-rim', 'clip-path': `url(#${clipId})` });
+    const frontContent = el('g');
+    frontContent.append(this.#createTexArtEl(node, slot, mode));
+    frontGroup.append(frontContent);
+    node.top.before(frontGroup);
+    return {
+      frontGroup,
+      frontContent,
+      frontClip,
+      frontPath,
+      frontShown: true,
+      frontFilter: '',
+      underGroup: null,
+      underContent: null,
+      underClip: null,
+      underPoly: null,
+      underShown: false,
+      underFilter: '',
+    };
+  }
+
+  #ensureTileTexUnderRim(rim: StickerTexRim, node: TileNode, slot: CssTexSlot | null, mode: TileTexMode): void {
+    if (rim.underGroup) return;
+    const clipId = `st-uclip-${node.pieceIndex}-${node.faceIndex}`;
+    const underClip = el('clipPath', { id: clipId });
+    const underPoly = el('polygon');
+    underClip.append(underPoly);
+    this.#gradients.append(underClip);
+
+    const underGroup = el('g', { class: 'sticker-tex-rim', 'clip-path': `url(#${clipId})` });
+    const underContent = el('g');
+    underContent.append(this.#createTexArtEl(node, slot, mode));
+    underGroup.append(underContent);
+    node.under.after(underGroup);
+    rim.underGroup = underGroup;
+    rim.underContent = underContent;
+    rim.underClip = underClip;
+    rim.underPoly = underPoly;
+    rim.underShown = true;
   }
 
   // The finish is also written on the <svg>, for the stylesheet to key off.
@@ -1906,24 +2122,72 @@ export class Renderer {
     }
 
     if (node.plate && face.plate) {
+      const pRot = face.shell >= 0 ? (this.#custom.plasticFaceRot?.[face.shell] ?? 0) : 0;
       this.#drawTile(
         node.plate, face.plate, face.shell < 0, facing, lit, theme.plastic, world, shift,
         this.#hasActivePlasticCss ? this.#plasticSlot : null,
         Boolean(this.#custom.plasticAlign),
+        pRot,
         false,
         false,
       );
     }
     const stickerInsetContour = this.#hasActiveStickerInsetContour;
     const stickerInsetLocal = Boolean(this.#custom.stickerInset) && !stickerInsetContour && this.#hasActiveStickerCss;
+    const sRot = face.shell >= 0 ? (this.#custom.stickerFaceRot?.[face.shell] ?? 0) : 0;
     return !!node.sticker && !!face.sticker
       && this.#drawTile(
         node.sticker, face.sticker, false, facing, lit, theme.stickers, world, shift,
         this.#hasActiveStickerCss ? this.#stickerSlot : null,
         Boolean(this.#custom.stickerAlign),
+        sRot,
         stickerInsetContour,
         stickerInsetLocal,
       ) === 'front';
+  }
+
+  // Return the UV frame for an outer tile, lazily rotating `q` clockwise 90° turns
+  // in the face's upright right-handed plane so manual rotations stay CW even when
+  // seam-aligned mirroring is active. Zero work when `rot === 0`.
+  #tileFrame(node: TileNode, aligned: boolean, rot: number): StickerFrame | null {
+    if (!node.frames) return null;
+    const q = ((rot % 4) + 4) % 4;
+    if (q === 0) return node.frames[aligned ? 1 : 0];
+    const idx = (aligned ? 4 : 0) + q;
+    const cache = node.rotFrames ??= new Array<StickerFrame | null>(8).fill(null);
+    const hit = cache[idx];
+    if (hit) return hit;
+
+    const up = node.frames[0];
+    const base = node.frames[aligned ? 1 : 0];
+    const R = up.across;
+    const D = up.down;
+    const halfPx = STICKER_TEX_SIZE * 0.5;
+    const du = up.u0 - halfPx;
+    const dv = up.v0 - halfPx;
+
+    const rotAxis = (w: Vec3): { vec: Vec3; rx: number; ry: number } => {
+      let rx = dot(w, R);
+      let ry = dot(w, D);
+      for (let k = 0; k < q; k++) {
+        const nx = -ry;
+        ry = rx;
+        rx = nx;
+      }
+      return { vec: add(scale(R, rx), scale(D, ry)), rx, ry };
+    };
+    const uRot = rotAxis(base.across);
+    const vRot = rotAxis(base.down);
+    const frame: StickerFrame = {
+      origin: base.origin,
+      across: uRot.vec,
+      down: vRot.vec,
+      u0: halfPx + uRot.rx * du + uRot.ry * dv,
+      v0: halfPx + vRot.rx * du + vRot.ry * dv,
+      pxPerCubie: base.pxPerCubie,
+    };
+    cache[idx] = frame;
+    return frame;
   }
 
   // A tile is a thin raised slab. Facing you, it is its top plus whatever
@@ -1931,7 +2195,7 @@ export class Renderer {
   // piece. A `flat` tile has no height, so it is only ever its top.
   #drawTile(
     node: TileNode, tile: Tile, flat: boolean, facing: number, lit: number, shades: { top: Shade; edge: Shade },
-    world: Mat3, shift: Vec3, texSlot: CssTexSlot | null, aligned: boolean,
+    world: Mat3, shift: Vec3, texSlot: CssTexSlot | null, aligned: boolean, faceRot: number,
     insetContour: boolean, insetLocal: boolean,
   ): TileMode {
     const mode: TileMode = facing > 1e-6 ? 'front' : !flat && facing > -RIM_LIMIT ? 'back' : 'hidden';
@@ -1940,25 +2204,30 @@ export class Renderer {
       : texSlot !== null
         ? 'slot'
         : null;
-    const hollowCutout = wantTexMode === 'inset' && Boolean(node.insetArt?.hasTransparency);
+    const transparentSlot = wantTexMode === 'slot' && texSlot?.kind === 'sticker' && !texSlot.result?.opaque;
+    const transparentTex = (wantTexMode === 'inset' && Boolean(node.insetArt?.hasTransparency)) || transparentSlot;
     if (mode !== node.mode) {
       node.mode = mode;
       node.top.style.display = mode === 'front' ? '' : 'none';
-      node.side.style.display = mode === 'front' && !flat && !hollowCutout ? '' : 'none';
-      node.under.style.display = mode === 'back' ? '' : 'none';
+      node.side.style.display = mode === 'front' && !flat && !transparentTex ? '' : 'none';
+      node.under.style.display = mode === 'back' && !transparentTex ? '' : 'none';
     } else if (mode === 'front' && !flat) {
-      show(node.side, !hollowCutout);
+      show(node.side, !transparentTex);
+    } else if (mode === 'back') {
+      show(node.under, !transparentTex);
     }
     const frame = wantTexMode === 'inset'
       ? node.insetFrame
       : insetLocal && node.localFrame
         ? node.localFrame
-        : (node.frames ? node.frames[aligned ? 1 : 0] : null);
+        : this.#tileFrame(node, aligned, faceRot);
     const useTex = mode === 'front' && !flat && frame !== null && wantTexMode !== null;
+    const useTexRim = (mode === 'front' || mode === 'back') && !flat && frame !== null && transparentTex;
     if (!useTex && node.tex?.shown) {
       node.tex.shown = false;
       show(node.tex.group, false);
     }
+    if (!useTexRim) this.#hideTileTexRim(node.tex?.rim);
     if (mode === 'hidden') return mode;
 
     const m0 = world[0], m1 = world[1], m2 = world[2];
@@ -1970,23 +2239,26 @@ export class Renderer {
     // Its top: where its corners land, and its outline if it is in view.
     const { top, base } = tile;
     let tex: StickerTex | null = null;
-    if (useTex && wantTexMode) {
+    if ((useTex || useTexRim) && wantTexMode) {
       if (node.tex && node.tex.mode !== wantTexMode) {
-        node.tex.group.remove();
-        node.tex.clip.remove();
-        node.tex = null;
+        this.#destroyTileTex(node);
       }
       tex = node.tex ??= this.#createTileTex(node, texSlot, wantTexMode);
-      if (wantTexMode === 'inset' && tex.insetVersion !== this.#stickerInsetVersion) {
-        tex.insetVersion = this.#stickerInsetVersion;
-        tex.shade.setAttribute('d', this.#insetShadePathD(node));
-      }
-      if (!tex.shown) {
-        tex.shown = true;
-        show(tex.group, true);
+      if (useTex) {
+        if (wantTexMode === 'inset' && tex.insetVersion !== this.#stickerInsetVersion) {
+          tex.insetVersion = this.#stickerInsetVersion;
+          tex.shade.setAttribute('d', this.#insetShadePathD(node));
+        }
+        if (!tex.shown) {
+          tex.shown = true;
+          show(tex.group, true);
+        }
+      } else if (tex.shown) {
+        tex.shown = false;
+        show(tex.group, false);
       }
     }
-    if (mode === 'front') this.#outline(node.top, top.length, tex?.clipPoly ?? null);
+    if (mode === 'front') this.#outline(node.top, top.length, useTex ? (tex?.clipPoly ?? null) : null);
     for (let i = 0, j = 0; i < top.length; i++, j += 2) {
       const v = top[i];
       const s = focal / (CAMERA - (m6 * v[0] + m7 * v[1] + m8 * v[2] + sz));
@@ -1994,65 +2266,160 @@ export class Renderer {
       spots[j + 1] = -(m3 * v[0] + m4 * v[1] + m5 * v[2] + sy) * s;
       if (mode === 'front') this.#point(spots[j], spots[j + 1]);
     }
+    let uvA = 0, uvB = 0, uvC = 0, uvD = 0, uvE = 0, uvF = 0;
+    if (tex && frame && (useTex || useTexRim)) {
+      const { origin, across, down, u0, v0, pxPerCubie } = frame;
+      const step = 0.25;
+      const pxPerStep = step * pxPerCubie;
+      const ox = origin[0], oy = origin[1], oz = origin[2];
+      const os = focal / (CAMERA - (m6 * ox + m7 * oy + m8 * oz + sz));
+      const opx = (m0 * ox + m1 * oy + m2 * oz + sx) * os;
+      const opy = -(m3 * ox + m4 * oy + m5 * oz + sy) * os;
+
+      const ax3 = ox + across[0] * step, ay3 = oy + across[1] * step, az3 = oz + across[2] * step;
+      const as = focal / (CAMERA - (m6 * ax3 + m7 * ay3 + m8 * az3 + sz));
+      const apx = (m0 * ax3 + m1 * ay3 + m2 * az3 + sx) * as;
+      const apy = -(m3 * ax3 + m4 * ay3 + m5 * az3 + sy) * as;
+
+      const dx3 = ox + down[0] * step, dy3 = oy + down[1] * step, dz3 = oz + down[2] * step;
+      const ds = focal / (CAMERA - (m6 * dx3 + m7 * dy3 + m8 * dz3 + sz));
+      const dpx = (m0 * dx3 + m1 * dy3 + m2 * dz3 + sx) * ds;
+      const dpy = -(m3 * dx3 + m4 * dy3 + m5 * dz3 + sy) * ds;
+
+      uvA = (apx - opx) / pxPerStep;
+      uvB = (apy - opy) / pxPerStep;
+      uvC = (dpx - opx) / pxPerStep;
+      uvD = (dpy - opy) / pxPerStep;
+      uvE = opx - u0 * uvA - v0 * uvC;
+      uvF = opy - u0 * uvB - v0 * uvD;
+    }
     if (mode === 'front') {
-      // Hollow/translucent per-sticker inset lets the plastic plate show cleanly
-      // through the center while keeping `transparent` fill for layer-twist hit-testing.
-      const fill = wantTexMode === 'inset' && node.insetArt?.hasTransparency ? 'transparent' : shades.top(lit);
+      // Transparent sticker patterns/gradients and hollow per-sticker insets let the
+      // cube body show cleanly underneath while keeping `transparent` fill for hit-testing.
+      const fill = transparentTex ? 'transparent' : shades.top(lit);
       if (fill !== node.fill) {
         node.fill = fill;
         node.top.setAttribute('fill', fill);
       }
-      if (tex && frame) {
-        // Project the tile's local UV tangent frame into screen space and apply
-        // subtle 3D Lambertian shading over the clipped CSS->SVG artwork.
-        const { origin, across, down, u0, v0, pxPerCubie } = frame;
-        const step = 0.25;
-        const pxPerStep = step * pxPerCubie;
-        const ox = origin[0], oy = origin[1], oz = origin[2];
-        const os = focal / (CAMERA - (m6 * ox + m7 * oy + m8 * oz + sz));
-        const opx = (m0 * ox + m1 * oy + m2 * oz + sx) * os;
-        const opy = -(m3 * ox + m4 * oy + m5 * oz + sy) * os;
-
-        const ax3 = ox + across[0] * step, ay3 = oy + across[1] * step, az3 = oz + across[2] * step;
-        const as = focal / (CAMERA - (m6 * ax3 + m7 * ay3 + m8 * az3 + sz));
-        const apx = (m0 * ax3 + m1 * ay3 + m2 * az3 + sx) * as;
-        const apy = -(m3 * ax3 + m4 * ay3 + m5 * az3 + sy) * as;
-
-        const dx3 = ox + down[0] * step, dy3 = oy + down[1] * step, dz3 = oz + down[2] * step;
-        const ds = focal / (CAMERA - (m6 * dx3 + m7 * dy3 + m8 * dz3 + sz));
-        const dpx = (m0 * dx3 + m1 * dy3 + m2 * dz3 + sx) * ds;
-        const dpy = -(m3 * dx3 + m4 * dy3 + m5 * dz3 + sy) * ds;
-
-        const a = (apx - opx) / pxPerStep;
-        const b = (apy - opy) / pxPerStep;
-        const c = (dpx - opx) / pxPerStep;
-        const d = (dpy - opy) / pxPerStep;
-        const e = opx - u0 * a - v0 * c;
-        const f = opy - u0 * b - v0 * d;
+      if (tex && frame && useTex) {
         tex.content.setAttribute(
           'transform',
-          `matrix(${a.toFixed(4)} ${b.toFixed(4)} ${c.toFixed(4)} ${d.toFixed(4)} ${e.toFixed(2)} ${f.toFixed(2)})`,
+          `matrix(${uvA.toFixed(4)} ${uvB.toFixed(4)} ${uvC.toFixed(4)} ${uvD.toFixed(4)} ${uvE.toFixed(2)} ${uvF.toFixed(2)})`,
         );
 
-        let shadeFill = '#000';
-        let shadeAlpha = 0;
-        if (lit < 0.72) shadeAlpha = ((0.72 - lit) / 0.72) * 0.34;
-        else if (lit > 0.78) {
-          shadeFill = '#fff';
-          shadeAlpha = ((lit - 0.78) / 0.22) * 0.09;
-        }
-        const shadeOp = shadeAlpha < 0.005 ? '0' : shadeAlpha.toFixed(3);
-        if (shadeFill !== tex.shadeFill) {
-          tex.shadeFill = shadeFill;
-          tex.shade.setAttribute('fill', shadeFill);
-        }
-        if (shadeOp !== tex.shadeOp) {
-          tex.shadeOp = shadeOp;
-          tex.shade.setAttribute('fill-opacity', shadeOp);
+        if (transparentSlot) {
+          // Shade only the painted pattern pixels (leaving alpha=0 body passthrough untouched).
+          let filter = '';
+          if (lit < 0.72) {
+            const b = 1 - ((0.72 - lit) / 0.72) * 0.34;
+            if (b < 0.995) filter = `brightness(${b.toFixed(3)})`;
+          } else if (lit > 0.78) {
+            const b = 1 + ((lit - 0.78) / 0.22) * 0.12;
+            if (b > 1.005) filter = `brightness(${b.toFixed(3)})`;
+          }
+          if (filter !== tex.filter) {
+            tex.filter = filter;
+            tex.group.style.filter = filter;
+          }
+          if (tex.shadeOp !== '0') {
+            tex.shadeOp = '0';
+            tex.shade.setAttribute('fill-opacity', '0');
+          }
+        } else {
+          if (tex.filter !== '') {
+            tex.filter = '';
+            tex.group.style.filter = '';
+          }
+          let shadeFill = '#000';
+          let shadeAlpha = 0;
+          if (lit < 0.72) shadeAlpha = ((0.72 - lit) / 0.72) * 0.34;
+          else if (lit > 0.78) {
+            shadeFill = '#fff';
+            shadeAlpha = ((lit - 0.78) / 0.22) * 0.09;
+          }
+          const shadeOp = shadeAlpha < 0.005 ? '0' : shadeAlpha.toFixed(3);
+          if (shadeFill !== tex.shadeFill) {
+            tex.shadeFill = shadeFill;
+            tex.shade.setAttribute('fill', shadeFill);
+          }
+          if (shadeOp !== tex.shadeOp) {
+            tex.shadeOp = shadeOp;
+            tex.shade.setAttribute('fill-opacity', shadeOp);
+          }
         }
       }
     }
-    if (flat || (mode === 'front' && hollowCutout)) return mode;
+    if (flat) return mode;
+
+    // Project the tile's base vertices so both solid edges and transparent textured
+    // rims can compute the exact raised silhouette hull(top ∪ base).
+    for (let i = 0, j = top.length * 2; i < base.length; i++, j += 2) {
+      const v = base[i];
+      const s = focal / (CAMERA - (m6 * v[0] + m7 * v[1] + m8 * v[2] + sz));
+      spots[j] = (m0 * v[0] + m1 * v[1] + m2 * v[2] + sx) * s;
+      spots[j + 1] = -(m3 * v[0] + m4 * v[1] + m5 * v[2] + sy) * s;
+    }
+
+    if (transparentTex) {
+      if (useTexRim && tex && wantTexMode) {
+        const rimObj = tex.rim ??= this.#createTileTexRim(node, texSlot, wantTexMode);
+        // Shift texture to the base plane so the raised sidewall samples the
+        // sticker's exact perimeter UV (even on steeply grazing edges).
+        let dx = 0, dy = 0;
+        const n = Math.min(top.length, base.length);
+        for (let i = 0; i < n; i++) {
+          dx += spots[(top.length + i) * 2] - spots[i * 2];
+          dy += spots[(top.length + i) * 2 + 1] - spots[i * 2 + 1];
+        }
+        if (n > 0) { dx /= n; dy /= n; }
+        const rimTransform = `matrix(${uvA.toFixed(4)} ${uvB.toFixed(4)} ${uvC.toFixed(4)} ${uvD.toFixed(4)} ${(uvE + dx).toFixed(2)} ${(uvF + dy).toFixed(2)})`;
+
+        let topB = 1;
+        if (lit < 0.72) topB = 1 - ((0.72 - lit) / 0.72) * 0.34;
+        else if (lit > 0.78) topB = 1 + ((lit - 0.78) / 0.22) * 0.12;
+        const edgeSampleHex = wantTexMode === 'inset'
+          ? this.#stickerInsetSpec?.stops[0]?.color ?? null
+          : texSlot?.result?.representativeColor ?? null;
+        const darkEdge = edgeSampleHex ? hexToOklch(edgeSampleHex).l < 0.38 : false;
+        const rimFilter = darkEdge
+          ? `contrast(0.76) brightness(${(topB * 1.18).toFixed(3)})`
+          : `brightness(${(topB * 0.66).toFixed(3)})`;
+
+        if (mode === 'front') {
+          if (rimObj.underShown && rimObj.underGroup) {
+            rimObj.underShown = false;
+            show(rimObj.underGroup, false);
+          }
+          if (!rimObj.frontShown) {
+            rimObj.frontShown = true;
+            show(rimObj.frontGroup, true);
+          }
+          rimObj.frontContent.setAttribute('transform', rimTransform);
+          if (rimFilter !== rimObj.frontFilter) {
+            rimObj.frontFilter = rimFilter;
+            rimObj.frontGroup.style.filter = rimFilter;
+          }
+          rimObj.frontPath.setAttribute('d', this.#hullCutoutPath(node, top.length, top.length + base.length));
+        } else {
+          if (rimObj.frontShown) {
+            rimObj.frontShown = false;
+            show(rimObj.frontGroup, false);
+          }
+          this.#ensureTileTexUnderRim(rimObj, node, texSlot, wantTexMode);
+          if (!rimObj.underShown && rimObj.underGroup) {
+            rimObj.underShown = true;
+            show(rimObj.underGroup, true);
+          }
+          rimObj.underContent!.setAttribute('transform', rimTransform);
+          if (rimFilter !== rimObj.underFilter) {
+            rimObj.underFilter = rimFilter;
+            rimObj.underGroup!.style.filter = rimFilter;
+          }
+          this.#hull(rimObj.underPoly!, node, top.length + base.length);
+        }
+      }
+      return mode;
+    }
 
     // Its edge, on whichever of its two polygons is in view: seen from in
     // front or from behind, the slab's silhouette is the hull of its top and
@@ -2067,14 +2434,64 @@ export class Renderer {
       node.underRim = rim;
       node.under.setAttribute('fill', rim);
     }
-    for (let i = 0, j = top.length * 2; i < base.length; i++, j += 2) {
-      const v = base[i];
-      const s = focal / (CAMERA - (m6 * v[0] + m7 * v[1] + m8 * v[2] + sz));
-      spots[j] = (m0 * v[0] + m1 * v[1] + m2 * v[2] + sx) * s;
-      spots[j + 1] = -(m3 * v[0] + m4 * v[1] + m5 * v[2] + sy) * s;
-    }
     this.#hull(mode === 'front' ? node.side : node.under, node, top.length + base.length);
     return mode;
+  }
+
+  // Convex hull of `count` points in #spots minus a slightly inset `topLen` cutout
+  // (clip-rule="evenodd"), isolating only the raised 3D sidewall around transparent
+  // textured stickers without interior double-blending or opaque-edge AA cracks.
+  #hullCutoutPath(tile: TileNode, topLen: number, count: number): string {
+    const spots = this.#spots, stack = this.#stack;
+    let order = tile.across;
+    if (order?.length !== count) order = tile.across = Int32Array.from({ length: count }, (_, i) => i);
+    for (let i = 1; i < count; i++) {
+      const moving = order[i], x = spots[moving * 2], y = spots[moving * 2 + 1];
+      let at = i;
+      for (; at > 0; at--) {
+        const before = order[at - 1] * 2;
+        if (!(spots[before] > x || (spots[before] === x && spots[before + 1] > y))) break;
+        order[at] = order[at - 1];
+      }
+      order[at] = moving;
+    }
+    let d = '';
+    let first = true;
+    for (let back = 0; back < 2; back++) {
+      let size = 0;
+      for (let k = 0; k < count; k++) {
+        const p = order[back ? count - 1 - k : k] * 2;
+        const px = spots[p], py = spots[p + 1];
+        while (size > 1) {
+          const o = stack[size - 2], a = stack[size - 1];
+          if (!((spots[a] - spots[o]) * (py - spots[o + 1]) - (spots[a + 1] - spots[o + 1]) * (px - spots[o]) <= 0)) break;
+          size--;
+        }
+        stack[size++] = p;
+      }
+      for (let k = 0; k < size - 1; k++) {
+        const p = stack[k];
+        d += (first ? 'M' : 'L') + spots[p].toFixed(1) + ',' + spots[p + 1].toFixed(1);
+        first = false;
+      }
+    }
+    d += 'Z';
+
+    let cx = 0, cy = 0;
+    for (let i = 0; i < topLen * 2; i += 2) {
+      cx += spots[i];
+      cy += spots[i + 1];
+    }
+    cx /= topLen;
+    cy /= topLen;
+    for (let i = 0; i < topLen; i++) {
+      const vx = spots[i * 2], vy = spots[i * 2 + 1];
+      const dx = cx - vx, dy = cy - vy;
+      const dist = Math.hypot(dx, dy);
+      const t = dist > 1e-3 ? Math.min(0.45 / dist, 0.35) : 0;
+      d += (i === 0 ? ' M' : 'L') + (vx + dx * t).toFixed(1) + ',' + (vy + dy * t).toFixed(1);
+    }
+    return d + 'Z';
   }
 
   // Give `polygon` the convex hull of the first `count` points in #spots.
@@ -2460,6 +2877,7 @@ export class Renderer {
       node.tex.shown = false;
       show(node.tex.group, false);
     }
+    this.#hideTileTexRim(node.tex?.rim);
     return 'hidden';
   }
 

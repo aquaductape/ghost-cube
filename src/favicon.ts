@@ -7,7 +7,7 @@
 import { mat3 } from './math';
 import type { Vec2 } from './math';
 import type { Puzzle } from './puzzle';
-import { chromaForLightness, hexToOklch, oklchToHex } from './color';
+import { chromaForLightness, hexAlpha, hexToOklch, oklchToHex, stripHexAlpha } from './color';
 import { getCssToSvg, loadCssToSvg } from './css-svg-loader';
 import type { ImageSize } from './css-svg-loader';
 import { DEFAULT_CUSTOM_THEME, STICKER_TEX_SIZE } from './renderer';
@@ -45,6 +45,13 @@ function tintedShine(hex: string): string {
     + `<stop offset=".75" stop-color="${at(Math.min(0.95, s.l + (1 - s.l) * 0.24), 0.88)}"/>`
     + `<stop offset="1" stop-color="${at(Math.max(0.26, s.l * 0.82), 0.95)}"/>`
     + '</linearGradient></defs>';
+}
+
+function svgFillAttrs(color: string): string {
+  if (!color.startsWith('#')) return `fill="${color}"`;
+  const a = hexAlpha(color);
+  if (a >= 0.996) return `fill="${stripHexAlpha(color)}"`;
+  return `fill="${stripHexAlpha(color)}" fill-opacity="${a.toFixed(3)}"`;
 }
 
 export function faviconSvg(
@@ -88,7 +95,9 @@ export function faviconSvg(
     const defsParts: string[] = [];
     let bodyLayer = '';
     let stickerLayer = '';
-    let baseStickers = `<g fill="${shapes}">${polygons.join('')}</g>`;
+    let baseStickers = `<g ${svgFillAttrs(shapes)}>${polygons.join('')}</g>`;
+    const pFrontRot = (custom.plasticFaceRot?.[2] ?? 0) % 4;
+    const sFrontRot = (custom.stickerFaceRot?.[2] ?? 0) % 4;
     if (plasticCssPattern) {
       if (compileCss) {
         const pRes = compileCss(plasticCssPattern, {
@@ -100,7 +109,8 @@ export function faviconSvg(
         });
         defsParts.push('<clipPath id="fav-body"><rect x="-1.6" y="-1.6" width="3.2" height="3.2" rx=".22"/></clipPath>');
         defsParts.push(pRes.defs.replace(/^ {2}<\/?defs>$/gm, ''));
-        bodyLayer = `<g clip-path="url(#fav-body)"><g transform="translate(-1.5 -1.5) scale(${scale})">${pRes.body}</g></g>`;
+        const pRotAttr = pFrontRot ? `rotate(${pFrontRot * 90}) ` : '';
+        bodyLayer = `<g clip-path="url(#fav-body)"><g transform="${pRotAttr}translate(-1.5 -1.5) scale(${scale})">${pRes.body}</g></g>`;
       } else {
         void loadCssToSvg();
       }
@@ -132,16 +142,18 @@ export function faviconSvg(
           imageSizes,
           quality: 'preview',
         });
+        if (!sRes.opaque) baseStickers = '';
         defsParts.push(`<clipPath id="fav-stickers">${polygons.join('')}</clipPath>`);
         defsParts.push(sRes.defs.replace(/^ {2}<\/?defs>$/gm, ''));
-        stickerLayer = `<g clip-path="url(#fav-stickers)"><g transform="translate(-1.5 -1.5) scale(${scale})">${sRes.body}</g></g>`;
+        const sRotAttr = sFrontRot ? `rotate(${sFrontRot * 90}) ` : '';
+        stickerLayer = `<g clip-path="url(#fav-stickers)"><g transform="${sRotAttr}translate(-1.5 -1.5) scale(${scale})">${sRes.body}</g></g>`;
       } else {
         void loadCssToSvg();
       }
     }
     return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1.6 -1.6 3.2 3.2">'
       + `<defs>${defsParts.join('')}</defs>`
-      + `<rect x="-1.6" y="-1.6" width="3.2" height="3.2" rx=".22" fill="${between}"/>`
+      + `<rect x="-1.6" y="-1.6" width="3.2" height="3.2" rx=".22" ${svgFillAttrs(between)}/>`
       + bodyLayer
       + baseStickers
       + stickerLayer
@@ -151,8 +163,8 @@ export function faviconSvg(
   const defs = theme === 'silver' ? SHINE : plated ? tintedShine(custom.stickers) : '';
   return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-1.6 -1.6 3.2 3.2">'
     + defs
-    + `<rect x="-1.6" y="-1.6" width="3.2" height="3.2" rx=".22" fill="${between}"/>`
-    + `<g fill="${shapes}">${polygons.join('')}</g></svg>`;
+    + `<rect x="-1.6" y="-1.6" width="3.2" height="3.2" rx=".22" ${svgFillAttrs(between)}/>`
+    + `<g ${svgFillAttrs(shapes)}>${polygons.join('')}</g></svg>`;
 }
 
 // Point the page's icon at the drawing for this finish.

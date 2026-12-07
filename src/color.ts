@@ -127,11 +127,39 @@ export function setCssColorSupportOverride(override: Partial<CssColorSupport> | 
 
 // ───── Hex & sRGB transfer helpers ─────
 
+export function isHexColor(value: unknown): value is string {
+  return typeof value === 'string' && /^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/i.test(value.trim());
+}
+
 export function parseHex(hex: string): Rgb {
-  const m = /^#([0-9a-f]{6})$/i.exec(hex.trim());
+  const m = /^#([0-9a-f]{6})(?:[0-9a-f]{2})?$/i.exec(hex.trim());
   if (!m) return [229, 190, 92];
   const n = parseInt(m[1], 16);
   return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+export function hexAlpha(hex: string): number {
+  const m = /^#[0-9a-f]{6}([0-9a-f]{2})$/i.exec(hex.trim());
+  return m ? parseInt(m[1], 16) / 255 : 1;
+}
+
+export function stripHexAlpha(hex: string): string {
+  const m = /^#([0-9a-f]{6})(?:[0-9a-f]{2})?$/i.exec(hex.trim());
+  return m ? `#${m[1].toLowerCase()}` : '#e5be5c';
+}
+
+export function withHexAlpha(hex: string, alpha: number): string {
+  const base = stripHexAlpha(hex);
+  const aa = clamp(Math.round(clamp(alpha, 0, 1) * 255), 0, 255);
+  return aa >= 255 ? base : `${base}${aa.toString(16).padStart(2, '0')}`;
+}
+
+export function compositeHex(fgHex: string, bgHex: string): string {
+  const a = hexAlpha(fgHex);
+  if (a >= 0.996) return stripHexAlpha(fgHex);
+  const [fr, fg, fb] = parseHex(fgHex);
+  const [br, bg, bb] = parseHex(bgHex);
+  return rgbToHex(br + (fr - br) * a, bg + (fg - bg) * a, bb + (fb - bb) * a);
 }
 
 export function rgbToHex(r: number, g: number, b: number): string {
@@ -904,17 +932,26 @@ export function formatChannelValue(val: number, decimals: number): string {
 
 // ───── Universal CSS Color Level 4 parser (works even without browser CSS Color 4 support) ─────
 
-export type ColorInput = string | Oklch;
+export type ColorInput = string | (Oklch & { a?: number; alpha?: number });
 
 const NUM_TOK = '(none|[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:e[+-]?\\d+)?)(%|deg|rad|grad|turn)?';
+const ALPHA_TOK = '(none|[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:e[+-]?\\d+)?)(%)?';
 const FUNC3_RE = new RegExp(
-  `^(oklch|oklab|lch|lab|hwb|hsl|hsla|rgb|rgba)\\(\\s*${NUM_TOK}[\\s,]+${NUM_TOK}[\\s,]+${NUM_TOK}(?:\\s*[,/]\\s*[^)]+)?\\s*\\)$`,
+  `^(oklch|oklab|lch|lab|hwb|hsl|hsla|rgb|rgba)\\(\\s*${NUM_TOK}[\\s,]+${NUM_TOK}[\\s,]+${NUM_TOK}(?:\\s*[,/]\\s*${ALPHA_TOK})?\\s*\\)$`,
   'i',
 );
 const COLOR_FN_RE = new RegExp(
-  `^color\\(\\s*(srgb|srgb-linear|display-p3|a98-rgb|prophoto-rgb|rec2020|xyz|xyz-d65|xyz-d50)\\s+${NUM_TOK}\\s+${NUM_TOK}\\s+${NUM_TOK}(?:\\s*\\/\\s*[^)]+)?\\s*\\)$`,
+  `^color\\(\\s*(srgb|srgb-linear|display-p3|a98-rgb|prophoto-rgb|rec2020|xyz|xyz-d65|xyz-d50)\\s+${NUM_TOK}\\s+${NUM_TOK}\\s+${NUM_TOK}(?:\\s*\\/\\s*${ALPHA_TOK})?\\s*\\)$`,
   'i',
 );
+
+function parseAlpha(valStr: string | undefined, unit: string | undefined): number {
+  if (!valStr) return 1;
+  if (valStr.toLowerCase() === 'none') return 0;
+  const v = parseFloat(valStr);
+  if (!Number.isFinite(v)) return 1;
+  return clamp(unit === '%' ? v / 100 : v, 0, 1);
+}
 
 function parseAngle(valStr: string, unit?: string): number {
   if (valStr.toLowerCase() === 'none') return 0;
@@ -935,73 +972,92 @@ function parseScaled(valStr: string, unit: string | undefined, pctRef: number): 
 
 let probeCtx: CanvasRenderingContext2D | null | undefined;
 
-// Parse #rrggbb, #rgb, { l, c, h }, or any CSS Color 4 string into canonical
-// lowercase #rrggbb (opaque, excluding alpha). Returns null if unrecognised.
+// Parse #rrggbb, #rrggbbaa, #rgb, #rgba, { l, c, h, a? }, `transparent`, or any
+// CSS Color 4 string into canonical lowercase #rrggbb (opaque) or #rrggbbaa (alpha < 1).
+// Returns null if unrecognised.
 export function parseColorInput(input: ColorInput): string | null {
   if (typeof input === 'object' && input !== null) {
     const { l, c, h } = input;
     if (!Number.isFinite(l) || !Number.isFinite(c) || !Number.isFinite(h)) return null;
     const normL = l > 1 && l <= 100 ? l / 100 : l;
-    return oklchToHex(clamp(normL, 0, 1), Math.max(0, c), h);
+    const rawA = input.a ?? input.alpha;
+    const alpha = rawA !== undefined && Number.isFinite(rawA) ? clamp(rawA, 0, 1) : 1;
+    return withHexAlpha(oklchToHex(clamp(normL, 0, 1), Math.max(0, c), h), alpha);
   }
   if (typeof input !== 'string') return null;
   const s = input.trim();
   if (!s) return null;
+  if (s.toLowerCase() === 'transparent') return '#00000000';
 
   if (/^#[0-9a-f]{6}$/i.test(s)) return s.toLowerCase();
-  const short = /^#([0-9a-f])([0-9a-f])([0-9a-f])$/i.exec(s);
-  if (short) return `#${short[1]}${short[1]}${short[2]}${short[2]}${short[3]}${short[3]}`.toLowerCase();
+  const hex8 = /^#([0-9a-f]{6})([0-9a-f]{2})$/i.exec(s);
+  if (hex8) return withHexAlpha(`#${hex8[1]}`, parseInt(hex8[2], 16) / 255);
+  const short = /^#([0-9a-f])([0-9a-f])([0-9a-f])([0-9a-f])?$/i.exec(s);
+  if (short) {
+    const base = `#${short[1]}${short[1]}${short[2]}${short[2]}${short[3]}${short[3]}`.toLowerCase();
+    return short[4] ? withHexAlpha(base, parseInt(short[4] + short[4], 16) / 255) : base;
+  }
 
   const fn = FUNC3_RE.exec(s);
   if (fn) {
     const name = fn[1].toLowerCase();
-    const [, , v1, u1, v2, u2, v3, u3] = fn;
+    const [, , v1, u1, v2, u2, v3, u3, aVal, aUnit] = fn;
+    const alpha = parseAlpha(aVal, aUnit);
+    let base: string | null = null;
     switch (name) {
       case 'oklch': {
         const l = parseScaled(v1, u1, 1);
         const c = parseScaled(v2, u2, 0.4);
         const h = parseAngle(v3, u3);
-        return oklchToHex(clamp(l, 0, 1), Math.max(0, c), h);
+        base = oklchToHex(clamp(l, 0, 1), Math.max(0, c), h);
+        break;
       }
       case 'oklab': {
         const l = parseScaled(v1, u1, 1);
         const a = parseScaled(v2, u2, 0.4);
         const b = parseScaled(v3, u3, 0.4);
-        return oklabToHex(clamp(l, 0, 1), a, b);
+        base = oklabToHex(clamp(l, 0, 1), a, b);
+        break;
       }
       case 'lch': {
         const l = parseScaled(v1, u1, 100);
         const c = parseScaled(v2, u2, 150);
         const h = parseAngle(v3, u3);
-        return lchToHex(l, c, h);
+        base = lchToHex(l, c, h);
+        break;
       }
       case 'lab': {
         const l = parseScaled(v1, u1, 100);
         const a = parseScaled(v2, u2, 125);
         const b = parseScaled(v3, u3, 125);
-        return labToHex(l, a, b);
+        base = labToHex(l, a, b);
+        break;
       }
       case 'hwb': {
         const h = parseAngle(v1, u1);
         const w = parseScaled(v2, u2, 100);
         const b = parseScaled(v3, u3, 100);
-        return rgbToHex(...hwbToRgb(h, w, b));
+        base = rgbToHex(...hwbToRgb(h, w, b));
+        break;
       }
       case 'hsl':
       case 'hsla': {
         const h = parseAngle(v1, u1);
         const sat = parseScaled(v2, u2, 100);
         const lig = parseScaled(v3, u3, 100);
-        return rgbToHex(...hslToRgb(h, sat, lig));
+        base = rgbToHex(...hslToRgb(h, sat, lig));
+        break;
       }
       case 'rgb':
       case 'rgba': {
         const r = parseScaled(v1, u1, 255);
         const g = parseScaled(v2, u2, 255);
         const b = parseScaled(v3, u3, 255);
-        return rgbToHex(r, g, b);
+        base = rgbToHex(r, g, b);
+        break;
       }
     }
+    if (base) return withHexAlpha(base, alpha);
   }
 
   const cf = COLOR_FN_RE.exec(s);
@@ -1010,6 +1066,7 @@ export function parseColorInput(input: ColorInput): string | null {
     const c0 = parseScaled(cf[2], cf[3], 1);
     const c1 = parseScaled(cf[4], cf[5], 1);
     const c2 = parseScaled(cf[6], cf[7], 1);
+    const alpha = parseAlpha(cf[8], cf[9]);
     const mapSpace: Record<string, Exclude<ColorFormatId, 'hex'>> = {
       srgb: 'srgb',
       'srgb-linear': 'srgb-linear',
@@ -1022,10 +1079,10 @@ export function parseColorInput(input: ColorInput): string | null {
       'xyz-d50': 'xyz-d50',
     };
     const fmt = mapSpace[space];
-    if (fmt) return formatChannelsToHex(fmt, [c0, c1, c2]).hex;
+    if (fmt) return withHexAlpha(formatChannelsToHex(fmt, [c0, c1, c2]).hex, alpha);
   }
 
-  // Fallback for named CSS colours in the browser.
+  // Fallback for named CSS colours and expressions (e.g. color-mix) in the browser.
   if (typeof document !== 'undefined') {
     if (typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && !CSS.supports('color', s)) {
       return null;
@@ -1042,8 +1099,8 @@ export function parseColorInput(input: ColorInput): string | null {
       if (probeCtx.fillStyle === '#010203' && s.toLowerCase() !== '#010203') return null;
       probeCtx.fillRect(0, 0, 1, 1);
       const [r, g, b, a] = probeCtx.getImageData(0, 0, 1, 1).data;
-      if (a === 0) return null;
-      return rgbToHex(r, g, b);
+      if (a === 0) return '#00000000';
+      return withHexAlpha(rgbToHex(r, g, b), a / 255);
     }
   }
   return null;
@@ -1078,7 +1135,12 @@ export function cssColorFallback(rawColor: string): string {
     }
   }
   if (supported) return s;
-  return parseColorInput(s) ?? s;
+  const parsed = parseColorInput(s);
+  if (!parsed) return s;
+  const a = hexAlpha(parsed);
+  if (a >= 0.996) return parsed;
+  const [r, g, b] = parseHex(parsed);
+  return `rgba(${r}, ${g}, ${b}, ${Math.round(a * 1000) / 1000})`;
 }
 
 // ───── Perceptual contrast, chroma tapering, and cached cube colour formatter ─────
@@ -1112,24 +1174,42 @@ export function chromaForLightness(base: Oklch, targetL: number, factor = 1): nu
 }
 
 // Always format an OKLCH string for human-readable inspection output.
-export function formatOklch(l: number, c: number, h: number): string {
+export function formatOklch(l: number, c: number, h: number, alpha = 1): string {
   const lPct = (clamp(l, 0, 1) * 100).toFixed(1);
   const cStr = clamp(c, 0, 0.45).toFixed(3);
   const hStr = (c < 1e-5 ? 0 : (((h % 360) + 360) % 360)).toFixed(1);
+  if (alpha < 0.996) {
+    const aStr = String(Math.round(clamp(alpha, 0, 1) * 1000) / 1000);
+    return `oklch(${lPct}% ${cStr} ${hStr} / ${aStr})`;
+  }
   return `oklch(${lPct}% ${cStr} ${hStr})`;
 }
 
 // Cached CSS colour formatter for per-frame cube & swatch shading.
 // Quantises L to 0.1%, C to 0.001, and H to 0.5° so rendering reuses cached
 // strings with zero allocations. Automatically emits native `oklch()`,
-// `color(display-p3 ...)`, or gamut-mapped `#rrggbb` fallback according to the
-// CSS colour support detected when the page loads.
+// `color(display-p3 ...)`, or gamut-mapped `#rrggbb` / `rgba(...)` fallback
+// according to the CSS colour support detected when the page loads.
 const CACHE = new Map<number, string[]>();
 
-export function oklchCss(l: number, c: number, h: number): string {
+export function oklchCss(l: number, c: number, h: number, alpha = 1): string {
   const lKey = Math.round(clamp(l, 0, 1) * 1000);
   const cKey = Math.round(clamp(c, 0, 0.45) * 1000);
   const hKey = cKey === 0 ? 0 : Math.round((((h % 360) + 360) % 360) * 2) % 720;
+  const aKey = clamp(Math.round(clamp(alpha, 0, 1) * 255), 0, 255);
+  const mode = activeSupport.cubeMode;
+  if (aKey < 255) {
+    const aStr = (aKey / 255).toFixed(3).replace(/\.?0+$/, '');
+    if (mode === 'oklch') {
+      return `oklch(${(lKey / 10).toFixed(1)}% ${(cKey / 1000).toFixed(3)} ${(hKey / 2).toFixed(1)} / ${aStr})`;
+    }
+    if (mode === 'p3') {
+      const [r, g, b] = oklchToP3(lKey / 1000, cKey / 1000, hKey / 2);
+      return `color(display-p3 ${r.toFixed(4)} ${g.toFixed(4)} ${b.toFixed(4)} / ${aStr})`;
+    }
+    const [r, g, b] = oklchToRgb(lKey / 1000, cKey / 1000, hKey / 2);
+    return `rgba(${r}, ${g}, ${b}, ${aStr})`;
+  }
   const bucketKey = hKey * 512 + cKey;
   let made = CACHE.get(bucketKey);
   if (!made) CACHE.set(bucketKey, made = []);
@@ -1137,7 +1217,6 @@ export function oklchCss(l: number, c: number, h: number): string {
   if (cached !== undefined) return cached;
 
   let value: string;
-  const mode = activeSupport.cubeMode;
   if (mode === 'oklch') {
     value = `oklch(${(lKey / 10).toFixed(1)}% ${(cKey / 1000).toFixed(3)} ${(hKey / 2).toFixed(1)})`;
   } else if (mode === 'p3') {

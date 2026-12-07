@@ -127,7 +127,7 @@ body {
   }
   .body { stroke-width: 1px; stroke-linejoin: round; }
   .bevel { stroke-width: 0.6px; stroke-linejoin: round; }
-  .sticker-tex, .plate-tex { pointer-events: none; }
+  .sticker-tex, .sticker-tex-rim, .plate-tex { pointer-events: none; }
   .decal { pointer-events: none; color: #14161b; fill: currentColor; }
   .sticker-film .film-shadow { stroke: rgb(28 24 20 / 0.13); }
   .sticker-film .film-highlight { stroke: rgb(255 255 255 / 0.52); }
@@ -441,6 +441,10 @@ nav {
   }
   #surface-inset, #surface-align {
     &[hidden] { display: none; }
+  }
+  #surface-align[aria-expanded="true"] {
+    border-color: var(--ink);
+    box-shadow: 0 0 0 1px var(--ink);
   }
   .surface-grad-form {
     --lg-chk-a: light-dark(#dfe3ea, #2a2f3a);
@@ -1108,6 +1112,11 @@ nav {
       border-radius: 50%;
       border: 1px solid light-dark(rgb(20 24 32 / 0.24), rgb(255 255 255 / 0.28));
       box-shadow: inset 0 1px 2px rgb(255 255 255 / 0.25);
+      background-image:
+        linear-gradient(var(--dot-bg, transparent), var(--dot-bg, transparent)),
+        repeating-conic-gradient(light-dark(#d8dde8, #282d39) 0 25%, light-dark(#fff, #171a22) 0 50%);
+      background-size: 100% 100%, 8px 8px;
+      background-repeat: no-repeat, repeat;
       overflow: hidden;
       flex: none;
 

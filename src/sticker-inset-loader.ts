@@ -2,6 +2,7 @@
 // concentric inset geometry and CSS linear-gradient contours (`./sticker-inset`).
 // Keeps default sessions free of the inset polygon engine until Inset is used.
 
+import { hexAlpha, parseHex, stripHexAlpha } from './color';
 import type { Edge2d, LinearGradientSpec, StickerInsetArt, StickerInsetGeometry } from './sticker-inset';
 
 export type { Edge2d, LinearGradientSpec, StickerInsetArt, StickerInsetGeometry };
@@ -10,10 +11,20 @@ export type StickerInsetModule = typeof import('./sticker-inset');
 
 export const INSET_SVG_SCALE = 100;
 
+function formatCssStopHex(hex: string): string {
+  const a = hexAlpha(hex);
+  if (a <= 0.004) return 'transparent';
+  if (a >= 0.996) return stripHexAlpha(hex);
+  const [r, g, b] = parseHex(hex);
+  return `rgba(${r}, ${g}, ${b}, ${Math.round(a * 100) / 100})`;
+}
+
 export function defaultInsetCss(outerHex: string, innerHex: string): string {
   const outer = outerHex.toLowerCase();
   const inner = innerHex.toLowerCase() === outer ? '#1a1c20' : innerHex.toLowerCase();
-  return `linear-gradient(${outer} 0px, ${outer} 10px, ${inner} 10px, ${inner} 48px)`;
+  const oStr = formatCssStopHex(outer);
+  const iStr = formatCssStopHex(inner);
+  return `linear-gradient(${oStr} 0px, ${oStr} 10px, ${iStr} 10px, ${iStr} 48px)`;
 }
 
 let cached: StickerInsetModule | null = null;

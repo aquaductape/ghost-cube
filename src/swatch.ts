@@ -4,7 +4,7 @@
 import { mat3 } from './math';
 import type { Vec2 } from './math';
 import type { Puzzle } from './puzzle';
-import { chromaForLightness, hexToOklch, isDarkOklch, oklchCss } from './color';
+import { chromaForLightness, compositeHex, hexAlpha, hexToOklch, isDarkHex, isDarkOklch, oklchCss } from './color';
 import { getCssToSvg, loadCssToSvg } from './css-svg-loader';
 import type { ImageSize } from './css-svg-loader';
 import { STICKER_TEX_SIZE } from './renderer';
@@ -19,39 +19,45 @@ type BuiltinTheme = Exclude<ThemeName, 'custom'>;
 
 interface OrbPalette {
   body: string;
+  bodyAlpha: number;
   isDark: boolean;
   lightBody: boolean;
   metallic?: readonly [string, string, string, string, string];
-  painted?: { top: string; mid: string; dark: string };
+  painted?: { top: string; mid: string; dark: string; alpha: number };
 }
 
 function builtinPalette(name: BuiltinTheme): OrbPalette {
   if (name === 'black') {
     return {
       body: oklchCss(0.948, 0.004, 84.6),
+      bodyAlpha: 1,
       isDark: true,
       lightBody: true,
       painted: {
         top: oklchCss(0.298, 0.015, 264.5),
         mid: oklchCss(0.208, 0.012, 264.5),
         dark: oklchCss(0.145, 0.008, 264.5),
+        alpha: 1,
       },
     };
   }
   if (name === 'white') {
     return {
       body: oklchCss(0.21, 0.013, 264.5),
+      bodyAlpha: 1,
       isDark: false,
       lightBody: false,
       painted: {
         top: oklchCss(0.98, 0.006, 84.6),
         mid: oklchCss(0.922, 0.014, 84.6),
         dark: oklchCss(0.822, 0.018, 84.6),
+        alpha: 1,
       },
     };
   }
   return {
     body: oklchCss(0.2, 0.012, 264.5),
+    bodyAlpha: 1,
     isDark: false,
     lightBody: false,
     metallic: [
@@ -101,11 +107,13 @@ function frontPolygons(puzzle: Puzzle): readonly FrontTileData[] {
 function paletteFor(spec: BuiltinTheme | CustomTheme): OrbPalette {
   if (typeof spec === 'string') return builtinPalette(spec);
   const s = hexToOklch(spec.stickers);
-  const isDark = isDarkOklch(s);
+  const sAlpha = hexAlpha(spec.stickers);
+  const isDark = spec.metallic ? isDarkOklch(s) : isDarkHex(compositeHex(spec.stickers, spec.plastic));
   const at = (l: number, cScale = 1) => oklchCss(l, chromaForLightness(s, l, cScale), s.h);
   if (spec.metallic) {
     return {
       body: oklchCss(0.2, 0.012, 264.5),
+      bodyAlpha: 1,
       isDark,
       lightBody: false,
       metallic: [
@@ -118,16 +126,19 @@ function paletteFor(spec: BuiltinTheme | CustomTheme): OrbPalette {
     };
   }
   const p = hexToOklch(spec.plastic);
+  const pAlpha = hexAlpha(spec.plastic);
   const topL = Math.min(0.985, s.l + (isDark ? 0.095 : 0.11));
   const darkL = Math.max(0.08, s.l - (isDark ? 0.08 : 0.16));
   return {
     body: oklchCss(p.l, p.c, p.h),
+    bodyAlpha: pAlpha,
     isDark,
-    lightBody: !isDarkOklch(p),
+    lightBody: pAlpha >= 0.5 && !isDarkOklch(p),
     painted: {
       top: at(topL),
       mid: oklchCss(s.l, s.c, s.h),
       dark: at(darkL),
+      alpha: sAlpha,
     },
   };
 }
@@ -190,7 +201,8 @@ export function ghostOrbSvg(
     const grad = svgEl('radialGradient', {
       id: `${id}f`, cx: '-0.52', cy: '-0.62', r: '2.35', gradientUnits: 'userSpaceOnUse',
     });
-    addStops(grad, [['0%', pal.painted.top], ['56%', pal.painted.mid], ['100%', pal.painted.dark]]);
+    const op = pal.painted.alpha < 0.996 ? pal.painted.alpha.toFixed(3) : undefined;
+    addStops(grad, [['0%', pal.painted.top, op], ['56%', pal.painted.mid, op], ['100%', pal.painted.dark, op]]);
     defs.append(grad);
   }
 
@@ -215,8 +227,27 @@ export function ghostOrbSvg(
   svg.append(defs);
 
   const clipped = svgEl('g', { 'clip-path': `url(#${id}c)` });
-  clipped.append(svgEl('circle', { cx: '0', cy: '0', r: '1.52', fill: pal.body }));
+  const bodyAttrs: Record<string, string> = { cx: '0', cy: '0', r: '1.52', fill: pal.body };
+  if (pal.bodyAlpha < 0.996) bodyAttrs['fill-opacity'] = pal.bodyAlpha.toFixed(3);
+  clipped.append(svgEl('circle', bodyAttrs));
   const compileCss = getCssToSvg();
+  const cssRes = !insetSpec && cssPattern && !awaitingInset
+    ? (compileCss
+      ? compileCss(cssPattern, {
+        width: STICKER_TEX_SIZE,
+        height: STICKER_TEX_SIZE,
+        idPrefix: `${id}css`,
+        imageSizes,
+        quality: 'preview',
+      })
+      : (void loadCssToSvg(), null))
+    : null;
+  const transparentStickers = Boolean(insetSpec && insetSpec.stops.some((s) => hexAlpha(s.color) < 0.996))
+    || Boolean(cssRes && !cssRes.opaque);
+
+  const pFrontRot = typeof spec !== 'string' ? ((spec.plasticFaceRot?.[2] ?? 0) % 4) : 0;
+  const sFrontRot = typeof spec !== 'string' ? ((spec.stickerFaceRot?.[2] ?? 0) % 4) : 0;
+
   if (plasticCssPattern) {
     if (compileCss) {
       const pRes = compileCss(plasticCssPattern, {
@@ -229,7 +260,8 @@ export function ghostOrbSvg(
       const pDoc = new DOMParser().parseFromString(pRes.svg, 'image/svg+xml');
       const pRoot = pDoc.documentElement;
       if (!pRoot.querySelector('parsererror')) {
-        const bodyTex = svgEl('g', { transform: `translate(-1.5 -1.5) scale(${(3 / STICKER_TEX_SIZE).toFixed(6)})` });
+        const pRotAttr = pFrontRot ? `rotate(${pFrontRot * 90}) ` : '';
+        const bodyTex = svgEl('g', { transform: `${pRotAttr}translate(-1.5 -1.5) scale(${(3 / STICKER_TEX_SIZE).toFixed(6)})` });
         for (const child of [...pRoot.children]) {
           if (child.localName === 'defs') {
             for (const defChild of [...child.children]) defs.append(document.importNode(defChild, true));
@@ -244,24 +276,26 @@ export function ghostOrbSvg(
     }
   } else if (pal.lightBody) {
     clipped.append(svgEl('circle', { cx: '0', cy: '0', r: '1.52', fill: `url(#${id}ao)` }));
-  } else if (cssPattern && pal.isDark) {
+  } else if (cssPattern && pal.isDark && !transparentStickers) {
     // Deepen dark plastic grooves slightly behind dark patterns so recessed seams stay distinct.
     clipped.append(svgEl('circle', { cx: '0', cy: '0', r: '1.52', fill: 'rgba(0,0,0,0.42)' }));
   }
 
   const scaled = svgEl('g', { transform: 'scale(1.13)' });
-  const shadow = svgEl('g', { transform: 'translate(0.045, 0.055)' });
-  const shadowColor = cssPattern ? 'rgba(0,0,0,0.56)' : 'rgba(0,0,0,0.42)';
-  for (const tile of polygons) {
-    shadow.append(svgEl('polygon', {
-      points: tile.points,
-      fill: shadowColor,
-      stroke: shadowColor,
-      'stroke-width': dilate,
-      'stroke-linejoin': 'round',
-    }));
+  if (!transparentStickers) {
+    const shadow = svgEl('g', { transform: 'translate(0.045, 0.055)' });
+    const shadowColor = cssPattern ? 'rgba(0,0,0,0.56)' : 'rgba(0,0,0,0.42)';
+    for (const tile of polygons) {
+      shadow.append(svgEl('polygon', {
+        points: tile.points,
+        fill: shadowColor,
+        stroke: shadowColor,
+        'stroke-width': dilate,
+        'stroke-linejoin': 'round',
+      }));
+    }
+    scaled.append(shadow);
   }
-  scaled.append(shadow);
 
   if (insetSpec && insetMod) {
     // Per-sticker concentric inset contours right on the Ghost Orb tiles!
@@ -292,27 +326,19 @@ export function ghostOrbSvg(
     });
     scaled.append(insetLayer);
   } else {
-    for (const tile of polygons) {
-      scaled.append(svgEl('polygon', {
-        points: tile.points,
-        fill: `url(#${id}f)`,
-        stroke: `url(#${id}f)`,
-        'stroke-width': dilate,
-        'stroke-linejoin': 'round',
-      }));
+    if (!transparentStickers) {
+      for (const tile of polygons) {
+        scaled.append(svgEl('polygon', {
+          points: tile.points,
+          fill: `url(#${id}f)`,
+          stroke: `url(#${id}f)`,
+          'stroke-width': dilate,
+          'stroke-linejoin': 'round',
+        }));
+      }
     }
-    if (cssPattern && !awaitingInset) {
-      if (!compileCss) {
-        void loadCssToSvg();
-      } else {
-      const res = compileCss(cssPattern, {
-        width: STICKER_TEX_SIZE,
-        height: STICKER_TEX_SIZE,
-        idPrefix: `${id}css`,
-        imageSizes,
-        quality: 'preview',
-      });
-      const doc = new DOMParser().parseFromString(res.svg, 'image/svg+xml');
+    if (cssRes) {
+      const doc = new DOMParser().parseFromString(cssRes.svg, 'image/svg+xml');
       const root = doc.documentElement;
       if (!root.querySelector('parsererror')) {
         // Mask to the exact dilated rounded tile silhouettes (no solid-stroke halo bleeding into seams).
@@ -328,7 +354,8 @@ export function ghostOrbSvg(
         defs.append(mask);
 
         const texLayer = svgEl('g', { mask: `url(#${id}m)` });
-        const texScale = svgEl('g', { transform: `translate(-1.5 -1.5) scale(${(3 / STICKER_TEX_SIZE).toFixed(6)})` });
+        const sRotAttr = sFrontRot ? `rotate(${sFrontRot * 90}) ` : '';
+        const texScale = svgEl('g', { transform: `${sRotAttr}translate(-1.5 -1.5) scale(${(3 / STICKER_TEX_SIZE).toFixed(6)})` });
         for (const child of [...root.children]) {
           if (child.localName === 'defs') {
             for (const defChild of [...child.children]) defs.append(document.importNode(defChild, true));
@@ -338,30 +365,31 @@ export function ghostOrbSvg(
         }
         texLayer.append(texScale);
 
-        // Subtle directional bevel lips along the raised tile edges so recessed seams pop even on dark patterns.
-        const hiLip = svgEl('g', {
-          transform: 'translate(0.032, 0.038)',
-          fill: 'none',
-          stroke: '#ffffff',
-          'stroke-opacity': pal.isDark ? '0.28' : '0.18',
-          'stroke-width': '0.072',
-          'stroke-linejoin': 'round',
-        });
-        const loLip = svgEl('g', {
-          transform: 'translate(-0.024, -0.028)',
-          fill: 'none',
-          stroke: '#000000',
-          'stroke-opacity': '0.32',
-          'stroke-width': '0.064',
-          'stroke-linejoin': 'round',
-        });
-        for (const tile of polygons) {
-          hiLip.append(svgEl('polygon', { points: tile.points }));
-          loLip.append(svgEl('polygon', { points: tile.points }));
+        if (!transparentStickers) {
+          // Subtle directional bevel lips along the raised tile edges so recessed seams pop even on dark patterns.
+          const hiLip = svgEl('g', {
+            transform: 'translate(0.032, 0.038)',
+            fill: 'none',
+            stroke: '#ffffff',
+            'stroke-opacity': pal.isDark ? '0.28' : '0.18',
+            'stroke-width': '0.072',
+            'stroke-linejoin': 'round',
+          });
+          const loLip = svgEl('g', {
+            transform: 'translate(-0.024, -0.028)',
+            fill: 'none',
+            stroke: '#000000',
+            'stroke-opacity': '0.32',
+            'stroke-width': '0.064',
+            'stroke-linejoin': 'round',
+          });
+          for (const tile of polygons) {
+            hiLip.append(svgEl('polygon', { points: tile.points }));
+            loLip.append(svgEl('polygon', { points: tile.points }));
+          }
+          texLayer.append(loLip, hiLip);
         }
-        texLayer.append(loLip, hiLip);
         scaled.append(texLayer);
-      }
       }
     }
   }

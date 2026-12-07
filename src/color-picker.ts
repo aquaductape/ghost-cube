@@ -2,27 +2,28 @@
 // Keeps the main bundle 100% vanilla TS/JS: this module (along with Preact,
 // react-colorful, and its CSS) is dynamically imported only when a colour
 // trigger is clicked. Supports all CSS Color Level 4 formats in a compact
-// segmented bar; alpha slider + alpha numeric cell are opt-in (`alpha: true`)
-// so Ghost Cube stays opaque while the Gradient Lab supports transparency.
+// segmented bar; alpha numeric cell is opt-in (`alpha: true`).
 
 import '../styles/color-picker.css';
 import { h, render } from 'preact';
 import type { ComponentChildren, JSX } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { HexAlphaColorPicker, HexColorPicker, OklchaColorPicker, OklchColorPicker } from 'react-colorful';
-import type { OklchaColor, OklchColor } from 'react-colorful';
+import { HexColorPicker, OklchColorPicker } from 'react-colorful';
+import type { OklchColor } from 'react-colorful';
 import {
   COLOR_FORMATS,
   COLOR_FORMAT_MAP,
   formatChannelValue,
   formatChannelsToHex,
   getCssColorSupport,
+  hexAlpha,
   hexToFormatChannels,
   hexToOklch,
   isColorFormatId,
   oklchToHex,
   parseColorInput,
   parseHex,
+  stripHexAlpha,
 } from './color';
 import type { ColorFormatId, Oklch } from './color';
 import { clamp } from './math';
@@ -40,19 +41,6 @@ export interface ColorPickerSession {
 }
 
 type ChannelSlot = 0 | 1 | 2 | 'alpha';
-
-function toHexAlpha(hex: string, a: number): string {
-  const clean = /^#[0-9a-f]{6}$/i.test(hex) ? hex.toLowerCase() : '#000000';
-  const aa = clamp(Math.round(clamp(a, 0, 1) * 255), 0, 255).toString(16).padStart(2, '0');
-  return `${clean}${aa}`;
-}
-
-function splitHex8(raw: string): { hex: string; a: number } {
-  const m = /^#([0-9a-f]{6})([0-9a-f]{2})?$/i.exec(raw.trim());
-  if (!m) return { hex: '#000000', a: 1 };
-  const a = m[2] ? parseInt(m[2], 16) / 255 : 1;
-  return { hex: `#${m[1].toLowerCase()}`, a };
-}
 
 function hexAlphaCss(hex: string, a: number): string {
   const [r, g, b] = parseHex(hex);
@@ -235,7 +223,7 @@ function ColorPickerApp({ label, externalHex, showAlpha, externalAlpha, onChange
     if (commit) onCommit(lower, cleanAlpha);
   };
 
-  const handleOklchPick = (next: OklchColor | OklchaColor) => {
+  const handleOklchPick = (next: OklchColor) => {
     clearTimeout(wheelCommitTimer.current);
     scrubbingIndexRef.current = null;
     const clean: Oklch = {
@@ -243,18 +231,18 @@ function ColorPickerApp({ label, externalHex, showAlpha, externalAlpha, onChange
       c: Math.max(0, next.c),
       h: ((next.h % 360) + 360) % 360,
     };
-    const nextA = showAlpha && 'a' in next ? clamp(next.a, 0, 1) : 1;
+    const nextA = showAlpha ? liveAlphaRef.current : 1;
     const nextHex = oklchToHex(clean.l, clean.c, clean.h);
     emitColor(nextHex, clean, false, nextA);
   };
 
-  const handleOklchEnd = (next: OklchColor | OklchaColor) => {
+  const handleOklchEnd = (next: OklchColor) => {
     const clean: Oklch = {
       l: clamp(next.l, 0, 1),
       c: Math.max(0, next.c),
       h: ((next.h % 360) + 360) % 360,
     };
-    const nextA = showAlpha && 'a' in next ? clamp(next.a, 0, 1) : 1;
+    const nextA = showAlpha ? liveAlphaRef.current : 1;
     const nextHex = oklchToHex(clean.l, clean.c, clean.h);
     lastEmittedHex.current = nextHex;
     lastEmittedAlpha.current = nextA;
@@ -264,27 +252,17 @@ function ColorPickerApp({ label, externalHex, showAlpha, externalAlpha, onChange
   const handleHexPick = (nextHexRaw: string) => {
     clearTimeout(wheelCommitTimer.current);
     scrubbingIndexRef.current = null;
-    if (showAlpha) {
-      const { hex: h6, a } = splitHex8(nextHexRaw);
-      emitColor(h6, hexToOklch(h6), false, a);
-    } else {
-      const clean = nextHexRaw.toLowerCase();
-      emitColor(clean, hexToOklch(clean), false, 1);
-    }
+    const clean = nextHexRaw.toLowerCase();
+    const nextA = showAlpha ? liveAlphaRef.current : 1;
+    emitColor(clean, hexToOklch(clean), false, nextA);
   };
 
   const handleHexEnd = (nextHexRaw: string) => {
-    if (showAlpha) {
-      const { hex: h6, a } = splitHex8(nextHexRaw);
-      lastEmittedHex.current = h6;
-      lastEmittedAlpha.current = a;
-      onCommit(h6, a);
-    } else {
-      const clean = nextHexRaw.toLowerCase();
-      lastEmittedHex.current = clean;
-      lastEmittedAlpha.current = 1;
-      onCommit(clean, 1);
-    }
+    const clean = nextHexRaw.toLowerCase();
+    const nextA = showAlpha ? liveAlphaRef.current : 1;
+    lastEmittedHex.current = clean;
+    lastEmittedAlpha.current = nextA;
+    onCommit(clean, nextA);
   };
 
   const handleFormatChange = (event: Event) => {
@@ -306,11 +284,12 @@ function ColorPickerApp({ label, externalHex, showAlpha, externalAlpha, onChange
     }
     // Detect CSS colour syntax or hex codes pasted directly into any field.
     if (!trimmed.startsWith('#') && !/[a-z]\(/i.test(trimmed)) return false;
-    const parsedAlpha = showAlpha ? extractPastedAlpha(trimmed) : null;
-    const strippedHex = /^#([0-9a-f]{6})[0-9a-f]{2}$/i.exec(trimmed);
-    const parsed = strippedHex ? `#${strippedHex[1].toLowerCase()}` : parseColorInput(trimmed);
+    const explicitAlpha = showAlpha ? extractPastedAlpha(trimmed) : null;
+    const parsed = parseColorInput(trimmed);
     if (!parsed) return false;
-    emitColor(parsed, hexToOklch(parsed), commit, parsedAlpha ?? liveAlphaRef.current);
+    const baseHex = stripHexAlpha(parsed);
+    const nextAlpha = showAlpha ? (explicitAlpha ?? (parsed.length === 9 ? hexAlpha(parsed) : liveAlphaRef.current)) : 1;
+    emitColor(baseHex, hexToOklch(baseHex), commit, nextAlpha);
     return true;
   };
 
@@ -320,22 +299,32 @@ function ColorPickerApp({ label, externalHex, showAlpha, externalAlpha, onChange
     const trimmed = raw.trim();
     if (!trimmed) return;
     if (applyPastedColor(trimmed, false)) return;
-    // Allow bare 6-char hex without leading '#' (strictly excluding 8-char alpha).
-    const bare = /^([0-9a-f]{6})$/i.exec(trimmed);
-    if (bare) {
-      const next = `#${bare[1].toLowerCase()}`;
+    const bare6 = /^([0-9a-f]{6})$/i.exec(trimmed);
+    if (bare6) {
+      const next = `#${bare6[1].toLowerCase()}`;
       emitColor(next, hexToOklch(next), false);
+      return;
+    }
+    if (showAlpha) {
+      const bare8 = /^([0-9a-f]{6})([0-9a-f]{2})$/i.exec(trimmed);
+      if (bare8) {
+        const next = `#${bare8[1].toLowerCase()}`;
+        emitColor(next, hexToOklch(next), false, parseInt(bare8[2], 16) / 255);
+      }
     }
   };
 
   const commitHexInput = () => {
     setFocusedField(null);
     const trimmed = hexDraft.trim();
-    const candidate = /^[0-9a-f]{3}$|^[0-9a-f]{6}$/i.test(trimmed) ? `#${trimmed}` : trimmed;
+    const candidate = /^[0-9a-f]{3,4}$|^[0-9a-f]{6}$|^[0-9a-f]{8}$/i.test(trimmed) ? `#${trimmed}` : trimmed;
     const parsed = parseColorInput(candidate);
     if (parsed) {
-      setHexDraft(parsed);
-      emitColor(parsed, hexToOklch(parsed), true);
+      const baseHex = stripHexAlpha(parsed);
+      const explicitAlpha = showAlpha ? extractPastedAlpha(candidate) : null;
+      const nextAlpha = showAlpha ? (explicitAlpha ?? (parsed.length === 9 ? hexAlpha(parsed) : liveAlphaRef.current)) : 1;
+      setHexDraft(baseHex);
+      emitColor(baseHex, hexToOklch(baseHex), true, nextAlpha);
     } else {
       setHexDraft(liveHexRef.current);
     }
@@ -641,31 +630,19 @@ function ColorPickerApp({ label, externalHex, showAlpha, externalAlpha, onChange
   const spec = COLOR_FORMAT_MAP[format];
 
   // Cast react-colorful components for Preact's h() signature (types alias via preact/compat).
+  // Omit the alpha slider bar; opacity is adjusted via the alpha % cell input instead.
   const PickerNode: ComponentChildren = useOklchPicker
-    ? showAlpha
-      ? h(OklchaColorPicker as unknown as (props: Record<string, unknown>) => JSX.Element, {
-        color: { ...oklch, a: alpha },
-        gamut: 'srgb',
-        onChange: handleOklchPick,
-        onChangeEnd: handleOklchEnd,
-      })
-      : h(OklchColorPicker as unknown as (props: Record<string, unknown>) => JSX.Element, {
-        color: oklch,
-        gamut: 'srgb',
-        onChange: handleOklchPick,
-        onChangeEnd: handleOklchEnd,
-      })
-    : showAlpha
-      ? h(HexAlphaColorPicker as unknown as (props: Record<string, unknown>) => JSX.Element, {
-        color: toHexAlpha(hex, alpha),
-        onChange: handleHexPick,
-        onChangeEnd: handleHexEnd,
-      })
-      : h(HexColorPicker as unknown as (props: Record<string, unknown>) => JSX.Element, {
-        color: hex,
-        onChange: handleHexPick,
-        onChangeEnd: handleHexEnd,
-      });
+    ? h(OklchColorPicker as unknown as (props: Record<string, unknown>) => JSX.Element, {
+      color: oklch,
+      gamut: 'srgb',
+      onChange: handleOklchPick,
+      onChangeEnd: handleOklchEnd,
+    })
+    : h(HexColorPicker as unknown as (props: Record<string, unknown>) => JSX.Element, {
+      color: hex,
+      onChange: handleHexPick,
+      onChangeEnd: handleHexEnd,
+    });
 
   const barCells: ComponentChildren = spec.channels === null
     ? h('div', { class: 'cp-cell cp-cell-hex' },

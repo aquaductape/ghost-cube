@@ -6,7 +6,7 @@
 
 import { add, clamp, dot, scale, sub } from './math';
 import type { Vec2, Vec3 } from './math';
-import { parseColorInput, parseHex } from './color';
+import { hexAlpha, parseColorInput, parseHex, stripHexAlpha } from './color';
 import { isSvgMarkup } from './css-svg-loader';
 import { GHOST } from './geometry';
 
@@ -303,36 +303,9 @@ function tokenizeSpace(input: string): string[] {
 function extractColorAndAlpha(raw: string): { color: string; alpha: number } | null {
   const s = raw.trim();
   if (!s) return null;
-  if (s.toLowerCase() === 'transparent') return { color: '#000000', alpha: 0 };
-
-  let alpha = 1;
-  const h8 = /^#([0-9a-f]{6})([0-9a-f]{2})$/i.exec(s);
-  if (h8) {
-    return { color: `#${h8[1].toLowerCase()}`, alpha: parseInt(h8[2], 16) / 255 };
-  }
-  const h4 = /^#([0-9a-f])([0-9a-f])([0-9a-f])([0-9a-f])$/i.exec(s);
-  if (h4) {
-    return {
-      color: `#${h4[1]}${h4[1]}${h4[2]}${h4[2]}${h4[3]}${h4[3]}`.toLowerCase(),
-      alpha: parseInt(h4[4] + h4[4], 16) / 255,
-    };
-  }
-  const rgbaComma = /^rgba?\(\s*[^,]+,\s*[^,]+,\s*[^,]+,\s*([^)]+)\s*\)$/i.exec(s);
-  if (rgbaComma) {
-    const t = rgbaComma[1].trim();
-    const v = t.endsWith('%') ? parseFloat(t) / 100 : parseFloat(t);
-    if (Number.isFinite(v)) alpha = clamp(v, 0, 1);
-  } else {
-    const slash = /\/\s*([^)]+)\)$/i.exec(s);
-    if (slash) {
-      const t = slash[1].trim();
-      const v = t.endsWith('%') ? parseFloat(t) / 100 : parseFloat(t);
-      if (Number.isFinite(v)) alpha = clamp(v, 0, 1);
-    }
-  }
   const parsed = parseColorInput(s);
   if (!parsed) return null;
-  return { color: parsed.toLowerCase(), alpha };
+  return { color: stripHexAlpha(parsed), alpha: hexAlpha(parsed) };
 }
 
 function parseStopLength(token: string): { pos: number; unit: InsetStopUnit | null } | null {
@@ -537,15 +510,18 @@ export function insetCenterHex(spec: LinearGradientSpec, plasticHex: string): st
 }
 
 export function defaultInsetSpec(outerHex: string, innerHex: string): LinearGradientSpec {
-  const outer = outerHex.toLowerCase();
-  const inner = innerHex.toLowerCase() === outer ? '#1a1c20' : innerHex.toLowerCase();
+  const outer = stripHexAlpha(outerHex);
+  const outerAlpha = hexAlpha(outerHex);
+  const sameColor = innerHex.toLowerCase() === outerHex.toLowerCase();
+  const inner = sameColor ? '#1a1c20' : stripHexAlpha(innerHex);
+  const innerAlpha = sameColor ? 1 : hexAlpha(innerHex);
   return {
     repeating: false,
     stops: [
-      { color: outer, alpha: 1, pos: 0, unit: 'px' },
-      { color: outer, alpha: 1, pos: 10, unit: 'px' },
-      { color: inner, alpha: 1, pos: 10, unit: 'px' },
-      { color: inner, alpha: 1, pos: 48, unit: 'px' },
+      { color: outer, alpha: outerAlpha, pos: 0, unit: 'px' },
+      { color: outer, alpha: outerAlpha, pos: 10, unit: 'px' },
+      { color: inner, alpha: innerAlpha, pos: 10, unit: 'px' },
+      { color: inner, alpha: innerAlpha, pos: 48, unit: 'px' },
     ],
   };
 }
