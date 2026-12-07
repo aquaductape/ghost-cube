@@ -1,0 +1,60 @@
+// Bottom floating navigation bar hosting Main, Colors, Surface, Logo, and Pins views
+// with directional slide transitions and Escape-key back navigation.
+
+import { Match, Switch, onSettled, useContext } from 'solid-js';
+import type { VoidComponent } from 'solid-js';
+import { AppContext } from '../state/app-context';
+import { ColorsMenu } from './ColorsMenu';
+import { LogoMenu } from './LogoMenu';
+import { MainMenu } from './MainMenu';
+import { PinsMenu } from './PinsMenu';
+import { SurfaceMenu } from './SurfaceMenu';
+
+export const BottomNav: VoidComponent = () => {
+  const { cube, theme } = useContext(AppContext);
+
+  onSettled(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return;
+      // Popovers listen in capture phase and stopImmediatePropagation when open.
+      const view = theme.menuView();
+      if (view === 'pins' || view === 'surface' || view === 'logo') {
+        event.preventDefault();
+        theme.setMenuView('colors');
+      } else if (view === 'colors') {
+        event.preventDefault();
+        theme.setMenuView('main');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
+  return (
+    <nav
+      aria-label="Puzzle controls"
+      data-view={theme.menuView()}
+      data-navigated={theme.navDirection() ?? undefined}
+      inert={cube.controlsHeld() || undefined}
+      class="fixed left-1/2 bottom-[18px] -translate-x-1/2 w-max max-w-[calc(100vw-24px)] px-[14px] py-[9px] border border-line rounded-[14px] bg-panel backdrop-blur-[14px] shadow-[0_10px_30px_rgb(0_0_0/0.14)] max-sm:left-[8px] max-sm:right-[8px] max-sm:bottom-[8px] max-sm:translate-x-0 max-sm:w-auto max-sm:max-w-none max-sm:p-[8px]"
+    >
+      <Switch>
+        <Match when={theme.menuView() === 'main'}>
+          <MainMenu />
+        </Match>
+        <Match when={theme.menuView() === 'colors'}>
+          <ColorsMenu />
+        </Match>
+        <Match when={theme.menuView() === 'surface'}>
+          <SurfaceMenu />
+        </Match>
+        <Match when={theme.menuView() === 'logo'}>
+          <LogoMenu />
+        </Match>
+        <Match when={theme.menuView() === 'pins'}>
+          <PinsMenu />
+        </Match>
+      </Switch>
+    </nav>
+  );
+};

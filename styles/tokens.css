@@ -1,6 +1,6 @@
 @import "tailwindcss";
 
-@theme {
+@theme inline {
   --color-ink: var(--ink);
   --color-ink-inverse: var(--ink-inverse);
   --color-muted: var(--muted);

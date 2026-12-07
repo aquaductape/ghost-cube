@@ -1,0 +1,555 @@
+// Surface customization sub-menu (Stickers / Body): Color picker trigger,
+// Inset toggle + linear-gradient form slot, Align faces trigger, and CSS/SVG/color paste bar.
+
+import { Show, createEffect, createMemo, createSignal, onSettled, useContext } from 'solid-js';
+import type { VoidComponent } from 'solid-js';
+import { hexAlpha, parseColorInput, stripHexAlpha } from '../color';
+import {
+  getCssToSvg,
+  isCssBackgroundInput,
+  isSvgMarkup,
+  loadCssToSvg,
+  normalizeCssBackground,
+} from '../css-svg-loader';
+import type { InsetGradientFormHandle } from '../inset-gradient-form';
+import { STICKER_TEX_SIZE } from '../renderer';
+import type { CustomTheme } from '../renderer';
+import { AppContext } from '../state/app-context';
+import { getStickerInset, loadStickerInset } from '../sticker-inset-loader';
+import type { StickerInsetModule } from '../sticker-inset-loader';
+import { ColorDot } from '../ui/ColorDot';
+import { ChevronLeftIcon, CloseIcon } from '../ui/icons';
+import { BTN_COLOR_PICK, BTN_ICON, BTN_PILL, ariaBool } from '../ui/styles';
+
+export const SurfaceMenu: VoidComponent = () => {
+  const { engine, theme } = useContext(AppContext);
+  let colorBtnEl: HTMLButtonElement | undefined;
+  let alignBtnEl: HTMLButtonElement | undefined;
+  let gradFormEl: HTMLDivElement | undefined;
+  let pasteEl: HTMLTextAreaElement | undefined;
+
+  const isStickers = createMemo(() => theme.surfaceTarget() === 'stickers');
+  const title = createMemo(() => (isStickers() ? (theme.custom.metallic ? 'Finish' : 'Stickers') : 'Body'));
+  const surfaceHex = createMemo(() => (isStickers() ? theme.custom.stickers : theme.custom.plastic));
+  const activeCss = createMemo(() => (
+    !theme.custom.metallic
+      ? ((isStickers() ? theme.custom.stickerCss : theme.custom.plasticCss)?.trim() || null)
+      : null
+  ));
+  const showInsetToggle = createMemo(() => isStickers() && !theme.custom.metallic);
+  const insetOn = createMemo(() => showInsetToggle() && Boolean(theme.custom.stickerInset));
+
+  const parsedInsetGrad = createMemo(() => {
+    void theme.patternRevision();
+    const css = activeCss();
+    if (!insetOn() || !css) return null;
+    const mod = getStickerInset();
+    if (!mod) return null;
+    return mod.parseLinearGradientSpec(css);
+  });
+
+  const showGradForm = createMemo(() => Boolean(insetOn() && parsedInsetGrad()));
+  const hideAlign = createMemo(() => !activeCss() || insetOn());
+
+  const [pasteDraft, setPasteDraft] = createSignal('');
+  const [invalidInput, setInvalidInput] = createSignal(false);
+  const [pasteFocused, setPasteFocused] = createSignal(false);
+
+  let codeTimer: number | undefined;
+  let applySeq = 0;
+  let insetToggleSeq = 0;
+  let updatingFromInsetForm = false;
+  let insetFormHandle: InsetGradientFormHandle | null = null;
+  let insetFormPromise: Promise<InsetGradientFormHandle> | null = null;
+
+  // Keep draft synchronized with external CSS changes when the textarea is not focused.
+  createEffect(
+    () => ({ css: activeCss(), target: theme.surfaceTarget(), focused: pasteFocused() }),
+    ({ css, focused }) => {
+      if (focused) return;
+      setInvalidInput(false);
+      setPasteDraft(css ? css.replace(/\s+/g, ' ').trim() : '');
+    },
+  );
+
+  // Trigger lazy inset chunk load if inset is active with CSS before the module has loaded.
+  createEffect(
+    () => ({ on: insetOn(), css: activeCss() }),
+    ({ on, css }) => {
+      if (on && css && !getStickerInset()) void loadStickerInset();
+    },
+  );
+
+  const ensureLegacyInsetForm = (): Promise<InsetGradientFormHandle> => {
+    if (insetFormHandle) return Promise.resolve(insetFormHandle);
+    if (!insetFormPromise) {
+      insetFormPromise = import('../inset-gradient-form')
+        .then((mod) => {
+          if (!gradFormEl) throw new Error('Missing gradient form mount');
+          insetFormHandle = mod.mountInsetGradientForm({
+            container: gradFormEl,
+            openColorPicker: (opts) => {
+              const cur = theme.activePopover();
+              if (cur?.kind === 'color' && cur.target === opts.target) {
+                theme.closePopover();
+                return;
+              }
+              theme.openPopover({
+                kind: 'color',
+                target: 'inset-stop',
+                anchor: opts.anchor,
+                label: opts.label,
+                hex: opts.hex,
+                alpha: true,
+                alphaValue: opts.alphaValue,
+                onChange: opts.onChange,
+                onCommit: opts.onCommit,
+              });
+            },
+            syncColorPicker: (_target, hex, alphaValue) => {
+              const cur = theme.activePopover();
+              if (cur?.kind === 'color' && cur.target === 'inset-stop') {
+                theme.openPopover({ ...cur, hex, alphaValue });
+              }
+            },
+            onChange: (spec, css, commit) => {
+              updatingFromInsetForm = true;
+              setInvalidInput(false);
+              if (theme.theme() !== 'custom') theme.applyTheme('custom');
+              const outerHex = spec.stops[0]?.color ?? theme.custom.stickers;
+              theme.applyCustom(
+                { stickers: outerHex, stickerCss: css, stickerInset: true, stickerAlign: false, metallic: false },
+                { immediateFavicon: commit },
+              );
+              updatingFromInsetForm = false;
+            },
+          });
+          return insetFormHandle;
+        })
+        .catch((err) => {
+          insetFormPromise = null;
+          throw err;
+        });
+    }
+    return insetFormPromise;
+  };
+
+  // Mount / sync legacy inset gradient form whenever a linear-gradient inset spec is active.
+  createEffect(
+    () => parsedInsetGrad(),
+    (spec) => {
+      if (!spec || updatingFromInsetForm) return;
+      if (insetFormHandle) {
+        insetFormHandle.setSpec(spec);
+      } else {
+        void ensureLegacyInsetForm().then((handle) => {
+          const latest = parsedInsetGrad();
+          if (latest && !updatingFromInsetForm) handle.setSpec(latest);
+        });
+      }
+    },
+  );
+
+  onSettled(() => () => {
+    clearTimeout(codeTimer);
+  });
+
+  const applySurfaceCode = (raw: string, { commit = false } = {}): void => {
+    const seq = ++applySeq;
+    const trimmed = raw.trim();
+    setInvalidInput(false);
+    const stickersMode = isStickers();
+
+    if (!trimmed) {
+      const cur = theme.getCustomSnapshot();
+      const hadCss = stickersMode ? Boolean(cur.stickerCss) : Boolean(cur.plasticCss);
+      if (hadCss) {
+        if (theme.theme() !== 'custom') theme.applyTheme('custom');
+        theme.applyCustom(
+          stickersMode
+            ? { stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false }
+            : { plasticCss: null, plasticAlign: false, plasticFaceRot: null },
+          { immediateFavicon: commit },
+        );
+      }
+      return;
+    }
+
+    if (isSvgMarkup(trimmed) || isCssBackgroundInput(trimmed)) {
+      const rawSvg = isSvgMarkup(trimmed);
+      const normalized = rawSvg ? trimmed : normalizeCssBackground(trimmed);
+      if (stickersMode && theme.custom.stickerInset && !rawSvg) {
+        const insetMod = getStickerInset();
+        if (!insetMod) {
+          void loadStickerInset().then(() => {
+            if (seq === applySeq && (pasteEl?.value.trim() ?? '') === trimmed) {
+              applySurfaceCode(trimmed, { commit });
+            }
+          });
+          return;
+        }
+        const insetSpec = insetMod.parseLinearGradientSpec(normalized);
+        if (insetSpec) {
+          if (theme.theme() !== 'custom') theme.applyTheme('custom');
+          theme.applyCustom({ stickers: insetSpec.stops[0].color, stickerCss: normalized, metallic: false }, { immediateFavicon: commit });
+          return;
+        }
+      }
+      const compile = getCssToSvg();
+      if (!compile) {
+        void loadCssToSvg().then(() => {
+          if (seq === applySeq && (pasteEl?.value.trim() ?? '') === trimmed) {
+            applySurfaceCode(trimmed, { commit });
+          }
+        });
+        return;
+      }
+      const res = compile(normalized, {
+        width: STICKER_TEX_SIZE,
+        height: STICKER_TEX_SIZE,
+        idPrefix: stickersMode ? 'cube-css' : 'cube-body-css',
+        imageSizes: engine.cube.renderer.customImageSizes,
+      });
+      let svgParseError = false;
+      if (rawSvg) {
+        const parsed = new DOMParser().parseFromString(res.svg, 'image/svg+xml');
+        svgParseError = Boolean(parsed.documentElement.querySelector('parsererror'));
+      }
+      if (!svgParseError && res.layers.length > 0) {
+        if (theme.theme() !== 'custom') theme.applyTheme('custom');
+        if (stickersMode) {
+          const insetSpec = theme.custom.stickerInset ? getStickerInset()?.parseLinearGradientSpec(normalized) ?? null : null;
+          const stickers = insetSpec
+            ? insetSpec.stops[0].color
+            : (res.opaque && res.representativeColor
+              ? res.representativeColor
+              : (res.representativeColor ? `${stripHexAlpha(res.representativeColor)}80` : '#00000000'));
+          theme.applyCustom({ stickers, stickerCss: normalized, metallic: false }, { immediateFavicon: commit });
+        } else {
+          const patch: Partial<CustomTheme> = { plasticCss: normalized, metallic: false };
+          if (res.opaque && res.representativeColor) patch.plastic = res.representativeColor;
+          theme.applyCustom(patch, { immediateFavicon: commit });
+        }
+        return;
+      }
+      if (!svgParseError && res.backgroundColor) {
+        const bgHex = parseColorInput(res.backgroundColor);
+        if (bgHex) {
+          if (theme.theme() !== 'custom') theme.applyTheme('custom');
+          theme.applyCustom(
+            stickersMode
+              ? { stickers: bgHex, stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false }
+              : { plastic: bgHex, plasticCss: null, plasticAlign: false, plasticFaceRot: null },
+            { immediateFavicon: commit },
+          );
+          return;
+        }
+      }
+    }
+
+    const solidHex = parseColorInput(trimmed);
+    if (solidHex) {
+      if (theme.theme() !== 'custom') theme.applyTheme('custom');
+      theme.applyCustom(
+        stickersMode
+          ? { stickers: solidHex, stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false }
+          : { plastic: solidHex, plasticCss: null, plasticAlign: false, plasticFaceRot: null },
+        { immediateFavicon: commit },
+      );
+      return;
+    }
+
+    if (commit) setInvalidInput(true);
+  };
+
+  const handleInsetToggle = (): void => {
+    if (!isStickers() || theme.custom.metallic) return;
+    if (theme.theme() !== 'custom') theme.applyTheme('custom');
+    const seq = ++insetToggleSeq;
+    if (theme.custom.stickerInset) {
+      theme.applyCustom({ stickerInset: false });
+      return;
+    }
+    setInvalidInput(false);
+    const applyInsetOn = (insetMod: StickerInsetModule, form: InsetGradientFormHandle | null): void => {
+      const cur = theme.getCustomSnapshot();
+      if (seq !== insetToggleSeq || !isStickers() || cur.metallic) return;
+      const existing = cur.stickerCss?.trim() ?? '';
+      if (existing) {
+        const parsed = insetMod.parseLinearGradientSpec(existing);
+        if (parsed) {
+          form?.setSpec(parsed);
+          theme.applyCustom({ stickers: parsed.stops[0].color, stickerInset: true, stickerAlign: false, metallic: false });
+        } else {
+          theme.applyCustom({ stickerInset: true, stickerAlign: false, metallic: false });
+        }
+        return;
+      }
+      const spec = insetMod.defaultInsetSpec(cur.stickers, cur.plastic);
+      const css = insetMod.formatLinearGradientCss(spec);
+      form?.setSpec(spec);
+      theme.applyCustom({ stickers: spec.stops[0].color, stickerCss: css, stickerInset: true, stickerAlign: false, metallic: false });
+    };
+    const insetMod = getStickerInset();
+    if (insetMod && insetFormHandle) {
+      applyInsetOn(insetMod, insetFormHandle);
+      return;
+    }
+    void Promise.all([loadStickerInset(), ensureLegacyInsetForm()]).then(([mod, form]) => {
+      applyInsetOn(mod, form);
+    });
+  };
+
+  const isColorOpen = createMemo(() => {
+    const pop = theme.activePopover();
+    return pop?.kind === 'color' && pop.target === theme.surfaceTarget();
+  });
+
+  const isAlignOpen = createMemo(() => {
+    const pop = theme.activePopover();
+    return pop?.kind === 'face-align' && pop.target === theme.surfaceTarget();
+  });
+
+  const tagInfo = createMemo<{ text: string; invalid: boolean } | null>(() => {
+    if (invalidInput()) return { text: 'Invalid', invalid: true };
+    const css = activeCss();
+    if (css) return { text: isSvgMarkup(css) ? 'SVG' : 'CSS', invalid: false };
+    if (pasteDraft().trim()) return { text: surfaceHex(), invalid: false };
+    return null;
+  });
+
+  const showClear = createMemo(() => Boolean(activeCss() || pasteDraft().trim() || invalidInput()));
+
+  return (
+    <div class="menu-view menu-surface flex flex-col flex-nowrap items-stretch gap-[8px] w-[min(450px,calc(100vw-54px))] max-sm:w-auto min-w-0 max-w-full">
+      <div class="flex items-center gap-[8px] min-w-0 max-sm:flex-wrap max-sm:gap-y-[6px]">
+        <button
+          id="surface-back"
+          type="button"
+          class={BTN_ICON}
+          aria-label="Back to color editor"
+          title="Back (Esc)"
+          onClick={() => theme.setMenuView('colors')}
+        >
+          <ChevronLeftIcon />
+        </button>
+
+        <span id="surface-title" class="text-[0.86rem] font-semibold text-ink mr-auto pl-[2px] whitespace-nowrap">
+          {title()}
+        </span>
+
+        <button
+          ref={(el) => { colorBtnEl = el; }}
+          type="button"
+          id="surface-color-btn"
+          data-popover-trigger="true"
+          aria-haspopup="dialog"
+          aria-expanded={ariaBool(isColorOpen())}
+          title={`Choose ${title().toLowerCase()} color`}
+          class={BTN_COLOR_PICK}
+          onClick={() => {
+            if (!colorBtnEl) return;
+            if (isColorOpen()) {
+              theme.closePopover();
+              return;
+            }
+            const target = theme.surfaceTarget();
+            const hex = surfaceHex();
+            theme.openPopover({
+              kind: 'color',
+              target,
+              anchor: colorBtnEl,
+              label: title(),
+              hex: stripHexAlpha(hex),
+              alpha: target === 'stickers' ? !theme.custom.metallic : true,
+              alphaValue: hexAlpha(hex),
+            });
+          }}
+        >
+          <ColorDot
+            id="surface-dot"
+            color={surfaceHex()}
+            cssPattern={activeCss()}
+            inset={insetOn()}
+            backingColor={theme.custom.plastic}
+            isPlastic={!isStickers()}
+            idPrefix="dot-sf"
+            imageSizes={engine.cube.renderer.customImageSizes}
+            revision={theme.patternRevision()}
+          />
+          <span>Color</span>
+        </button>
+
+        <Show when={showInsetToggle()}>
+          <button
+            type="button"
+            id="surface-inset"
+            class={BTN_PILL}
+            aria-pressed={ariaBool(insetOn())}
+            title="Inset CSS/SVG pattern per sticker"
+            onClick={handleInsetToggle}
+          >
+            Inset
+          </button>
+        </Show>
+
+        <Show when={!hideAlign()}>
+          <button
+            ref={(el) => { alignBtnEl = el; }}
+            type="button"
+            id="surface-align"
+            data-popover-trigger="true"
+            aria-haspopup="dialog"
+            aria-expanded={ariaBool(isAlignOpen())}
+            title="Align or rotate pattern on individual cube faces"
+            class={[
+              BTN_PILL,
+              'aria-[expanded=true]:border-ink aria-[expanded=true]:shadow-[0_0_0_1px_var(--ink)]',
+            ]}
+            onClick={() => {
+              if (!alignBtnEl) return;
+              if (isAlignOpen()) {
+                theme.closePopover();
+                return;
+              }
+              theme.openPopover({
+                kind: 'face-align',
+                target: theme.surfaceTarget(),
+                anchor: alignBtnEl,
+              });
+            }}
+          >
+            Align faces
+          </button>
+        </Show>
+      </div>
+
+      <div
+        ref={(el) => { gradFormEl = el; }}
+        id="surface-grad-form"
+        class="surface-grad-form"
+        hidden={!showGradForm()}
+        aria-label="Linear gradient inset controls"
+      />
+
+      <div class="flex items-center min-w-0">
+        <div
+          id="surface-input-wrap"
+          data-invalid={invalidInput() ? 'true' : undefined}
+          class={[
+            'flex items-center gap-[6px] flex-1 min-w-0 h-[34px] pl-[10px] pr-[6px] border rounded-[8px] bg-well transition-[border-color,box-shadow,background-color] duration-150 focus-within:bg-surface',
+            invalidInput()
+              ? 'border-danger shadow-[0_0_0_1px_var(--danger)]'
+              : 'border-line hover:border-line-strong focus-within:border-accent focus-within:shadow-[0_0_0_1px_var(--accent)]',
+          ]}
+        >
+          <textarea
+            ref={(el) => { pasteEl = el; }}
+            id="surface-paste"
+            rows="1"
+            wrap="off"
+            spellcheck={false}
+            autocomplete="off"
+            autocorrect="off"
+            autocapitalize="off"
+            placeholder="Paste color, CSS, or <svg>..."
+            aria-label="Paste color, CSS background, or SVG code"
+            value={pasteDraft()}
+            class="flex-1 min-w-0 h-full py-[7px] border-0 outline-none bg-transparent text-ink font-mono text-[0.78rem] leading-[1.35] resize-none whitespace-nowrap overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden placeholder:text-muted placeholder:font-sans placeholder:text-[0.8rem]"
+            onFocus={() => {
+              setPasteFocused(true);
+              void loadCssToSvg();
+            }}
+            onPaste={(event) => {
+              const text = event.clipboardData?.getData('text/plain');
+              if (text === undefined || !pasteEl) return;
+              event.preventDefault();
+              clearTimeout(codeTimer);
+              codeTimer = undefined;
+              const compact = text.replace(/\r?\n\s*/g, ' ').trim();
+              const start = pasteEl.selectionStart ?? pasteEl.value.length;
+              const end = pasteEl.selectionEnd ?? pasteEl.value.length;
+              const nextVal = pasteEl.value.slice(0, start) + compact + pasteEl.value.slice(end);
+              setPasteDraft(nextVal);
+              pasteEl.value = nextVal;
+              const caret = start + compact.length;
+              pasteEl.setSelectionRange(caret, caret);
+              applySurfaceCode(nextVal, { commit: true });
+            }}
+            onInput={(event) => {
+              clearTimeout(codeTimer);
+              codeTimer = undefined;
+              const el = event.currentTarget;
+              let val = el.value;
+              if (/[\r\n]/.test(val)) {
+                const pos = el.selectionStart ?? val.length;
+                const before = val.slice(0, pos).replace(/\r?\n\s*/g, ' ');
+                val = val.replace(/\r?\n\s*/g, ' ');
+                el.value = val;
+                el.setSelectionRange(before.length, before.length);
+              }
+              setPasteDraft(val);
+              setInvalidInput(false);
+              codeTimer = window.setTimeout(() => {
+                codeTimer = undefined;
+                applySurfaceCode(val, { commit: !val.trim() });
+              }, 160);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                clearTimeout(codeTimer);
+                codeTimer = undefined;
+                applySurfaceCode(event.currentTarget.value, { commit: true });
+              }
+            }}
+            onBlur={(event) => {
+              setPasteFocused(false);
+              if (codeTimer !== undefined) {
+                clearTimeout(codeTimer);
+                codeTimer = undefined;
+                applySurfaceCode(event.currentTarget.value, { commit: true });
+              }
+            }}
+          />
+
+          <Show when={tagInfo()}>
+            {(tag) => (
+              <span
+                id="surface-tag"
+                data-kind={tag().invalid ? 'invalid' : undefined}
+                class={[
+                  'flex-none px-[6px] py-[2px] rounded-full bg-surface border text-[0.68rem] font-semibold tracking-[0.03em] leading-[1.25] select-none',
+                  tag().invalid ? 'text-danger border-danger-line' : 'text-muted border-line',
+                ]}
+              >
+                {tag().text}
+              </span>
+            )}
+          </Show>
+
+          <Show when={showClear()}>
+            <button
+              type="button"
+              id="surface-clear"
+              aria-label="Clear pattern"
+              title="Clear pattern"
+              class="grid place-items-center flex-none w-[22px] h-[22px] p-0 border-0 rounded-full bg-transparent text-muted cursor-pointer transition-colors duration-150 hover:bg-surface hover:text-ink"
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={() => {
+                clearTimeout(codeTimer);
+                codeTimer = undefined;
+                setInvalidInput(false);
+                setPasteDraft('');
+                applySurfaceCode('', { commit: true });
+                pasteEl?.focus();
+              }}
+            >
+              <CloseIcon />
+            </button>
+          </Show>
+        </div>
+      </div>
+    </div>
+  );
+};

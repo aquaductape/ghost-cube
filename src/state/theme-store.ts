@@ -434,7 +434,7 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
     const clean = sanitizeCustom(item) ?? { ...DEFAULT_CUSTOM_THEME };
     const code = encodeCustomTheme(clean);
     if (!savedNow.some((entry) => entry.code === code)) {
-      savedNow = [{ ...clean, code }, ...savedNow];
+      savedNow = [...savedNow, { ...clean, code }];
       setSavedColorsSignal(savedNow);
       persistSaved();
     }
@@ -454,8 +454,12 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
     savedNow = savedNow.filter((entry) => entry.code !== code);
     setSavedColorsSignal(savedNow);
     persistSaved();
-    if (slotsNow.includes(code)) {
-      slotsNow = normalizeSlots(slotsNow, savedNow);
+    const removedSlot = slotsNow.indexOf(code);
+    if (removedSlot !== -1) {
+      const fallback = BUILTIN_THEMES.find((b) => !slotsNow.includes(b)) ?? 'black';
+      const next: MainSlots = [...slotsNow];
+      next[removedSlot] = fallback;
+      slotsNow = normalizeSlots(next, savedNow);
       setMainSlotsSignal(slotsNow);
       persistSlots();
     }
