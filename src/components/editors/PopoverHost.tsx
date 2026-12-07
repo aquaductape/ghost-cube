@@ -1,0 +1,187 @@
+// Lazy-loaded SolidJS 2.0 popover host replacing LegacyPopoverBridge.
+// Mounts ColorPicker and FaceAlignPopover via Solid lazy() inside <Loading>
+// and our shared <Popover> primitive, preserving instant startup chunk splitting.
+
+import { Loading, Show, createEffect, createMemo, lazy, onSettled, useContext } from 'solid-js';
+import type { VoidComponent } from 'solid-js';
+import { hexAlpha, stripHexAlpha, withHexAlpha } from '../../color';
+import { autoLogoColorForCustom } from '../../renderer';
+import { AppContext } from '../../state/app-context';
+import type { ColorPopoverRequest, PickerTarget } from '../../state/theme-store';
+import { Popover } from '../../ui/Popover';
+
+const LazyColorPickerBody = lazy(() => import('./ColorPicker'));
+const LazyFaceAlignPopover = lazy(() => import('./FaceAlignPopover'));
+
+export const PopoverHost: VoidComponent = () => {
+  const { theme } = useContext(AppContext);
+
+  // Track one-time initial canvas bump when Transparent area opens on clear vinyl (0%).
+  let filmAutoOpaque = false;
+  let filmPrevHex = '#ffffff';
+  let filmPrevAlpha = 0;
+
+  createEffect(
+    () => {
+      const pop = theme.activePopover();
+      return pop?.kind === 'color' ? { target: pop.target, hex: pop.hex, alpha: pop.alphaValue } : null;
+    },
+    (info) => {
+      if (!info || info.target !== 'logo-film') {
+        filmAutoOpaque = false;
+        return;
+      }
+      filmAutoOpaque = !theme.getCustomSnapshot().logoFilmColor;
+      filmPrevHex = info.hex.toLowerCase();
+      filmPrevAlpha = info.alpha;
+    },
+  );
+
+  onSettled(() => {
+    const prefetch = (): void => {
+      void import('./ColorPicker');
+      void import('./FaceAlignPopover');
+      void import('./InsetGradientForm');
+    };
+    theme.prefetchCallbacks.add(prefetch);
+    return () => { theme.prefetchCallbacks.delete(prefetch); };
+  });
+
+  const liveColorProps = createMemo(() => {
+    const pop = theme.activePopover();
+    if (!pop || pop.kind !== 'color') return null;
+    const c = theme.custom;
+    if (pop.target === 'inset-stop') {
+      return { label: pop.label, hex: pop.hex, alpha: pop.alpha, alphaValue: pop.alphaValue };
+    }
+    if (pop.target === 'finish') {
+      return { label: 'Finish', hex: stripHexAlpha(c.stickers), alpha: false, alphaValue: 1 };
+    }
+    if (pop.target === 'stickers') {
+      return {
+        label: c.metallic ? 'Finish' : 'Stickers',
+        hex: stripHexAlpha(c.stickers),
+        alpha: !c.metallic,
+        alphaValue: hexAlpha(c.stickers),
+      };
+    }
+    if (pop.target === 'plastic') {
+      return { label: 'Body', hex: stripHexAlpha(c.plastic), alpha: true, alphaValue: hexAlpha(c.plastic) };
+    }
+    if (pop.target === 'logo-film') {
+      const filmHex = c.logoFilmColor;
+      return {
+        label: 'Transparent area',
+        hex: filmHex ? stripHexAlpha(filmHex) : theme.lastLogoFilmRgb(),
+        alpha: true,
+        alphaValue: filmHex ? hexAlpha(filmHex) : 0,
+      };
+    }
+    const logoHex = c.logoColor ?? autoLogoColorForCustom(c);
+    return { label: 'Solid logo', hex: stripHexAlpha(logoHex), alpha: true, alphaValue: hexAlpha(logoHex) };
+  });
+
+  const handleColorChange = (pop: ColorPopoverRequest, hex: string, alpha: number): void => {
+    if (pop.onChange) {
+      pop.onChange(hex, alpha);
+      return;
+    }
+    const target: PickerTarget = pop.target;
+    if (theme.theme() !== 'custom') theme.applyTheme('custom');
+    const value = pop.alpha ? withHexAlpha(hex, alpha) : stripHexAlpha(hex);
+    if (target === 'finish') {
+      theme.applyCustom({ stickers: value }, { immediateFavicon: false });
+    } else if (target === 'stickers') {
+      theme.applyCustom(
+        { stickers: value, stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false },
+        { immediateFavicon: false },
+      );
+    } else if (target === 'plastic') {
+      theme.applyCustom(
+        { plastic: value, plasticCss: null, plasticAlign: false, plasticFaceRot: null },
+        { immediateFavicon: false },
+      );
+    } else if (target === 'logo-film') {
+      const lowerHex = stripHexAlpha(hex);
+      theme.setLastLogoFilmRgb(lowerHex);
+      let effectiveAlpha = alpha;
+      if (filmAutoOpaque) {
+        if (Math.abs(alpha - filmPrevAlpha) > 0.002) {
+          filmAutoOpaque = false;
+        } else if (lowerHex !== filmPrevHex && alpha <= 0.004) {
+          filmAutoOpaque = false;
+          effectiveAlpha = 1;
+        }
+      }
+      filmPrevHex = lowerHex;
+      filmPrevAlpha = effectiveAlpha;
+      theme.applyCustom(
+        { logoFilmColor: effectiveAlpha <= 0.004 ? null : withHexAlpha(lowerHex, effectiveAlpha) },
+        { immediateFavicon: false },
+      );
+    } else {
+      theme.applyCustom({ logoColor: value }, { immediateFavicon: false });
+    }
+  };
+
+  const handleColorCommit = (pop: ColorPopoverRequest, hex: string, alpha: number): void => {
+    if (pop.onCommit) pop.onCommit(hex, alpha);
+    else theme.refreshFavicon(true);
+  };
+
+  return (
+    <Show when={theme.activePopover()}>
+      {(pop) => (
+        <Loading>
+          <Show
+            when={pop().kind === 'color'}
+            fallback={
+              <Show when={pop().kind === 'face-align' ? pop() : null}>
+                {(fa) => {
+                  const target = () => {
+                    const cur = fa();
+                    return cur.kind === 'face-align' ? cur.target : 'stickers';
+                  };
+                  return (
+                    <LazyFaceAlignPopover
+                      target={target()}
+                      anchor={fa().anchor}
+                      onClose={() => theme.closePopover()}
+                    />
+                  );
+                }}
+              </Show>
+            }
+          >
+            <Show when={liveColorProps()}>
+              {(cp) => {
+                const colorPop = () => pop() as ColorPopoverRequest;
+                return (
+                  <Popover
+                    anchor={colorPop().anchor}
+                    ariaLabel={`${cp().label} colour picker`}
+                    onClose={() => theme.closePopover()}
+                    class={
+                      cp().alpha
+                        ? 'w-[344px] max-w-[calc(100vw-24px)] p-[11px]'
+                        : 'w-[292px] max-w-[calc(100vw-24px)] p-[11px]'
+                    }
+                  >
+                    <LazyColorPickerBody
+                      label={cp().label}
+                      hex={cp().hex}
+                      alpha={cp().alpha}
+                      alphaValue={cp().alphaValue}
+                      onChange={(h, a) => handleColorChange(colorPop(), h, a)}
+                      onCommit={(h, a) => handleColorCommit(colorPop(), h, a)}
+                    />
+                  </Popover>
+                );
+              }}
+            </Show>
+          </Show>
+        </Loading>
+      )}
+    </Show>
+  );
+};

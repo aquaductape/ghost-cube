@@ -4,7 +4,7 @@ import { createSignal, onSettled } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
 import { AboutDialog } from './components/AboutDialog';
 import { BottomNav } from './components/BottomNav';
-import { LegacyPopoverBridge } from './components/LegacyPopoverBridge';
+import { PopoverHost } from './components/editors/PopoverHost';
 import { Toast } from './components/Toast';
 import { TopTools } from './components/TopTools';
 import { AppContext } from './state/app-context';
@@ -38,7 +38,7 @@ export const App: VoidComponent = () => {
       <BottomNav />
       <Toast />
       <AboutDialog open={aboutOpen()} onClose={() => setAboutOpen(false)} />
-      <LegacyPopoverBridge />
+      <PopoverHost />
     </AppContext>
   );
 };

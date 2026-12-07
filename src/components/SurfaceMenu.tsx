@@ -1,7 +1,7 @@
 // Surface customization sub-menu (Stickers / Body): Color picker trigger,
-// Inset toggle + linear-gradient form slot, Align faces trigger, and CSS/SVG/color paste bar.
+// Inset toggle + lazy Solid InsetGradientForm, Align faces trigger, and CSS/SVG/color paste bar.
 
-import { Show, createEffect, createMemo, createSignal, onSettled, useContext } from 'solid-js';
+import { Loading, Show, createEffect, createMemo, createSignal, lazy, onSettled, useContext } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
 import { hexAlpha, parseColorInput, stripHexAlpha } from '../color';
 import {
@@ -11,7 +11,6 @@ import {
   loadCssToSvg,
   normalizeCssBackground,
 } from '../css-svg-loader';
-import type { InsetGradientFormHandle } from '../inset-gradient-form';
 import { STICKER_TEX_SIZE } from '../renderer';
 import type { CustomTheme } from '../renderer';
 import { AppContext } from '../state/app-context';
@@ -21,11 +20,12 @@ import { ColorDot } from '../ui/ColorDot';
 import { ChevronLeftIcon, CloseIcon } from '../ui/icons';
 import { BTN_COLOR_PICK, BTN_ICON, BTN_PILL, ariaBool } from '../ui/styles';
 
+const LazyInsetGradientForm = lazy(() => import('./editors/InsetGradientForm'));
+
 export const SurfaceMenu: VoidComponent = () => {
   const { engine, theme } = useContext(AppContext);
   let colorBtnEl: HTMLButtonElement | undefined;
   let alignBtnEl: HTMLButtonElement | undefined;
-  let gradFormEl: HTMLDivElement | undefined;
   let pasteEl: HTMLTextAreaElement | undefined;
 
   const isStickers = createMemo(() => theme.surfaceTarget() === 'stickers');
@@ -48,7 +48,6 @@ export const SurfaceMenu: VoidComponent = () => {
     return mod.parseLinearGradientSpec(css);
   });
 
-  const showGradForm = createMemo(() => Boolean(insetOn() && parsedInsetGrad()));
   const hideAlign = createMemo(() => !activeCss() || insetOn());
 
   const [pasteDraft, setPasteDraft] = createSignal('');
@@ -58,9 +57,6 @@ export const SurfaceMenu: VoidComponent = () => {
   let codeTimer: number | undefined;
   let applySeq = 0;
   let insetToggleSeq = 0;
-  let updatingFromInsetForm = false;
-  let insetFormHandle: InsetGradientFormHandle | null = null;
-  let insetFormPromise: Promise<InsetGradientFormHandle> | null = null;
 
   // Keep draft synchronized with external CSS changes when the textarea is not focused.
   createEffect(
@@ -77,76 +73,6 @@ export const SurfaceMenu: VoidComponent = () => {
     () => ({ on: insetOn(), css: activeCss() }),
     ({ on, css }) => {
       if (on && css && !getStickerInset()) void loadStickerInset();
-    },
-  );
-
-  const ensureLegacyInsetForm = (): Promise<InsetGradientFormHandle> => {
-    if (insetFormHandle) return Promise.resolve(insetFormHandle);
-    if (!insetFormPromise) {
-      insetFormPromise = import('../inset-gradient-form')
-        .then((mod) => {
-          if (!gradFormEl) throw new Error('Missing gradient form mount');
-          insetFormHandle = mod.mountInsetGradientForm({
-            container: gradFormEl,
-            openColorPicker: (opts) => {
-              const cur = theme.activePopover();
-              if (cur?.kind === 'color' && cur.target === opts.target) {
-                theme.closePopover();
-                return;
-              }
-              theme.openPopover({
-                kind: 'color',
-                target: 'inset-stop',
-                anchor: opts.anchor,
-                label: opts.label,
-                hex: opts.hex,
-                alpha: true,
-                alphaValue: opts.alphaValue,
-                onChange: opts.onChange,
-                onCommit: opts.onCommit,
-              });
-            },
-            syncColorPicker: (_target, hex, alphaValue) => {
-              const cur = theme.activePopover();
-              if (cur?.kind === 'color' && cur.target === 'inset-stop') {
-                theme.openPopover({ ...cur, hex, alphaValue });
-              }
-            },
-            onChange: (spec, css, commit) => {
-              updatingFromInsetForm = true;
-              setInvalidInput(false);
-              if (theme.theme() !== 'custom') theme.applyTheme('custom');
-              const outerHex = spec.stops[0]?.color ?? theme.custom.stickers;
-              theme.applyCustom(
-                { stickers: outerHex, stickerCss: css, stickerInset: true, stickerAlign: false, metallic: false },
-                { immediateFavicon: commit },
-              );
-              updatingFromInsetForm = false;
-            },
-          });
-          return insetFormHandle;
-        })
-        .catch((err) => {
-          insetFormPromise = null;
-          throw err;
-        });
-    }
-    return insetFormPromise;
-  };
-
-  // Mount / sync legacy inset gradient form whenever a linear-gradient inset spec is active.
-  createEffect(
-    () => parsedInsetGrad(),
-    (spec) => {
-      if (!spec || updatingFromInsetForm) return;
-      if (insetFormHandle) {
-        insetFormHandle.setSpec(spec);
-      } else {
-        void ensureLegacyInsetForm().then((handle) => {
-          const latest = parsedInsetGrad();
-          if (latest && !updatingFromInsetForm) handle.setSpec(latest);
-        });
-      }
     },
   );
 
@@ -271,14 +197,13 @@ export const SurfaceMenu: VoidComponent = () => {
       return;
     }
     setInvalidInput(false);
-    const applyInsetOn = (insetMod: StickerInsetModule, form: InsetGradientFormHandle | null): void => {
+    const applyInsetOn = (insetMod: StickerInsetModule): void => {
       const cur = theme.getCustomSnapshot();
       if (seq !== insetToggleSeq || !isStickers() || cur.metallic) return;
       const existing = cur.stickerCss?.trim() ?? '';
       if (existing) {
         const parsed = insetMod.parseLinearGradientSpec(existing);
         if (parsed) {
-          form?.setSpec(parsed);
           theme.applyCustom({ stickers: parsed.stops[0].color, stickerInset: true, stickerAlign: false, metallic: false });
         } else {
           theme.applyCustom({ stickerInset: true, stickerAlign: false, metallic: false });
@@ -287,17 +212,14 @@ export const SurfaceMenu: VoidComponent = () => {
       }
       const spec = insetMod.defaultInsetSpec(cur.stickers, cur.plastic);
       const css = insetMod.formatLinearGradientCss(spec);
-      form?.setSpec(spec);
       theme.applyCustom({ stickers: spec.stops[0].color, stickerCss: css, stickerInset: true, stickerAlign: false, metallic: false });
     };
     const insetMod = getStickerInset();
-    if (insetMod && insetFormHandle) {
-      applyInsetOn(insetMod, insetFormHandle);
+    if (insetMod) {
+      applyInsetOn(insetMod);
       return;
     }
-    void Promise.all([loadStickerInset(), ensureLegacyInsetForm()]).then(([mod, form]) => {
-      applyInsetOn(mod, form);
-    });
+    void loadStickerInset().then((mod) => applyInsetOn(mod));
   };
 
   const isColorOpen = createMemo(() => {
@@ -424,13 +346,24 @@ export const SurfaceMenu: VoidComponent = () => {
         </Show>
       </div>
 
-      <div
-        ref={(el) => { gradFormEl = el; }}
-        id="surface-grad-form"
-        class="surface-grad-form"
-        hidden={!showGradForm()}
-        aria-label="Linear gradient inset controls"
-      />
+      <Show when={parsedInsetGrad()}>
+        {(spec) => (
+          <Loading>
+            <LazyInsetGradientForm
+              spec={spec()}
+              onChange={(nextSpec, css, commit) => {
+                setInvalidInput(false);
+                if (theme.theme() !== 'custom') theme.applyTheme('custom');
+                const outerHex = nextSpec.stops[0]?.color ?? theme.custom.stickers;
+                theme.applyCustom(
+                  { stickers: outerHex, stickerCss: css, stickerInset: true, stickerAlign: false, metallic: false },
+                  { immediateFavicon: commit },
+                );
+              }}
+            />
+          </Loading>
+        )}
+      </Show>
 
       <div class="flex items-center min-w-0">
         <div
@@ -448,7 +381,7 @@ export const SurfaceMenu: VoidComponent = () => {
             id="surface-paste"
             rows="1"
             wrap="off"
-            spellcheck={false}
+            spellcheck="false"
             autocomplete="off"
             autocorrect="off"
             autocapitalize="off"

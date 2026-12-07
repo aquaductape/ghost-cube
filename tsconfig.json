@@ -12,11 +12,7 @@
     "jsx": "preserve",
     "jsxImportSource": "@solidjs/web",
     "skipLibCheck": true,
-    "noEmit": true,
-    "paths": {
-      "react": ["./node_modules/preact/compat/src/index.d.ts"],
-      "react-dom": ["./node_modules/preact/compat/src/index.d.ts"]
-    }
+    "noEmit": true
   },
   "include": ["src", "vite.config.ts"]
 }

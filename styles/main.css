@@ -2,10 +2,14 @@
 @import "./cube.css";
 
 @layer components {
-  /* ───── Animated chrome states & pseudo-element swatches ───── */
+  /* ───── Animated chrome states, pseudo-element swatches, & SVG popover helpers ───── */
 
   nav[data-navigated="forward"] .menu-view { animation: menu-slide-in 0.22s cubic-bezier(0.22, 1, 0.36, 1) both; }
   nav[data-navigated="back"] .menu-view { animation: menu-slide-back 0.22s cubic-bezier(0.22, 1, 0.36, 1) both; }
+
+  .color-popover {
+    animation: popover-in 0.16s cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
 
   .swatch.custom {
     position: relative;
@@ -157,250 +161,46 @@
     }
   }
 
-  /* Temporary Phase 3 legacy inset-gradient-form styles (removed in Phase 4) */
-  .surface-grad-form {
-    --lg-chk-a: var(--chk-a);
-    --lg-chk-b: var(--chk-b);
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 8px 10px;
-    border: 1px solid var(--line);
-    border-radius: 9px;
-    background: var(--well);
-
-    &[hidden], [hidden] { display: none !important; }
-  }
-  .lg-track-wrap {
-    position: relative;
-    padding: 9px 10px 21px;
-    user-select: none;
-    touch-action: none;
-  }
-  .lg-track {
-    position: relative;
-    height: 20px;
-    border-radius: 6px;
-    border: 1px solid var(--line-strong);
-    cursor: crosshair;
-    background-image:
-      var(--ramp, none),
-      repeating-conic-gradient(var(--lg-chk-a) 0 25%, var(--lg-chk-b) 0 50%);
-    background-size: 100% 100%, 10px 10px;
-    background-position: 0 0, 0 0;
-    background-repeat: no-repeat, repeat;
-    background-clip: padding-box;
-    box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.14);
-  }
-  .lg-midpoints {
-    position: absolute;
-    left: 11px;
-    right: 11px;
-    top: 2px;
-    height: 6px;
-    pointer-events: none;
-  }
-  .lg-mid {
-    position: absolute;
-    top: 0;
-    transform: translateX(-50%);
-    width: 0;
-    height: 0;
-    border-left: 4.5px solid transparent;
-    border-right: 4.5px solid transparent;
-    border-top: 5.5px solid var(--ink);
-    filter: drop-shadow(0 1px 1px rgb(0 0 0 / 0.28));
-  }
-  .lg-pins {
-    position: absolute;
-    left: 11px;
-    right: 11px;
-    top: 21px;
-    height: 24px;
-    pointer-events: none;
-  }
-  .lg-pin {
-    position: absolute;
-    top: 0;
-    transform: translateX(-50%);
-    width: 18px;
-    height: 24px;
-    padding: 0;
-    border: 0;
-    background: transparent;
-    cursor: ew-resize;
-    pointer-events: auto;
-    touch-action: none;
-    display: grid;
-    place-items: center;
-    transition: transform 0.1s ease;
-
-    &.lg-pin-split { width: 20px; }
-    svg { width: 100%; height: 100%; display: block; pointer-events: none; }
-    &:hover { transform: translateX(-50%) scale(1.08); }
-    &[data-active="true"] { z-index: 3; }
-  }
-  .lg-controls {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-  .lg-pair-switch {
-    display: inline-flex;
-    align-items: stretch;
-    height: 28px;
-    border: 1px solid var(--line-strong);
-    border-radius: 7px;
-    overflow: hidden;
-    background: var(--surface);
-    flex: none;
-  }
-  .lg-pair-btn {
-    position: relative;
-    width: 26px;
-    height: 100%;
-    padding: 0;
-    border: 0;
-    border-radius: 0;
-    background-color: transparent;
-    cursor: pointer;
-    background-image:
-      linear-gradient(var(--swatch, transparent), var(--swatch, transparent)),
-      repeating-conic-gradient(var(--lg-chk-a) 0 25%, var(--lg-chk-b) 0 50%);
-    background-size: 100% 100%, 8px 8px;
-    background-repeat: no-repeat, repeat;
-
-    & + .lg-pair-btn { border-left: 1px solid var(--line-strong); }
-    &[aria-pressed="true"]::after {
-      content: "";
-      position: absolute;
-      left: 50%;
-      top: 50%;
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      transform: translate(-50%, -50%);
-      background: #1c1f27;
-      box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.85);
+  /* Kociemba SVG face-net hover & badge states inside FaceAlignPopover */
+  .face-align-popover .fa-face {
+    .fa-outline {
+      fill: transparent;
+      stroke: rgb(0 0 0 / 0.55);
+      stroke-width: 1.5;
+      stroke-linejoin: round;
+      transition: stroke 0.14s ease, stroke-width 0.14s ease, fill 0.14s ease;
     }
-  }
-  .lg-swatch {
-    position: relative;
-    width: 28px;
-    height: 28px;
-    padding: 0;
-    border: 1px solid var(--line-strong);
-    border-radius: 50%;
-    cursor: pointer;
-    flex: none;
-    background-image:
-      linear-gradient(var(--swatch, transparent), var(--swatch, transparent)),
-      repeating-conic-gradient(var(--lg-chk-a) 0 25%, var(--lg-chk-b) 0 50%);
-    background-size: 100% 100%, 8px 8px;
-    background-origin: border-box;
-    background-clip: border-box;
-    transition: transform 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
-
-    &:hover { transform: scale(1.06); }
-    &[aria-expanded="true"] {
-      border-color: var(--ink);
-      box-shadow: 0 0 0 1.5px var(--ink);
+    .fa-badge {
+      pointer-events: none;
+      transition: opacity 0.14s ease;
     }
-  }
-  .lg-pos-group {
-    display: inline-flex;
-    align-items: stretch;
-    height: 28px;
-    border: 1px solid var(--line);
-    border-radius: 7px;
-    background: var(--surface);
-    overflow: hidden;
-    flex: none;
-    transition: border-color 0.14s ease, box-shadow 0.14s ease;
-
-    &:hover { border-color: var(--line-strong); }
-    &:focus-within {
-      border-color: var(--accent);
-      box-shadow: 0 0 0 1px var(--accent);
+    .fa-badge-pill {
+      fill: rgb(14 16 22 / 0.72);
+      stroke: rgb(255 255 255 / 0.28);
+      stroke-width: 0.9;
     }
-  }
-  .lg-num {
-    width: 48px;
-    height: 100%;
-    padding: 0 7px;
-    border: 0;
-    background: transparent;
-    color: var(--ink);
-    font: 0.8rem/1 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-variant-numeric: tabular-nums;
-    text-align: right;
-    outline: none;
-  }
-  .lg-unit-wrap {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    height: 100%;
-    padding: 0 7px 0 8px;
-    border-left: 1px solid var(--line);
-    color: var(--muted);
-    font: 0.76rem/1 system-ui, -apple-system, "Segoe UI", sans-serif;
-    font-weight: 550;
-    cursor: pointer;
-    transition: background 0.14s ease, color 0.14s ease;
-
-    &:hover { background: var(--well); color: var(--ink); }
-  }
-  .lg-unit-label { pointer-events: none; }
-  .lg-unit-chevron { width: 11px; height: 11px; flex: none; pointer-events: none; opacity: 0.78; }
-  .lg-select {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    opacity: 0;
-    cursor: pointer;
-    border: 0;
-    margin: 0;
-    appearance: none;
-  }
-  .lg-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    height: 28px;
-    padding: 0 9px;
-    border: 1px solid var(--line);
-    border-radius: 7px;
-    background: var(--surface);
-    color: var(--ink);
-    font-size: 0.76rem;
-    font-weight: 550;
-    white-space: nowrap;
-    flex: none;
-    cursor: pointer;
-    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
-
-    &:hover:not(:disabled) { border-color: var(--line-strong); }
-    &:disabled { opacity: 0.35; cursor: default; }
-    &.lg-danger {
-      width: 28px;
-      padding: 0;
-      color: var(--muted);
-
-      svg { width: 13px; height: 13px; display: block; }
-      &:hover:not(:disabled) { color: var(--danger); border-color: var(--danger-line); }
+    .fa-badge-text {
+      fill: #ffffff;
+      font: 700 9.5px/1 system-ui, -apple-system, sans-serif;
+      text-anchor: middle;
+      dominant-baseline: central;
     }
-    &.lg-repeat {
-      margin-left: auto;
-
-      &[aria-pressed="true"] {
-        background: var(--ink);
-        border-color: var(--ink);
-        color: var(--ink-inverse);
-      }
+    &[data-rot="0"] .fa-badge { opacity: 0.42; }
+    &:hover .fa-outline, &:focus-visible .fa-outline {
+      fill: rgb(255 255 255 / 0.12);
+      stroke: #ffffff;
+      stroke-width: 2.3;
     }
+    &:hover .fa-badge, &:focus-visible .fa-badge { opacity: 1; }
+    &:active .fa-outline { fill: rgb(255 255 255 / 0.22); }
   }
+}
+
+@keyframes popover-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.98); }
+}
+
+body.cp-scrubbing, body.cp-scrubbing * {
+  cursor: ew-resize !important;
+  user-select: none !important;
 }

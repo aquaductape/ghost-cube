@@ -21,8 +21,6 @@
   "dependencies": {
     "@solidjs/web": "^2.0.5",
     "@use-gesture/vanilla": "^10.3.1",
-    "preact": "^11.3.0",
-    "react-colorful": "^5.9.0",
     "solid-js": "^2.0.5"
   }
 }
