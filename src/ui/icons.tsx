@@ -157,3 +157,10 @@ export const CloseLargeIcon: VoidComponent<IconProps> = (props) => (
     <path d="M5 5l10 10M15 5L5 15" />
   </svg>
 );
+
+export const SettingsIcon: VoidComponent<IconProps> = (props) => (
+  <svg class={props.class ?? 'w-[16px] h-[16px]'} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.32-1.915Z" />
+    <circle cx="12" cy="12" r="3" />
+  </svg>
+);

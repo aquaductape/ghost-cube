@@ -38,6 +38,7 @@ export interface LayerSummary {
   posX: number;
   posY: number;
   tiled: boolean;
+  repeat: 'repeat' | 'repeat-x' | 'repeat-y' | 'no-repeat';
   stops: number;
   detail: string;
 }
@@ -1642,6 +1643,7 @@ function svgMarkupToResult(rawSvg: string, width: number, height: number, prefix
       posX: 0,
       posY: 0,
       tiled: false,
+      repeat: 'no-repeat',
       stops: colorSamples.length,
       detail: `svg ${fmt(vbW)}×${fmt(vbH)} (${modeLabel})`,
     }],
@@ -1724,6 +1726,7 @@ export function cssToSvg(cssText: string, options: CssToSvgOptions): CssToSvgRes
         posX,
         posY,
         tiled,
+        repeat: layer.repeat,
         stops: 0,
         detail: `${shortUrl}, ${sizeNote}, ${layer.repeat}`,
       });
@@ -1809,6 +1812,7 @@ export function cssToSvg(cssText: string, options: CssToSvgOptions): CssToSvgRes
       posX,
       posY,
       tiled,
+      repeat: layer.repeat,
       stops: stopCount,
       detail,
     });

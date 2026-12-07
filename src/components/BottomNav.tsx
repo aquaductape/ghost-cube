@@ -1,9 +1,10 @@
 // Bottom floating navigation bar hosting Main, Colors, Surface, Logo, and Pins views
 // with directional slide transitions and Escape-key back navigation.
 
-import { Match, Switch, onSettled, useContext } from 'solid-js';
+import { Match, Switch, createMemo, onSettled, useContext } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
 import { AppContext } from '../state/app-context';
+import { isMobileViewport, mobileTooltipPlacement } from '../state/picker-prefs';
 import { ColorsMenu } from './ColorsMenu';
 import { LogoMenu } from './LogoMenu';
 import { MainMenu } from './MainMenu';
@@ -12,6 +13,12 @@ import { SurfaceMenu } from './SurfaceMenu';
 
 export const BottomNav: VoidComponent = () => {
   const { cube, theme } = useContext(AppContext);
+
+  const coveredByBottomPopover = createMemo(() => (
+    isMobileViewport() &&
+    mobileTooltipPlacement() === 'bottom' &&
+    theme.activePopover()?.kind === 'color'
+  ));
 
   onSettled(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -35,8 +42,11 @@ export const BottomNav: VoidComponent = () => {
       aria-label="Puzzle controls"
       data-view={theme.menuView()}
       data-navigated={theme.navDirection() ?? undefined}
-      inert={cube.controlsHeld() || undefined}
-      class="fixed left-1/2 bottom-[18px] -translate-x-1/2 w-max max-w-[calc(100vw-24px)] px-[14px] py-[9px] border border-line rounded-[14px] bg-panel backdrop-blur-[14px] shadow-[0_10px_30px_rgb(0_0_0/0.14)] max-sm:left-[8px] max-sm:right-[8px] max-sm:bottom-[8px] max-sm:translate-x-0 max-sm:w-auto max-sm:max-w-none max-sm:p-[8px]"
+      inert={cube.controlsHeld() || coveredByBottomPopover() || undefined}
+      class={[
+        'fixed left-1/2 bottom-[18px] -translate-x-1/2 w-max max-w-[calc(100vw-24px)] px-[14px] py-[9px] border border-line rounded-[14px] bg-panel backdrop-blur-[14px] shadow-[0_10px_30px_rgb(0_0_0/0.14)] max-sm:left-[8px] max-sm:right-[8px] max-sm:bottom-[8px] max-sm:translate-x-0 max-sm:w-auto max-sm:max-w-none max-sm:p-[8px]',
+        { 'invisible pointer-events-none': coveredByBottomPopover() },
+      ]}
     >
       <Switch>
         <Match when={theme.menuView() === 'main'}>

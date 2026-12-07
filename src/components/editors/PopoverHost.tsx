@@ -7,6 +7,7 @@ import type { VoidComponent } from 'solid-js';
 import { hexAlpha, stripHexAlpha, withHexAlpha } from '../../color';
 import { autoLogoColorForCustom } from '../../renderer';
 import { AppContext } from '../../state/app-context';
+import { isMobileViewport, mobileTooltipPlacement } from '../../state/picker-prefs';
 import type { ColorPopoverRequest, PickerTarget } from '../../state/theme-store';
 import { Popover } from '../../ui/Popover';
 import { LazyColorPickerBody, LazyFaceAlignPopover, LazyInsetGradientForm } from './lazy-editors';
@@ -66,6 +67,14 @@ export const PopoverHost: VoidComponent = () => {
     if (pop.target === 'plastic') {
       return { label: 'Body', hex: stripHexAlpha(c.plastic), alpha: true, alphaValue: hexAlpha(c.plastic) };
     }
+    if (pop.target === 'sticker-edge') {
+      const edgeHex = c.stickerEdge && c.stickerEdge !== 'folded' ? c.stickerEdge : c.stickers;
+      return { label: 'Sticker edge', hex: stripHexAlpha(edgeHex), alpha: true, alphaValue: hexAlpha(edgeHex) };
+    }
+    if (pop.target === 'plastic-edge') {
+      const edgeHex = c.plasticEdge && c.plasticEdge !== 'folded' ? c.plasticEdge : c.plastic;
+      return { label: 'Body edge', hex: stripHexAlpha(edgeHex), alpha: true, alphaValue: hexAlpha(edgeHex) };
+    }
     if (pop.target === 'logo-film') {
       const filmHex = c.logoFilmColor;
       return {
@@ -99,6 +108,10 @@ export const PopoverHost: VoidComponent = () => {
         { plastic: value, plasticCss: null, plasticAlign: false, plasticFaceRot: null },
         { immediateFavicon: false },
       );
+    } else if (target === 'sticker-edge') {
+      theme.applyCustom({ stickerEdge: value }, { immediateFavicon: false });
+    } else if (target === 'plastic-edge') {
+      theme.applyCustom({ plasticEdge: value }, { immediateFavicon: false });
     } else if (target === 'logo-film') {
       const lowerHex = stripHexAlpha(hex);
       theme.setLastLogoFilmRgb(lowerHex);
@@ -158,11 +171,12 @@ export const PopoverHost: VoidComponent = () => {
                   <Popover
                     anchor={colorPop().anchor}
                     ariaLabel={`${cp().label} colour picker`}
+                    mobilePlacement={mobileTooltipPlacement()}
                     onClose={() => theme.closePopover()}
                     class={
                       cp().alpha
-                        ? 'w-[344px] max-w-[calc(100vw-24px)] p-[11px]'
-                        : 'w-[292px] max-w-[calc(100vw-24px)] p-[11px]'
+                        ? 'w-[344px] max-w-[calc(100vw-24px)] p-[12px] max-sm:w-[calc(100vw-16px)] max-sm:max-w-none'
+                        : 'w-[292px] max-w-[calc(100vw-24px)] p-[12px] max-sm:w-[calc(100vw-16px)] max-sm:max-w-none'
                     }
                   >
                     <LazyColorPickerBody
@@ -170,6 +184,8 @@ export const PopoverHost: VoidComponent = () => {
                       hex={cp().hex}
                       alpha={cp().alpha}
                       alphaValue={cp().alphaValue}
+                      showBottomClose={isMobileViewport() && mobileTooltipPlacement() === 'bottom'}
+                      onClose={() => theme.closePopover()}
                       onChange={(h, a) => handleColorChange(colorPop(), h, a)}
                       onCommit={(h, a) => handleColorCommit(colorPop(), h, a)}
                     />

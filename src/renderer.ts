@@ -212,6 +212,16 @@ export function normalizeLogoOutline(value: number | null | undefined): number |
   return Math.abs(clamped - 1) < 0.005 ? null : clamped;
 }
 
+export type SurfaceEdge = 'folded' | string | null;
+
+export function normalizeSurfaceEdge(value: unknown, allowFolded = true): SurfaceEdge {
+  if (value === 'folded') return allowFolded ? 'folded' : null;
+  if (typeof value === 'string' && /^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/i.test(value.trim())) {
+    return value.trim().toLowerCase();
+  }
+  return null;
+}
+
 export interface CustomTheme {
   stickers: string;             // #rrggbb or #rrggbbaa (solid/translucent color, or backing under CSS pattern)
   plastic: string;              // #rrggbb or #rrggbbaa (solid/translucent color, or backing under CSS pattern)
@@ -224,9 +234,11 @@ export interface CustomTheme {
   stickerAlign?: boolean;       // line up sticker pattern seamlessly across adjacent cube faces
   stickerFaceRot?: FaceRotations | null; // per-face 90° CW rotations [R, L, F, B, D, U]
   stickerInset?: boolean;       // inset CSS/SVG pattern per individual sticker polygon
+  stickerEdge?: SurfaceEdge;    // null = auto edge, 'folded' = wrap pattern onto edge, '#rrggbb[aa]' = custom edge color
   plasticCss?: string | null;   // optional CSS background/gradient/image or <svg> for body plastic
   plasticAlign?: boolean;       // line up body pattern seamlessly across adjacent cube faces
   plasticFaceRot?: FaceRotations | null; // per-face 90° CW rotations [R, L, F, B, D, U]
+  plasticEdge?: SurfaceEdge;    // null = auto edge, 'folded' = wrap pattern onto edge, '#rrggbb[aa]' = custom edge color
 }
 
 export const DEFAULT_CUSTOM_THEME: CustomTheme = {
@@ -241,17 +253,19 @@ export const DEFAULT_CUSTOM_THEME: CustomTheme = {
   stickerAlign: false,
   stickerFaceRot: null,
   stickerInset: false,
+  stickerEdge: null,
   plasticCss: null,
   plasticAlign: false,
   plasticFaceRot: null,
+  plasticEdge: null,
 };
 
 // Custom-theme equivalents of each built-in finish, used to seed the color
 // editor from whichever built-in finish was active when entering Customize.
 export const BUILTIN_CUSTOM_BASES: Record<keyof typeof THEMES, CustomTheme> = {
-  black: { stickers: '#1a1c20', plastic: '#f7f6f3', metallic: false, logo: true, logoColor: null, logoFilmColor: null, logoOutline: null, stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false, plasticCss: null, plasticAlign: false, plasticFaceRot: null },
-  white: { stickers: '#e7e4dc', plastic: '#15171c', metallic: false, logo: true, logoColor: null, logoFilmColor: null, logoOutline: null, stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false, plasticCss: null, plasticAlign: false, plasticFaceRot: null },
-  silver: { stickers: '#f4f5f7', plastic: '#15171c', metallic: true, logo: true, logoColor: null, logoFilmColor: null, logoOutline: null, stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false, plasticCss: null, plasticAlign: false, plasticFaceRot: null },
+  black: { stickers: '#1a1c20', plastic: '#f7f6f3', metallic: false, logo: true, logoColor: null, logoFilmColor: null, logoOutline: null, stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false, stickerEdge: null, plasticCss: null, plasticAlign: false, plasticFaceRot: null, plasticEdge: null },
+  white: { stickers: '#e7e4dc', plastic: '#15171c', metallic: false, logo: true, logoColor: null, logoFilmColor: null, logoOutline: null, stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false, stickerEdge: null, plasticCss: null, plasticAlign: false, plasticFaceRot: null, plasticEdge: null },
+  silver: { stickers: '#f4f5f7', plastic: '#15171c', metallic: true, logo: true, logoColor: null, logoFilmColor: null, logoOutline: null, stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false, stickerEdge: null, plasticCss: null, plasticAlign: false, plasticFaceRot: null, plasticEdge: null },
 };
 
 export function autoLogoColor(stickersHex: string): string {
@@ -312,7 +326,11 @@ export function encodeCustomTheme(custom: CustomTheme): string {
   const filmFlag = custom.logoFilmColor ? `f${custom.logoFilmColor.replace(/^#/, '').toLowerCase()}` : '';
   const outlineNorm = normalizeLogoOutline(custom.logoOutline);
   const outlineFlag = outlineNorm !== null ? `o${Math.round(outlineNorm * 100)}` : '';
-  const mode = `${custom.metallic ? 'm' : 'p'}${custom.logo ? '1' : '0'}${stickerFlag}${plasticFlag}${filmFlag}${outlineFlag}`;
+  const sEdgeNorm = normalizeSurfaceEdge(custom.stickerEdge, Boolean(sCss));
+  const pEdgeNorm = normalizeSurfaceEdge(custom.plasticEdge, Boolean(pCss));
+  const sEdgeFlag = sEdgeNorm === 'folded' ? 'sw' : sEdgeNorm ? `s${sEdgeNorm.replace(/^#/, '')}` : '';
+  const pEdgeFlag = pEdgeNorm === 'folded' ? 'kw' : pEdgeNorm ? `k${pEdgeNorm.replace(/^#/, '')}` : '';
+  const mode = `${custom.metallic ? 'm' : 'p'}${custom.logo ? '1' : '0'}${stickerFlag}${plasticFlag}${filmFlag}${outlineFlag}${sEdgeFlag}${pEdgeFlag}`;
   const base = custom.logoColor
     ? `${s}-${p}-${custom.logoColor.replace(/^#/, '').toLowerCase()}-${mode}`
     : `${s}-${p}-${mode}`;
@@ -327,7 +345,7 @@ export function decodeCustomTheme(code: string): CustomTheme | null {
   const parts = trimmed.split('~');
   if (parts.length > 3) return null;
   const basePart = parts[0];
-  const m = /^([0-9a-f]{6}(?:[0-9a-f]{2})?)-([0-9a-f]{6}(?:[0-9a-f]{2})?)(?:-([0-9a-f]{6}(?:[0-9a-f]{2})?|auto))?(?:-([mp])([01])?([ai])?(?:r([0-3]{6}))?(b)?(?:q([0-3]{6}))?(?:f([0-9a-f]{6}(?:[0-9a-f]{2})?))?(?:o(\d{1,3}))?)?$/i.exec(basePart);
+  const m = /^([0-9a-f]{6}(?:[0-9a-f]{2})?)-([0-9a-f]{6}(?:[0-9a-f]{2})?)(?:-([0-9a-f]{6}(?:[0-9a-f]{2})?|auto))?(?:-([mp])([01])?([ai])?(?:r([0-3]{6}))?(b)?(?:q([0-3]{6}))?(?:f([0-9a-f]{6}(?:[0-9a-f]{2})?))?(?:o(\d{1,3}))?(?:s(w|[0-9a-f]{6}(?:[0-9a-f]{2})?))?(?:k(w|[0-9a-f]{6}(?:[0-9a-f]{2})?))?)?$/i.exec(basePart);
   if (!m) return null;
 
   let stickerCss: string | null = null;
@@ -366,6 +384,10 @@ export function decodeCustomTheme(code: string): CustomTheme | null {
     : null;
   const logoFilmColor = m[10] ? `#${m[10].toLowerCase()}` : null;
   const logoOutline = m[11] !== undefined ? normalizeLogoOutline(Number(m[11]) / 100) : null;
+  const sEdgeRaw = m[12]?.toLowerCase();
+  const stickerEdge = sEdgeRaw ? normalizeSurfaceEdge(sEdgeRaw === 'w' ? 'folded' : `#${sEdgeRaw}`, Boolean(stickerCss)) : null;
+  const pEdgeRaw = m[13]?.toLowerCase();
+  const plasticEdge = pEdgeRaw ? normalizeSurfaceEdge(pEdgeRaw === 'w' ? 'folded' : `#${pEdgeRaw}`, Boolean(plasticCss)) : null;
   return {
     stickers,
     plastic,
@@ -378,9 +400,11 @@ export function decodeCustomTheme(code: string): CustomTheme | null {
     stickerAlign,
     stickerFaceRot,
     stickerInset,
+    stickerEdge,
     plasticCss,
     plasticAlign,
     plasticFaceRot,
+    plasticEdge,
   };
 }
 
@@ -507,6 +531,26 @@ function buildCustomTheme(custom: CustomTheme): Theme {
     };
   }
 
+  const customEdgeShade = (hex: string): Shade => {
+    const c = hexToOklch(hex);
+    const a = hexAlpha(hex);
+    if (a <= 0.004) return () => 'none';
+    const low = Math.max(0.04, c.l - 0.11);
+    const hi = Math.min(0.985, c.l + 0.08);
+    const range = hi - low;
+    return (lit) => {
+      const l = low + range * glow(lit);
+      return oklchCss(l, chromaForLightness(c, l, 0.94), c.h, a);
+    };
+  };
+
+  if (custom.stickerEdge && custom.stickerEdge !== 'folded') {
+    stickers = { ...stickers, edge: customEdgeShade(custom.stickerEdge) };
+  }
+  if (custom.plasticEdge && custom.plasticEdge !== 'folded') {
+    plastic = { ...plastic, edge: customEdgeShade(custom.plasticEdge) };
+  }
+
   return { stickers, plastic, groove };
 }
 
@@ -555,22 +599,44 @@ interface StickerFrame {
 
 type TileTexMode = 'slot' | 'inset';
 
-// Raised 3D textured edge lazily attached ONLY to transparent CSS/SVG/inset
-// stickers so opaque regions keep their raised rim while transparent regions
-// vanish cleanly into the cube body with zero ghost border.
+// Precomputed piece-local perimeter edge basis for true 3D folded tile sidewalls.
+// Built lazily on first folded/transparent-rim render so solid/built-in cubes pay zero cost.
+interface TileEdgeGeom {
+  readonly height: number;
+  readonly count: number;
+  readonly i0: Int32Array;
+  readonly i1: Int32Array;
+  readonly len: Float64Array;
+  readonly sideOf: Int32Array;
+  readonly ox: Float64Array;
+  readonly oy: Float64Array;
+  readonly oz: Float64Array;
+  readonly mx: Float64Array;
+  readonly my: Float64Array;
+  readonly mz: Float64Array;
+}
+
+// One pooled sidewall quad for a true 3D folded textured edge.
+interface FoldedWallNode {
+  group: SVGGElement;
+  content: SVGGElement;
+  shade: SVGPolygonElement;
+  clip: SVGClipPathElement;
+  clipPoly: SVGPolygonElement;
+  shown: boolean;
+  shadeFill: string;
+  shadeOp: string;
+  filter: string;
+}
+
+// Raised 3D textured sidewalls lazily attached ONLY to folded or transparent
+// CSS/SVG/inset tiles. Each visible perimeter segment unfolds 90° straight down
+// from the top crease with its own exact UV affine transform and 3D lighting.
 interface StickerTexRim {
-  frontGroup: SVGGElement;
-  frontContent: SVGGElement;
-  frontClip: SVGClipPathElement;
-  frontPath: SVGPathElement;
-  frontShown: boolean;
-  frontFilter: string;
-  underGroup: SVGGElement | null;
-  underContent: SVGGElement | null;
-  underClip: SVGClipPathElement | null;
-  underPoly: SVGPolygonElement | null;
-  underShown: boolean;
-  underFilter: string;
+  group: SVGGElement;
+  walls: FoldedWallNode[];
+  shown: boolean;
+  layer: '' | 'front' | 'back';
 }
 
 // Clipped SVG texture + 3D lighting overlay lazily attached to an outer tile
@@ -618,9 +684,10 @@ interface CssTexSlot {
   animDrivers: HTMLImageElement[];
   hasAnimatedImage: boolean;
   useDirectClone: boolean;
+  canBleed: boolean;
   artNode: Element | null;
   bakeId: number;
-  bakedUrl: string | null;
+  bakedUrls: string[];
   compiledCss: string | null;
   result: CssToSvgResult | null;
   active: boolean;
@@ -637,9 +704,10 @@ function makeCssTexSlot(kind: SurfaceSlot): CssTexSlot {
     animDrivers: [],
     hasAnimatedImage: false,
     useDirectClone: false,
+    canBleed: false,
     artNode: null,
     bakeId: 0,
-    bakedUrl: null,
+    bakedUrls: [],
     compiledCss: null,
     result: null,
     active: false,
@@ -672,6 +740,7 @@ interface TileNode {
   insetFrame: StickerFrame | null;                      // 2D local frame for concentric inset SVG (scale = INSET_SVG_SCALE)
   localFrame: StickerFrame | null;                      // 2D local bbox frame for non-linear CSS/SVG per-sticker inset
   insetArt: StickerInsetArt | null;                     // compiled per-sticker inset contours for current LinearGradientSpec
+  edges: TileEdgeGeom | null;                           // lazily built piece-local perimeter edges for true 3D folded rims
   tex: StickerTex | null;          // created lazily on first CSS/SVG pattern render
 }
 
@@ -972,8 +1041,14 @@ export class Renderer {
   readonly #imageSizes: Record<string, ImageSize> = {};
   readonly #imageLoading = new Set<string>();
   readonly #imageFailed = new Set<string>();
+  // Screen offset & automatic fit scale (used to glide the cube clear of bottom menus/tooltips).
+  offsetY = 0;
+  fitScale = 1;
   #order: number[] = [];
   #size = 0;
+  #viewW = 0;
+  #viewH = 0;
+  readonly #maxRadius: number;
   // Deduplicated vertices of each piece, for fast shadow and silhouette bounds.
   readonly #corners: Vec3[][];
   // The middle of each piece, in its own coordinates, to tumble it about.
@@ -1000,6 +1075,10 @@ export class Renderer {
   // and the hull of them as it is built.
   readonly #spots: Float64Array;
   readonly #stack: Int32Array;
+  readonly #wallVis: Uint8Array;
+  readonly #grpStart = new Int32Array(32);
+  readonly #grpCount = new Int32Array(32);
+  readonly #grpAnchor = new Int32Array(32);
   // The outlines of a frame. Every polygon that moves is given its points as
   // text, hundreds of them a frame, and built up as strings that text cost
   // more than working the points out. So they are written as characters into
@@ -1038,6 +1117,9 @@ export class Renderer {
       return unique;
     });
     this.#middles = this.#corners.map((corners) => scale(corners.reduce(add), 1 / corners.length));
+    this.#maxRadius = Math.max(
+      ...this.#corners.flatMap((cs) => cs.map((v) => Math.hypot(v[0], v[1], v[2]))),
+    );
     this.#solid = puzzle.pieces.map(() => 1);
     this.#drawn = puzzle.pieces.map(() => null);
     this.#covered = new Covered(puzzle);
@@ -1049,6 +1131,7 @@ export class Renderer {
       [face.plate, face.sticker].map((tile) => (tile ? tile.top.length + tile.base.length : 0)))));
     this.#spots = new Float64Array(around * 2);
     this.#stack = new Int32Array(around);
+    this.#wallVis = new Uint8Array(Math.max(1, around));
     // Smooth Gaussian-like radial falloff shared by both shadow layers: zero blur filter cost.
     const shadowGrad = el('radialGradient', { id: 'shadow-fill' });
     for (const [offset, opacity] of [[0, 1], [0.25, 0.78], [0.5, 0.42], [0.75, 0.13], [1, 0]]) {
@@ -1125,7 +1208,7 @@ export class Renderer {
         return {
           under: part('rim', f), side: part('rim', f), top: part(name, f),
           mode: '', fill: '', sideRim: '', underRim: '', across: null, reflection: null, lean,
-          pieceIndex: p, faceIndex: f, frames, rotFrames: null, insetGeom, insetFrame, localFrame, insetArt: null, tex: null,
+          pieceIndex: p, faceIndex: f, frames, rotFrames: null, insetGeom, insetFrame, localFrame, insetArt: null, edges: null, tex: null,
         };
       };
       const faces = piece.faces.map((face, f): FaceNode => ({
@@ -1301,24 +1384,16 @@ export class Renderer {
     tex.group.remove();
     tex.clip.remove();
     if (tex.rim) {
-      tex.rim.frontGroup.remove();
-      tex.rim.frontClip.remove();
-      tex.rim.underGroup?.remove();
-      tex.rim.underClip?.remove();
+      tex.rim.group.remove();
+      for (const wall of tex.rim.walls) wall.clip.remove();
     }
     tile.tex = null;
   }
 
   #hideTileTexRim(rim: StickerTexRim | null | undefined): void {
-    if (!rim) return;
-    if (rim.frontShown) {
-      rim.frontShown = false;
-      show(rim.frontGroup, false);
-    }
-    if (rim.underShown && rim.underGroup) {
-      rim.underShown = false;
-      show(rim.underGroup, false);
-    }
+    if (!rim || !rim.shown) return;
+    rim.shown = false;
+    show(rim.group, false);
   }
 
   #destroySlotTextures(kind: SurfaceSlot): void {
@@ -1360,15 +1435,14 @@ export class Renderer {
 
   #clearCssSlot(slot: CssTexSlot): void {
     slot.bakeId++;
-    if (slot.bakedUrl) {
-      URL.revokeObjectURL(slot.bakedUrl);
-      slot.bakedUrl = null;
-    }
+    for (const url of slot.bakedUrls) URL.revokeObjectURL(url);
+    slot.bakedUrls = [];
     for (const node of slot.nodes) node.remove();
     slot.nodes = [];
     slot.animPatterns = [];
     slot.hasAnimatedImage = false;
     slot.useDirectClone = false;
+    slot.canBleed = false;
     slot.artNode = null;
     this.#clearAnimDrivers(slot);
     slot.compiledCss = null;
@@ -1397,6 +1471,7 @@ export class Renderer {
           for (const node of faces) {
             const tile = slot.kind === 'sticker' ? node.sticker : node.plate;
             if (tile?.tex?.shown) tile.tex.group.setAttribute('opacity', op);
+            if (tile?.tex?.rim?.shown) tile.tex.rim.group.setAttribute('opacity', op);
           }
         }
       }
@@ -1404,17 +1479,22 @@ export class Renderer {
   }
 
   // Mount parsed SVG nodes into `#gradients` under the slot's art ID.
+  // When every layer is a true 2D infinitely-repeating pattern (or solid fill),
+  // expand its <rect> canvas past [0..240] so true 3D folded edges seamlessly
+  // continue the repeating pattern at 1:1 scale without enlarging the artwork.
   #mountSvgMarkup(
     slot: CssTexSlot,
     svgMarkup: string,
     useDirectClone = false,
-  ): { imported: Element[]; animPatterns: SVGPatternElement[]; artNode: Element | null } | null {
+    result: CssToSvgResult | null = null,
+  ): { imported: Element[]; animPatterns: SVGPatternElement[]; artNode: Element | null; canBleed: boolean } | null {
     const doc = new DOMParser().parseFromString(svgMarkup, 'image/svg+xml');
     const root = doc.documentElement;
     if (root.querySelector('parsererror')) return null;
 
     const imported: Element[] = [];
     const animPatterns: SVGPatternElement[] = [];
+    const defsById = new Map<string, Element>();
     let artNode: Element | null = null;
     for (const child of [...root.children]) {
       if (child.localName === 'defs') {
@@ -1422,6 +1502,8 @@ export class Renderer {
           const node = document.importNode(defChild, true);
           this.#gradients.append(node);
           imported.push(node);
+          const id = node.getAttribute('id');
+          if (id) defsById.set(id, node);
           if (node.localName === 'pattern' && node.querySelector('image')) {
             animPatterns.push(node as unknown as SVGPatternElement);
           }
@@ -1444,7 +1526,53 @@ export class Renderer {
         }
       }
     }
-    return { imported, animPatterns, artNode };
+
+    let canBleed = false;
+    const layersRepeatable = result !== null && result.layers.every((layer) => {
+      if (layer.kind === 'svg') return false;
+      if (layer.kind === 'image') {
+        // Only genuinely tiled images repeat past the face; single cover/contain/full-face
+        // photos must be enlarged to fold rather than wrapping the opposite side around.
+        return layer.tiled
+          && layer.repeat === 'repeat'
+          && (layer.tileWidth < STICKER_TEX_SIZE - 0.5 || layer.tileHeight < STICKER_TEX_SIZE - 0.5);
+      }
+      if (layer.tiled) return layer.repeat === 'repeat';
+      return layer.kind === 'repeating-linear' || layer.kind === 'repeating-radial';
+    });
+    if (layersRepeatable && artNode && artNode.children.length > 0) {
+      const children = [...artNode.children];
+      const allBleedableRects = children.every((ch) => {
+        if (ch.localName !== 'rect') return false;
+        const rx = parseFloat(ch.getAttribute('x') ?? '0');
+        const ry = parseFloat(ch.getAttribute('y') ?? '0');
+        const rw = parseFloat(ch.getAttribute('width') ?? '0');
+        const rh = parseFloat(ch.getAttribute('height') ?? '0');
+        if (Math.abs(rx) > 0.5 || Math.abs(ry) > 0.5 || rw < STICKER_TEX_SIZE - 0.5 || rh < STICKER_TEX_SIZE - 0.5) {
+          return false;
+        }
+        const fill = (ch.getAttribute('fill') ?? '').trim();
+        const urlMatch = /^url\(#([^)]+)\)$/.exec(fill);
+        if (!urlMatch) return true; // solid color rect
+        const def = defsById.get(urlMatch[1]);
+        if (!def) return false;
+        return def.localName === 'pattern' || def.getAttribute('spreadMethod') === 'repeat';
+      });
+      if (allBleedableRects) {
+        const bleed = 64;
+        const size = String(STICKER_TEX_SIZE + bleed * 2);
+        const neg = String(-bleed);
+        for (const ch of children) {
+          ch.setAttribute('x', neg);
+          ch.setAttribute('y', neg);
+          ch.setAttribute('width', size);
+          ch.setAttribute('height', size);
+        }
+        canBleed = true;
+      }
+    }
+
+    return { imported, animPatterns, artNode, canBleed };
   }
 
   // Bake heavy pure-vector SVG artwork (e.g. smooth conic gradients with hundreds
@@ -1467,8 +1595,8 @@ export class Renderer {
       canvas.toBlob((blob) => {
         if (!blob || bakeId !== slot.bakeId || !this.#isSlotActive(slot)) return;
         const pngUrl = URL.createObjectURL(blob);
-        if (slot.bakedUrl) URL.revokeObjectURL(slot.bakedUrl);
-        slot.bakedUrl = pngUrl;
+        for (const old of slot.bakedUrls) URL.revokeObjectURL(old);
+        slot.bakedUrls = [pngUrl];
         for (const node of slot.nodes) node.remove();
         const art = el('g', { id: slot.artId });
         art.append(el('image', {
@@ -1480,6 +1608,7 @@ export class Renderer {
         this.#gradients.append(art);
         slot.nodes = [art];
         slot.animPatterns = [];
+        slot.canBleed = false;
         this.#cssRevision++;
         this.#drawn.fill(null);
         this.onPatternUpdate?.(false);
@@ -1487,6 +1616,101 @@ export class Renderer {
     };
     img.onerror = () => { URL.revokeObjectURL(svgBlobUrl); };
     img.src = svgBlobUrl;
+  }
+
+  // Raster-bake complex pure-vector repeating <pattern> tiles (e.g. multi-layer
+  // multi-stop radial gradients or dense conic tiles) once to a Hi-DPI 4x PNG
+  // <image> inside each <pattern>. Preserves infinite 2D tiling (`canBleed = true`,
+  // exact 1:1 true folds) while turning hundreds of gradient evaluations per frame
+  // into a single GPU-cached texture fetch.
+  #bakeComplexPatterns(slot: CssTexSlot, fullSvg: string, bakeId: number): void {
+    if (typeof URL === 'undefined' || typeof Blob === 'undefined' || typeof document === 'undefined') return;
+    const doc = new DOMParser().parseFromString(fullSvg, 'image/svg+xml');
+    const root = doc.documentElement;
+    if (root.querySelector('parsererror')) return;
+
+    const defsEl = [...root.children].find((c) => c.localName === 'defs');
+    if (!defsEl) return;
+
+    const serializer = new XMLSerializer();
+    const sharedDefsParts: string[] = [];
+    const sourcePatterns: Element[] = [];
+    for (const child of [...defsEl.children]) {
+      if (child.localName === 'pattern') sourcePatterns.push(child);
+      else sharedDefsParts.push(serializer.serializeToString(child));
+    }
+    if (!sourcePatterns.length) return;
+    const sharedDefsXml = sharedDefsParts.join('\n');
+
+    const liveById = new Map<string, Element>();
+    for (const node of slot.nodes) {
+      if (node.localName === 'pattern') {
+        const id = node.getAttribute('id');
+        if (id) liveById.set(id, node);
+      }
+    }
+
+    for (const pat of sourcePatterns) {
+      const id = pat.getAttribute('id');
+      if (!id || pat.querySelector('image, foreignObject')) continue;
+      const livePat = liveById.get(id);
+      if (!livePat) continue;
+      const w = parseFloat(pat.getAttribute('width') ?? '0');
+      const h = parseFloat(pat.getAttribute('height') ?? '0');
+      if (!(w > 0 && h > 0)) continue;
+
+      const maxDim = Math.max(w, h, 1);
+      const targetMax = clamp(Math.round(maxDim * 4), 256, 768);
+      const cw = Math.max(1, Math.round((w / maxDim) * targetMax));
+      const ch = Math.max(1, Math.round((h / maxDim) * targetMax));
+      const innerXml = [...pat.children].map((chNode) => serializer.serializeToString(chNode)).join('\n');
+      const tileSvg = [
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${cw}" height="${ch}" viewBox="0 0 ${w} ${h}">`,
+        sharedDefsXml ? `<defs>${sharedDefsXml}</defs>` : '',
+        innerXml,
+        '</svg>',
+      ].join('\n');
+
+      const svgBlobUrl = URL.createObjectURL(new Blob([tileSvg], { type: 'image/svg+xml;charset=utf-8' }));
+      const img = new Image();
+      img.onload = () => {
+        URL.revokeObjectURL(svgBlobUrl);
+        if (bakeId !== slot.bakeId || !this.#isSlotActive(slot)) return;
+        const canvas = document.createElement('canvas');
+        canvas.width = cw;
+        canvas.height = ch;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.drawImage(img, 0, 0, cw, ch);
+        canvas.toBlob((blob) => {
+          if (!blob || bakeId !== slot.bakeId || !this.#isSlotActive(slot)) return;
+          const pngUrl = URL.createObjectURL(blob);
+          // Pre-decode the PNG into browser memory cache before swapping the live
+          // <pattern> children so there is zero blank flash on swap.
+          const pre = new Image();
+          pre.onload = () => {
+            if (bakeId !== slot.bakeId || !this.#isSlotActive(slot)) {
+              URL.revokeObjectURL(pngUrl);
+              return;
+            }
+            slot.bakedUrls.push(pngUrl);
+            livePat.replaceChildren(el('image', {
+              href: pngUrl,
+              width: w,
+              height: h,
+              preserveAspectRatio: 'none',
+            }));
+            this.#cssRevision++;
+            this.#drawn.fill(null);
+            this.onPatternUpdate?.(false);
+          };
+          pre.onerror = () => { URL.revokeObjectURL(pngUrl); };
+          pre.src = pngUrl;
+        }, 'image/png');
+      };
+      img.onerror = () => { URL.revokeObjectURL(svgBlobUrl); };
+      img.src = svgBlobUrl;
+    }
   }
 
   #compileCssSlot(slot: CssTexSlot, cssText: string, force = false): void {
@@ -1544,7 +1768,7 @@ export class Renderer {
       }).svg
       : result.svg;
 
-    const mounted = this.#mountSvgMarkup(slot, immediateSvg, useDirectClone);
+    const mounted = this.#mountSvgMarkup(slot, immediateSvg, useDirectClone, result);
     if (!mounted) {
       this.#destroySlotTextures(slot.kind);
       return;
@@ -1552,6 +1776,7 @@ export class Renderer {
     slot.nodes = mounted.imported;
     slot.animPatterns = mounted.animPatterns;
     slot.useDirectClone = useDirectClone;
+    slot.canBleed = mounted.canBleed;
     slot.artNode = mounted.artNode;
     slot.hasAnimatedImage = result.imageUrls.some(isAnimatedImageUrl);
     slot.active = mounted.imported.length > 0 || mounted.artNode !== null;
@@ -1562,8 +1787,29 @@ export class Renderer {
     this.#cssRevision++;
     this.#drawn.fill(null);
 
-    if (heavyVector) {
-      this.#bakeHeavySvg(slot, result.svg, slot.bakeId);
+    if (!useDirectClone && !hasForeignObject && result.imageUrls.length === 0) {
+      let vectorPatterns = 0;
+      let patternShapes = 0;
+      let radialCount = 0;
+      let stopCount = 0;
+      for (const node of slot.nodes) {
+        if (node.localName === 'pattern' && !node.querySelector('image, foreignObject')) {
+          vectorPatterns++;
+          patternShapes += node.querySelectorAll('rect, polygon, path, circle, ellipse').length;
+        } else if (node.localName === 'radialGradient') {
+          radialCount++;
+          stopCount += node.querySelectorAll('stop').length;
+        } else if (node.localName === 'linearGradient') {
+          stopCount += node.querySelectorAll('stop').length;
+        }
+      }
+      const complexPattern = vectorPatterns > 0
+        && (heavyVector || (radialCount >= 1 && stopCount >= 10) || stopCount >= 20 || patternShapes >= 5);
+      if (complexPattern) {
+        this.#bakeComplexPatterns(slot, result.svg, slot.bakeId);
+      } else if (heavyVector) {
+        this.#bakeHeavySvg(slot, result.svg, slot.bakeId);
+      }
     }
 
     // Probe any referenced url(...) images for their intrinsic pixel dimensions.
@@ -1867,52 +2113,141 @@ export class Renderer {
     };
   }
 
-  #createTileTexRim(node: TileNode, slot: CssTexSlot | null, mode: TileTexMode): StickerTexRim {
-    const clipId = `st-rclip-${node.pieceIndex}-${node.faceIndex}`;
-    const frontClip = el('clipPath', { id: clipId });
-    const frontPath = el('path', { 'clip-rule': 'evenodd' });
-    frontClip.append(frontPath);
-    this.#gradients.append(frontClip);
+  #ensureTileEdges(node: TileNode, tile: Tile, normal: Vec3): TileEdgeGeom {
+    if (node.edges) return node.edges;
+    const { top, base, sharp } = tile;
+    const n = Math.min(top.length, base.length);
+    let height = 0;
+    if (n > 0) {
+      height = Math.hypot(top[0][0] - base[0][0], top[0][1] - base[0][1], top[0][2] - base[0][2]);
+    }
+    const nx = normal[0], ny = normal[1], nz = normal[2];
 
-    const frontGroup = el('g', { class: 'sticker-tex-rim', 'clip-path': `url(#${clipId})` });
-    const frontContent = el('g');
-    frontContent.append(this.#createTexArtEl(node, slot, mode));
-    frontGroup.append(frontContent);
-    node.top.before(frontGroup);
-    return {
-      frontGroup,
-      frontContent,
-      frontClip,
-      frontPath,
-      frontShown: true,
-      frontFilter: '',
-      underGroup: null,
-      underContent: null,
-      underClip: null,
-      underPoly: null,
-      underShown: false,
-      underFilter: '',
+    // Precompute unit outward normals for each unrounded straight side so rounded
+    // corner arc segments can be merged into their adjacent straight-side walls
+    // (~4x fewer clipped SVG sidewalls per sticker while keeping exact curves).
+    const sharpOx: number[] = [];
+    const sharpOy: number[] = [];
+    const sharpOz: number[] = [];
+    if (sharp && sharp.length >= 3) {
+      const sn = sharp.length;
+      for (let s = 0; s < sn; s++) {
+        const a = sharp[s], b = sharp[(s + 1) % sn];
+        const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+        const sl = Math.hypot(dx, dy, dz);
+        if (sl < 1e-6) continue;
+        const tx = dx / sl, ty = dy / sl, tz = dz / sl;
+        const cx = ty * nz - tz * ny;
+        const cy = tz * nx - tx * nz;
+        const cz = tx * ny - ty * nx;
+        const cl = Math.hypot(cx, cy, cz);
+        if (cl < 1e-6) continue;
+        sharpOx.push(cx / cl);
+        sharpOy.push(cy / cl);
+        sharpOz.push(cz / cl);
+      }
+    }
+
+    const idx0: number[] = [];
+    const idx1: number[] = [];
+    const lens: number[] = [];
+    const sides: number[] = [];
+    const oxs: number[] = [], oys: number[] = [], ozs: number[] = [];
+    const mxs: number[] = [], mys: number[] = [], mzs: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      const a = top[i], b = top[j], bb = base[j];
+      const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+      const l = Math.hypot(dx, dy, dz);
+      if (l < 1e-6) continue;
+      const tx = dx / l, ty = dy / l, tz = dz / l;
+      // Outward in-plane normal: normalize(t × normal) for CCW perimeter wound around +normal.
+      const cx = ty * nz - tz * ny;
+      const cy = tz * nx - tx * nz;
+      const cz = tx * ny - ty * nx;
+      const cl = Math.hypot(cx, cy, cz);
+      if (cl < 1e-6) continue;
+      const ox = cx / cl, oy = cy / cl, oz = cz / cl;
+      let bestSide = idx0.length;
+      if (sharpOx.length > 0) {
+        let bestDot = -2;
+        for (let s = 0; s < sharpOx.length; s++) {
+          const d = ox * sharpOx[s] + oy * sharpOy[s] + oz * sharpOz[s];
+          if (d > bestDot) {
+            bestDot = d;
+            bestSide = s;
+          }
+        }
+      }
+      idx0.push(i);
+      idx1.push(j);
+      lens.push(l);
+      sides.push(bestSide);
+      oxs.push(ox); oys.push(oy); ozs.push(oz);
+      mxs.push((a[0] + bb[0]) * 0.5);
+      mys.push((a[1] + bb[1]) * 0.5);
+      mzs.push((a[2] + bb[2]) * 0.5);
+    }
+    const edges: TileEdgeGeom = {
+      height,
+      count: idx0.length,
+      i0: Int32Array.from(idx0),
+      i1: Int32Array.from(idx1),
+      len: Float64Array.from(lens),
+      sideOf: Int32Array.from(sides),
+      ox: Float64Array.from(oxs),
+      oy: Float64Array.from(oys),
+      oz: Float64Array.from(ozs),
+      mx: Float64Array.from(mxs),
+      my: Float64Array.from(mys),
+      mz: Float64Array.from(mzs),
     };
+    node.edges = edges;
+    return edges;
   }
 
-  #ensureTileTexUnderRim(rim: StickerTexRim, node: TileNode, slot: CssTexSlot | null, mode: TileTexMode): void {
-    if (rim.underGroup) return;
-    const clipId = `st-uclip-${node.pieceIndex}-${node.faceIndex}`;
-    const underClip = el('clipPath', { id: clipId });
-    const underPoly = el('polygon');
-    underClip.append(underPoly);
-    this.#gradients.append(underClip);
+  #createTileTexRim(node: TileNode): StickerTexRim {
+    const group = el('g', { class: 'sticker-tex-rim' });
+    node.side.after(group);
+    return { group, walls: [], shown: true, layer: 'front' };
+  }
 
-    const underGroup = el('g', { class: 'sticker-tex-rim', 'clip-path': `url(#${clipId})` });
-    const underContent = el('g');
-    underContent.append(this.#createTexArtEl(node, slot, mode));
-    underGroup.append(underContent);
-    node.under.after(underGroup);
-    rim.underGroup = underGroup;
-    rim.underContent = underContent;
-    rim.underClip = underClip;
-    rim.underPoly = underPoly;
-    rim.underShown = true;
+  #ensureFoldedWall(
+    rim: StickerTexRim,
+    index: number,
+    node: TileNode,
+    slot: CssTexSlot | null,
+    mode: TileTexMode,
+  ): FoldedWallNode {
+    const existing = rim.walls[index];
+    if (existing) return existing;
+    const prefix = mode === 'inset' || slot?.kind === 'sticker' ? 'st' : 'pl';
+    const clipId = `${prefix}-fw-${node.pieceIndex}-${node.faceIndex}-${index}`;
+    const clip = el('clipPath', { id: clipId });
+    const clipPoly = el('polygon');
+    clip.append(clipPoly);
+    this.#gradients.append(clip);
+
+    const group = el('g', { 'clip-path': `url(#${clipId})` });
+    const content = el('g');
+    content.append(this.#createTexArtEl(node, slot, mode));
+    const shade = el('polygon', { fill: '#000', 'fill-opacity': '0' });
+    group.append(content, shade);
+    rim.group.append(group);
+
+    const wall: FoldedWallNode = {
+      group,
+      content,
+      shade,
+      clip,
+      clipPoly,
+      shown: true,
+      shadeFill: '#000',
+      shadeOp: '0',
+      filter: '',
+    };
+    rim.walls[index] = wall;
+    return wall;
   }
 
   // The finish is also written on the <svg>, for the stylesheet to key off.
@@ -1930,6 +2265,8 @@ export class Renderer {
     const metallicChanged = merged.metallic !== this.#custom.metallic;
     const paintChanged = merged.stickers !== this.#custom.stickers
       || merged.plastic !== this.#custom.plastic
+      || merged.stickerEdge !== this.#custom.stickerEdge
+      || merged.plasticEdge !== this.#custom.plasticEdge
       || metallicChanged;
     this.#custom = merged;
     this.#customKey = key;
@@ -1941,12 +2278,47 @@ export class Renderer {
     }
   }
 
+  get viewHeight(): number { return this.#viewH; }
+
   resize(): void {
     const { width, height } = this.#svg.getBoundingClientRect();
     if (!width || !height) return;
-    this.#svg.setAttribute('viewBox', `${-width / 2} ${-height / 2} ${width} ${height}`);
+    this.#viewW = width;
+    this.#viewH = height;
     this.#size = Math.min(width * 1.25, height * 1.05);
+    this.#applyViewBox();
     this.#setFocal();
+  }
+
+  // Exact perspective half-height (px) of the puzzle's bounding sphere at zoom=1, fitScale=1.
+  baseReachPx(explode = 0): number {
+    if (!this.#size) return 0;
+    const r = Math.min(CAMERA - 2, this.#maxRadius + 0.14 + explode * 1.45);
+    const baseFocal = this.#size * 1.52;
+    return (r * baseFocal) / Math.sqrt(CAMERA * CAMERA - r * r);
+  }
+
+  // Shift SVG viewBox vertically and scale focal length to keep the cube unobstructed.
+  // Returns true when focal length changed (requiring a re-projection).
+  setFraming(offsetY: number, fitScale: number): boolean {
+    const nextY = Math.abs(offsetY) < 0.05 ? 0 : offsetY;
+    const nextScale = clamp(Math.abs(fitScale - 1) < 0.0005 ? 1 : fitScale, 0.25, 1);
+    const yChanged = Math.abs(nextY - this.offsetY) > 1e-4;
+    const scaleChanged = Math.abs(nextScale - this.fitScale) > 1e-5;
+    if (!yChanged && !scaleChanged) return false;
+    this.offsetY = nextY;
+    this.fitScale = nextScale;
+    if (yChanged) this.#applyViewBox();
+    if (scaleChanged) this.#setFocal();
+    return scaleChanged;
+  }
+
+  #applyViewBox(): void {
+    if (!this.#viewW || !this.#viewH) return;
+    this.#svg.setAttribute(
+      'viewBox',
+      `${-this.#viewW / 2} ${-this.#viewH / 2 - this.offsetY} ${this.#viewW} ${this.#viewH}`,
+    );
   }
 
   setZoom(zoom: number): void {
@@ -1955,7 +2327,7 @@ export class Renderer {
   }
 
   #setFocal(): void {
-    this.focal = this.#size * 1.52 * this.zoom;
+    this.focal = this.#size * 1.52 * this.zoom * this.fitScale;
   }
 
   // View space (x right, y up, z towards the eye) → screen, relative to centre.
@@ -2194,12 +2566,13 @@ export class Renderer {
     if (node.plate && face.plate) {
       const pRot = face.shell >= 0 ? (this.#custom.plasticFaceRot?.[face.shell] ?? 0) : 0;
       this.#drawTile(
-        node.plate, face.plate, face.shell < 0, facing, lit, theme.plastic, world, shift,
+        node.plate, face.plate, face.normal, face.shell < 0, facing, lit, theme.plastic, world, shift,
         this.#hasActivePlasticCss ? this.#plasticSlot : null,
         Boolean(this.#custom.plasticAlign),
         pRot,
         false,
         false,
+        this.#theme === 'custom' ? (this.#custom.plasticEdge ?? null) : null,
       );
     }
     const stickerInsetContour = this.#hasActiveStickerInsetContour;
@@ -2207,12 +2580,13 @@ export class Renderer {
     const sRot = face.shell >= 0 ? (this.#custom.stickerFaceRot?.[face.shell] ?? 0) : 0;
     return !!node.sticker && !!face.sticker
       && this.#drawTile(
-        node.sticker, face.sticker, false, facing, lit, theme.stickers, world, shift,
+        node.sticker, face.sticker, face.normal, false, facing, lit, theme.stickers, world, shift,
         this.#hasActiveStickerCss ? this.#stickerSlot : null,
         Boolean(this.#custom.stickerAlign),
         sRot,
         stickerInsetContour,
         stickerInsetLocal,
+        this.#theme === 'custom' ? (this.#custom.stickerEdge ?? null) : null,
       ) === 'front';
   }
 
@@ -2264,9 +2638,9 @@ export class Renderer {
   // shows of its edge; just past edge-on, the edge still peeks over the
   // piece. A `flat` tile has no height, so it is only ever its top.
   #drawTile(
-    node: TileNode, tile: Tile, flat: boolean, facing: number, lit: number, shades: { top: Shade; edge: Shade },
+    node: TileNode, tile: Tile, faceNormal: Vec3, flat: boolean, facing: number, lit: number, shades: { top: Shade; edge: Shade },
     world: Mat3, shift: Vec3, texSlot: CssTexSlot | null, aligned: boolean, faceRot: number,
-    insetContour: boolean, insetLocal: boolean,
+    insetContour: boolean, insetLocal: boolean, edge: SurfaceEdge,
   ): TileMode {
     const mode: TileMode = facing > 1e-6 ? 'front' : !flat && facing > -RIM_LIMIT ? 'back' : 'hidden';
     const wantTexMode: TileTexMode | null = insetContour && node.insetFrame && node.insetArt
@@ -2276,23 +2650,25 @@ export class Renderer {
         : null;
     const transparentSlot = wantTexMode === 'slot' && texSlot?.kind === 'sticker' && !texSlot.result?.opaque;
     const transparentTex = (wantTexMode === 'inset' && Boolean(node.insetArt?.hasTransparency)) || transparentSlot;
-    if (mode !== node.mode) {
-      node.mode = mode;
-      node.top.style.display = mode === 'front' ? '' : 'none';
-      node.side.style.display = mode === 'front' && !flat && !transparentTex ? '' : 'none';
-      node.under.style.display = mode === 'back' && !transparentTex ? '' : 'none';
-    } else if (mode === 'front' && !flat) {
-      show(node.side, !transparentTex);
-    } else if (mode === 'back') {
-      show(node.under, !transparentTex);
-    }
+    const isCustomEdgeColor = edge !== null && edge !== 'folded';
+    const wantTexRim = !isCustomEdgeColor && wantTexMode !== null && (edge === 'folded' || transparentTex);
     const frame = wantTexMode === 'inset'
       ? node.insetFrame
       : insetLocal && node.localFrame
         ? node.localFrame
         : this.#tileFrame(node, aligned, faceRot);
     const useTex = mode === 'front' && !flat && frame !== null && wantTexMode !== null;
-    const useTexRim = (mode === 'front' || mode === 'back') && !flat && frame !== null && transparentTex;
+    const useTexRim = (mode === 'front' || mode === 'back') && !flat && frame !== null && wantTexRim;
+    if (mode !== node.mode) {
+      node.mode = mode;
+      node.top.style.display = mode === 'front' ? '' : 'none';
+      node.side.style.display = mode === 'front' && !flat && !useTexRim ? '' : 'none';
+      node.under.style.display = mode === 'back' && !useTexRim ? '' : 'none';
+    } else if (mode === 'front' && !flat) {
+      show(node.side, !useTexRim);
+    } else if (mode === 'back') {
+      show(node.under, !useTexRim);
+    }
     if (!useTex && node.tex?.shown) {
       node.tex.shown = false;
       show(node.tex.group, false);
@@ -2336,6 +2712,38 @@ export class Renderer {
       spots[j + 1] = -(m3 * v[0] + m4 * v[1] + m5 * v[2] + sy) * s;
       if (mode === 'front') this.#point(spots[j], spots[j + 1]);
     }
+    // Repeating patterns bleed seamlessly past [0..240] at exact 1:1 scale;
+    // non-repeating images, SVGs, single gradients, and per-sticker insets
+    // enlarge slightly around their center so real outer image pixels wrap
+    // cleanly over every 90° folded sidewall without gaps.
+    const tileEdges = useTexRim ? this.#ensureTileEdges(node, tile, faceNormal) : null;
+    const trueFold = useTexRim && edge === 'folded';
+    let foldScale = 1;
+    let foldCenterU = STICKER_TEX_SIZE * 0.5;
+    let foldCenterV = STICKER_TEX_SIZE * 0.5;
+    if (trueFold && frame && tileEdges) {
+      if (wantTexMode === 'inset' && node.insetGeom) {
+        foldCenterU = 0;
+        foldCenterV = 0;
+        let minDist = Infinity;
+        for (const e of node.insetGeom.edges) {
+          const d = -e.k;
+          if (d < minDist) minDist = d;
+        }
+        const safeDist = Number.isFinite(minDist) && minDist > 0.025 ? minDist : Math.max(node.insetGeom.maxInset, 0.03);
+        foldScale = 1 + (tileEdges.height + 0.005) / safeDist;
+      } else if (wantTexMode === 'slot' && texSlot && !texSlot.canBleed) {
+        const halfTex = STICKER_TEX_SIZE * 0.5;
+        const foldPx = tileEdges.height * frame.pxPerCubie;
+        const marginPx = insetLocal
+          ? foldPx + 1.5
+          : texSlot.kind === 'plastic'
+            ? foldPx * 2 + 2.5
+            : foldPx + 2.5;
+        foldScale = (halfTex + marginPx) / halfTex;
+      }
+    }
+
     let uvA = 0, uvB = 0, uvC = 0, uvD = 0, uvE = 0, uvF = 0;
     if (tex && frame && (useTex || useTexRim)) {
       const { origin, across, down, u0, v0, pxPerCubie } = frame;
@@ -2356,17 +2764,34 @@ export class Renderer {
       const dpx = (m0 * dx3 + m1 * dy3 + m2 * dz3 + sx) * ds;
       const dpy = -(m3 * dx3 + m4 * dy3 + m5 * dz3 + sy) * ds;
 
-      uvA = (apx - opx) / pxPerStep;
-      uvB = (apy - opy) / pxPerStep;
-      uvC = (dpx - opx) / pxPerStep;
-      uvD = (dpy - opy) / pxPerStep;
-      uvE = opx - u0 * uvA - v0 * uvC;
-      uvF = opy - u0 * uvB - v0 * uvD;
+      const rawA = (apx - opx) / pxPerStep;
+      const rawB = (apy - opy) / pxPerStep;
+      const rawC = (dpx - opx) / pxPerStep;
+      const rawD = (dpy - opy) / pxPerStep;
+      const rawE = opx - u0 * rawA - v0 * rawC;
+      const rawF = opy - u0 * rawB - v0 * rawD;
+
+      if (foldScale !== 1) {
+        const oneMinusS = 1 - foldScale;
+        uvA = rawA * foldScale;
+        uvB = rawB * foldScale;
+        uvC = rawC * foldScale;
+        uvD = rawD * foldScale;
+        uvE = rawE + (rawA * foldCenterU + rawC * foldCenterV) * oneMinusS;
+        uvF = rawF + (rawB * foldCenterU + rawD * foldCenterV) * oneMinusS;
+      } else {
+        uvA = rawA;
+        uvB = rawB;
+        uvC = rawC;
+        uvD = rawD;
+        uvE = rawE;
+        uvF = rawF;
+      }
     }
     if (mode === 'front') {
-      // Transparent sticker patterns/gradients and hollow per-sticker insets let the
-      // cube body show cleanly underneath while keeping `transparent` fill for hit-testing.
-      const fill = transparentTex ? 'transparent' : shades.top(lit);
+      // Transparent sticker patterns/gradients and folded textured rims let the
+      // top pattern sit cleanly with zero solid-color bleed while keeping hit-testing.
+      const fill = (transparentTex || (useTex && useTexRim)) ? 'transparent' : shades.top(lit);
       if (fill !== node.fill) {
         node.fill = fill;
         node.top.setAttribute('fill', fill);
@@ -2430,62 +2855,327 @@ export class Renderer {
       spots[j + 1] = -(m3 * v[0] + m4 * v[1] + m5 * v[2] + sy) * s;
     }
 
-    if (transparentTex) {
-      if (useTexRim && tex && wantTexMode) {
-        const rimObj = tex.rim ??= this.#createTileTexRim(node, texSlot, wantTexMode);
-        // Shift texture to the base plane so the raised sidewall samples the
-        // sticker's exact perimeter UV (even on steeply grazing edges).
-        let dx = 0, dy = 0;
-        const n = Math.min(top.length, base.length);
-        for (let i = 0; i < n; i++) {
-          dx += spots[(top.length + i) * 2] - spots[i * 2];
-          dy += spots[(top.length + i) * 2 + 1] - spots[i * 2 + 1];
+    if (useTexRim) {
+      if (tex && wantTexMode && frame && tileEdges && tileEdges.height > 1e-6) {
+        const rimObj = tex.rim ??= this.#createTileTexRim(node);
+        const targetLayer = mode === 'front' ? 'front' : 'back';
+        if (rimObj.layer !== targetLayer) {
+          rimObj.layer = targetLayer;
+          if (targetLayer === 'front') node.side.after(rimObj.group);
+          else node.under.after(rimObj.group);
         }
-        if (n > 0) { dx /= n; dy /= n; }
-        const rimTransform = `matrix(${uvA.toFixed(4)} ${uvB.toFixed(4)} ${uvC.toFixed(4)} ${uvD.toFixed(4)} ${(uvE + dx).toFixed(2)} ${(uvF + dy).toFixed(2)})`;
+        if (!rimObj.shown) {
+          rimObj.shown = true;
+          show(rimObj.group, true);
+        }
 
-        let topB = 1;
-        if (lit < 0.72) topB = 1 - ((0.72 - lit) / 0.72) * 0.34;
-        else if (lit > 0.78) topB = 1 + ((lit - 0.78) / 0.22) * 0.12;
-        const edgeSampleHex = wantTexMode === 'inset'
-          ? this.#stickerInsetSpec?.stops[0]?.color ?? null
-          : texSlot?.result?.representativeColor ?? null;
-        const darkEdge = edgeSampleHex ? hexToOklch(edgeSampleHex).l < 0.38 : false;
-        const rimFilter = darkEdge
-          ? `contrast(0.76) brightness(${(topB * 1.18).toFixed(3)})`
-          : `brightness(${(topB * 0.66).toFixed(3)})`;
+        const c = tileEdges.count;
+        const vis = this.#wallVis;
+        const {
+          i0: ei0, i1: ei1, len: elen, sideOf,
+          ox: eoxArr, oy: eoyArr, oz: eozArr,
+          mx: emxArr, my: emyArr, mz: emzArr,
+        } = tileEdges;
+        const topLen = top.length;
+        let anyVis = false;
+        for (let k = 0; k < c; k++) {
+          const lox = eoxArr[k], loy = eoyArr[k], loz = eozArr[k];
+          const wox = m0 * lox + m1 * loy + m2 * loz;
+          const woy = m3 * lox + m4 * loy + m5 * loz;
+          const woz = m6 * lox + m7 * loy + m8 * loz;
+          const lmx = emxArr[k], lmy = emyArr[k], lmz = emzArr[k];
+          const vx = m0 * lmx + m1 * lmy + m2 * lmz + sx;
+          const vy = m3 * lmx + m4 * lmy + m5 * lmz + sy;
+          const vz = m6 * lmx + m7 * lmy + m8 * lmz + sz;
+          const v = (wox * -vx + woy * -vy + woz * (CAMERA - vz)) > 1e-5 ? 1 : 0;
+          vis[k] = v;
+          if (v) anyVis = true;
+        }
 
-        if (mode === 'front') {
-          if (rimObj.underShown && rimObj.underGroup) {
-            rimObj.underShown = false;
-            show(rimObj.underGroup, false);
+        // Partition front-facing micro-edges into contiguous straight-side groups
+        // (merging rounded-corner arcs into their adjacent straight sides: ~2–3
+        // clipped walls per visible tile instead of 9–12, with exact smooth curves).
+        const grpStart = this.#grpStart;
+        const grpCount = this.#grpCount;
+        const grpAnchor = this.#grpAnchor;
+        let numGroups = 0;
+        if (anyVis && c > 0) {
+          let runStart = -1;
+          for (let k = 0; k < c; k++) {
+            if (vis[k] && !vis[(k + c - 1) % c]) {
+              runStart = k;
+              break;
+            }
           }
-          if (!rimObj.frontShown) {
-            rimObj.frontShown = true;
-            show(rimObj.frontGroup, true);
+          if (runStart < 0) {
+            runStart = 0;
+            for (let k = 0; k < c; k++) {
+              if (sideOf[k] !== sideOf[(k + c - 1) % c]) {
+                runStart = k;
+                break;
+              }
+            }
           }
-          rimObj.frontContent.setAttribute('transform', rimTransform);
-          if (rimFilter !== rimObj.frontFilter) {
-            rimObj.frontFilter = rimFilter;
-            rimObj.frontGroup.style.filter = rimFilter;
+          let step = 0;
+          while (step < c && numGroups < 32) {
+            const k0 = (runStart + step) % c;
+            if (!vis[k0]) {
+              step++;
+              continue;
+            }
+            const side = sideOf[k0];
+            let cnt = 1;
+            let bestK = k0;
+            let bestLen = elen[k0];
+            let prevK = k0;
+            while (step + cnt < c) {
+              const kn = (runStart + step + cnt) % c;
+              if (!vis[kn] || sideOf[kn] !== side || ei1[prevK] !== ei0[kn]) break;
+              if (elen[kn] > bestLen) {
+                bestLen = elen[kn];
+                bestK = kn;
+              }
+              prevK = kn;
+              cnt++;
+            }
+            grpStart[numGroups] = k0;
+            grpCount[numGroups] = cnt;
+            grpAnchor[numGroups] = bestK;
+            numGroups++;
+            step += cnt;
           }
-          rimObj.frontPath.setAttribute('d', this.#hullCutoutPath(node, top.length, top.length + base.length));
-        } else {
-          if (rimObj.frontShown) {
-            rimObj.frontShown = false;
-            show(rimObj.frontGroup, false);
+        }
+
+        const { origin, across, down, u0, v0, pxPerCubie } = frame;
+        const invScale = 1 / foldScale;
+        const uvDet = uvA * uvD - uvB * uvC;
+        // Lock the wall crease onto M_top⁻¹(tx, ty) whenever the top face is clearly
+        // visible so perspective foreshortening never causes even a 0.1px seam drift.
+        const useCreaseSnap = mode === 'front' && facing > 0.05 && Math.abs(uvDet) > 1e-4;
+        const invUvDet = useCreaseSnap ? 1 / uvDet : 0;
+        // True fold unfolds 90° outward (+height along outward normal); non-folded
+        // transparent Auto rims extrude the exact perimeter edge color straight down.
+        const unfoldStep = trueFold ? tileEdges.height : -Math.min(tileEdges.height * 0.15, 0.003);
+        const foldFactor = unfoldStep * pxPerCubie * invScale;
+        const ux = across[0], uy = across[1], uz = across[2];
+        const dxAxis = down[0], dyAxis = down[1], dzAxis = down[2];
+        const orx = origin[0], ory = origin[1], orz = origin[2];
+
+        let wallIdx = 0;
+        for (let g = 0; g < numGroups; g++) {
+          const gStart = grpStart[g];
+          const gCount = grpCount[g];
+          const anchor = grpAnchor[g];
+          const lastEdge = (gStart + gCount - 1) % c;
+
+          let aIdx = ei0[anchor];
+          let bIdx = ei1[anchor];
+          let tx0 = spots[aIdx * 2];
+          let ty0 = spots[aIdx * 2 + 1];
+          let tx1 = spots[bIdx * 2];
+          let ty1 = spots[bIdx * 2 + 1];
+          let bx0 = spots[(topLen + aIdx) * 2];
+          let by0 = spots[(topLen + aIdx) * 2 + 1];
+          let bx1 = spots[(topLen + bIdx) * 2];
+          let by1 = spots[(topLen + bIdx) * 2 + 1];
+          let etx = tx1 - tx0;
+          let ety = ty1 - ty0;
+          let eox = ((bx0 - tx0) + (bx1 - tx1)) * 0.5;
+          let eoy = ((by0 - ty0) + (by1 - ty1)) * 0.5;
+
+          if (Math.abs(etx * eoy - ety * eox) < 0.02 && gCount > 1) {
+            aIdx = ei0[gStart];
+            bIdx = ei1[lastEdge];
+            tx0 = spots[aIdx * 2];
+            ty0 = spots[aIdx * 2 + 1];
+            tx1 = spots[bIdx * 2];
+            ty1 = spots[bIdx * 2 + 1];
+            bx0 = spots[(topLen + aIdx) * 2];
+            by0 = spots[(topLen + aIdx) * 2 + 1];
+            bx1 = spots[(topLen + bIdx) * 2];
+            by1 = spots[(topLen + bIdx) * 2 + 1];
+            etx = tx1 - tx0;
+            ety = ty1 - ty0;
+            eox = ((bx0 - tx0) + (bx1 - tx1)) * 0.5;
+            eoy = ((by0 - ty0) + (by1 - ty1)) * 0.5;
           }
-          this.#ensureTileTexUnderRim(rimObj, node, texSlot, wantTexMode);
-          if (!rimObj.underShown && rimObj.underGroup) {
-            rimObj.underShown = true;
-            show(rimObj.underGroup, true);
+          if (Math.abs(etx * eoy - ety * eox) < 0.02) continue;
+
+          const lox = eoxArr[anchor], loy = eoyArr[anchor], loz = eozArr[anchor];
+          const duO = (lox * ux + loy * uy + loz * uz) * foldFactor;
+          const dvO = (lox * dxAxis + loy * dyAxis + loz * dzAxis) * foldFactor;
+
+          let u0c: number, v0c: number, u1c: number, v1c: number;
+          if (useCreaseSnap) {
+            const rx0 = tx0 - uvE, ry0 = ty0 - uvF;
+            u0c = (uvD * rx0 - uvC * ry0) * invUvDet;
+            v0c = (-uvB * rx0 + uvA * ry0) * invUvDet;
+            const rx1 = tx1 - uvE, ry1 = ty1 - uvF;
+            u1c = (uvD * rx1 - uvC * ry1) * invUvDet;
+            v1c = (-uvB * rx1 + uvA * ry1) * invUvDet;
+          } else {
+            const p0 = top[aIdx], p1 = top[bIdx];
+            const d0x = p0[0] - orx, d0y = p0[1] - ory, d0z = p0[2] - orz;
+            const uG0 = u0 + (d0x * ux + d0y * uy + d0z * uz) * pxPerCubie;
+            const vG0 = v0 + (d0x * dxAxis + d0y * dyAxis + d0z * dzAxis) * pxPerCubie;
+            u0c = foldCenterU + (uG0 - foldCenterU) * invScale;
+            v0c = foldCenterV + (vG0 - foldCenterV) * invScale;
+            const d1x = p1[0] - orx, d1y = p1[1] - ory, d1z = p1[2] - orz;
+            const uG1 = u0 + (d1x * ux + d1y * uy + d1z * uz) * pxPerCubie;
+            const vG1 = v0 + (d1x * dxAxis + d1y * dyAxis + d1z * dzAxis) * pxPerCubie;
+            u1c = foldCenterU + (uG1 - foldCenterU) * invScale;
+            v1c = foldCenterV + (vG1 - foldCenterV) * invScale;
           }
-          rimObj.underContent!.setAttribute('transform', rimTransform);
-          if (rimFilter !== rimObj.underFilter) {
-            rimObj.underFilter = rimFilter;
-            rimObj.underGroup!.style.filter = rimFilter;
+
+          let duT = u1c - u0c;
+          let dvT = v1c - v0c;
+          let detW = duT * dvO - dvT * duO;
+          if (Math.abs(detW) < 1e-6) {
+            const p0 = top[aIdx], p1 = top[bIdx];
+            const d0x = p0[0] - orx, d0y = p0[1] - ory, d0z = p0[2] - orz;
+            const uG0 = u0 + (d0x * ux + d0y * uy + d0z * uz) * pxPerCubie;
+            const vG0 = v0 + (d0x * dxAxis + d0y * dyAxis + d0z * dzAxis) * pxPerCubie;
+            u0c = foldCenterU + (uG0 - foldCenterU) * invScale;
+            v0c = foldCenterV + (vG0 - foldCenterV) * invScale;
+            const d1x = p1[0] - orx, d1y = p1[1] - ory, d1z = p1[2] - orz;
+            const uG1 = u0 + (d1x * ux + d1y * uy + d1z * uz) * pxPerCubie;
+            const vG1 = v0 + (d1x * dxAxis + d1y * dyAxis + d1z * dzAxis) * pxPerCubie;
+            u1c = foldCenterU + (uG1 - foldCenterU) * invScale;
+            v1c = foldCenterV + (vG1 - foldCenterV) * invScale;
+            duT = u1c - u0c;
+            dvT = v1c - v0c;
+            detW = duT * dvO - dvT * duO;
+            if (Math.abs(detW) < 1e-6) continue;
           }
-          this.#hull(rimObj.underPoly!, node, top.length + base.length);
+
+          const invDetW = 1 / detW;
+          const wa = (etx * dvO - eox * dvT) * invDetW;
+          const wc = (-etx * duO + eox * duT) * invDetW;
+          const wb = (ety * dvO - eoy * dvT) * invDetW;
+          const wd = (-ety * duO + eoy * duT) * invDetW;
+          const we = tx0 - wa * u0c - wc * v0c;
+          const wf = ty0 - wb * u0c - wd * v0c;
+
+          const wall = this.#ensureFoldedWall(rimObj, wallIdx++, node, texSlot, wantTexMode);
+          if (!wall.shown) {
+            wall.shown = true;
+            show(wall.group, true);
+          }
+          wall.content.setAttribute(
+            'transform',
+            `matrix(${wa.toFixed(4)} ${wb.toFixed(4)} ${wc.toFixed(4)} ${wd.toFixed(4)} ${we.toFixed(2)} ${wf.toFixed(2)})`,
+          );
+
+          // Seal anti-aliasing seams on opaque walls: tuck 0.5px behind the top face
+          // along the crease and 0.45px behind the later-drawn adjacent visible group
+          // along the next group's own screen edge (zero outward corner bulge).
+          let startTuckX = 0, startTuckY = 0;
+          let endTuckX = 0, endTuckY = 0;
+          if (!transparentTex) {
+            const gEndVert = ei1[lastEdge];
+            const gStartVert = ei0[gStart];
+            if (g + 1 < numGroups) {
+              const nextEdge = grpStart[g + 1];
+              if (ei0[nextEdge] === gEndVert) {
+                const nVert = ei1[nextEdge];
+                const ndx = spots[nVert * 2] - spots[gEndVert * 2];
+                const ndy = spots[nVert * 2 + 1] - spots[gEndVert * 2 + 1];
+                const nlen = Math.hypot(ndx, ndy);
+                if (nlen > 1e-3) {
+                  const tuck = Math.min(0.45, nlen * 0.45) / nlen;
+                  endTuckX = ndx * tuck;
+                  endTuckY = ndy * tuck;
+                }
+              }
+            }
+            if (g === 0 && numGroups > 1) {
+              const prevLastEdge = (grpStart[numGroups - 1] + grpCount[numGroups - 1] - 1) % c;
+              if (ei1[prevLastEdge] === gStartVert) {
+                const pVert = ei0[prevLastEdge];
+                const pdx = spots[pVert * 2] - spots[gStartVert * 2];
+                const pdy = spots[pVert * 2 + 1] - spots[gStartVert * 2 + 1];
+                const plen = Math.hypot(pdx, pdy);
+                if (plen > 1e-3) {
+                  const tuck = Math.min(0.45, plen * 0.45) / plen;
+                  startTuckX = pdx * tuck;
+                  startTuckY = pdy * tuck;
+                }
+              }
+            }
+          }
+
+          const vertCount = gCount + 1;
+          const padTop = !transparentTex && mode === 'front';
+          this.#outline(wall.clipPoly, vertCount * 2, transparentTex ? null : wall.shade);
+          for (let j = 0; j < vertCount; j++) {
+            const vIdx = j < gCount ? ei0[(gStart + j) % c] : ei1[lastEdge];
+            let px = spots[vIdx * 2];
+            let py = spots[vIdx * 2 + 1];
+            if (padTop) {
+              const bvx = spots[(topLen + vIdx) * 2];
+              const bvy = spots[(topLen + vIdx) * 2 + 1];
+              const vh = Math.hypot(px - bvx, py - bvy);
+              if (vh > 1e-3) {
+                const pad = Math.min(0.55, vh * 0.45 + 0.15) / vh;
+                px += (px - bvx) * pad;
+                py += (py - bvy) * pad;
+              }
+            }
+            if (j === 0) { px += startTuckX; py += startTuckY; }
+            else if (j === gCount) { px += endTuckX; py += endTuckY; }
+            this.#point(px, py);
+          }
+          for (let j = gCount; j >= 0; j--) {
+            const vIdx = j < gCount ? ei0[(gStart + j) % c] : ei1[lastEdge];
+            let px = spots[(topLen + vIdx) * 2];
+            let py = spots[(topLen + vIdx) * 2 + 1];
+            if (j === 0) { px += startTuckX; py += startTuckY; }
+            else if (j === gCount) { px += endTuckX; py += endTuckY; }
+            this.#point(px, py);
+          }
+
+          // Real 3D Lambertian directional lighting per sidewall.
+          const wox = m0 * lox + m1 * loy + m2 * loz;
+          const woy = m3 * lox + m4 * loy + m5 * loz;
+          const woz = m6 * lox + m7 * loy + m8 * loz;
+          const wallLit = Math.max(0, wox * LIGHT[0] + woy * LIGHT[1] + woz * LIGHT[2]);
+          const darkAlpha = wallLit < 0.84
+            ? 0.05 + ((0.84 - wallLit) / 0.84) * 0.39
+            : 0.05 * (1 - (wallLit - 0.84) / 0.16);
+
+          if (transparentTex) {
+            const filter = `brightness(${(1 - darkAlpha).toFixed(3)})`;
+            if (filter !== wall.filter) {
+              wall.filter = filter;
+              wall.group.style.filter = filter;
+            }
+            if (wall.shadeOp !== '0') {
+              wall.shadeOp = '0';
+              wall.shade.setAttribute('fill-opacity', '0');
+            }
+          } else {
+            if (wall.filter !== '') {
+              wall.filter = '';
+              wall.group.style.filter = '';
+            }
+            const shadeOp = darkAlpha < 0.005 ? '0' : darkAlpha.toFixed(3);
+            if (wall.shadeFill !== '#000') {
+              wall.shadeFill = '#000';
+              wall.shade.setAttribute('fill', '#000');
+            }
+            if (shadeOp !== wall.shadeOp) {
+              wall.shadeOp = shadeOp;
+              wall.shade.setAttribute('fill-opacity', shadeOp);
+            }
+          }
+        }
+
+        for (let i = wallIdx; i < rimObj.walls.length; i++) {
+          const wall = rimObj.walls[i];
+          if (wall.shown) {
+            wall.shown = false;
+            show(wall.group, false);
+          }
         }
       }
       return mode;
@@ -2506,62 +3196,6 @@ export class Renderer {
     }
     this.#hull(mode === 'front' ? node.side : node.under, node, top.length + base.length);
     return mode;
-  }
-
-  // Convex hull of `count` points in #spots minus a slightly inset `topLen` cutout
-  // (clip-rule="evenodd"), isolating only the raised 3D sidewall around transparent
-  // textured stickers without interior double-blending or opaque-edge AA cracks.
-  #hullCutoutPath(tile: TileNode, topLen: number, count: number): string {
-    const spots = this.#spots, stack = this.#stack;
-    let order = tile.across;
-    if (order?.length !== count) order = tile.across = Int32Array.from({ length: count }, (_, i) => i);
-    for (let i = 1; i < count; i++) {
-      const moving = order[i], x = spots[moving * 2], y = spots[moving * 2 + 1];
-      let at = i;
-      for (; at > 0; at--) {
-        const before = order[at - 1] * 2;
-        if (!(spots[before] > x || (spots[before] === x && spots[before + 1] > y))) break;
-        order[at] = order[at - 1];
-      }
-      order[at] = moving;
-    }
-    let d = '';
-    let first = true;
-    for (let back = 0; back < 2; back++) {
-      let size = 0;
-      for (let k = 0; k < count; k++) {
-        const p = order[back ? count - 1 - k : k] * 2;
-        const px = spots[p], py = spots[p + 1];
-        while (size > 1) {
-          const o = stack[size - 2], a = stack[size - 1];
-          if (!((spots[a] - spots[o]) * (py - spots[o + 1]) - (spots[a + 1] - spots[o + 1]) * (px - spots[o]) <= 0)) break;
-          size--;
-        }
-        stack[size++] = p;
-      }
-      for (let k = 0; k < size - 1; k++) {
-        const p = stack[k];
-        d += (first ? 'M' : 'L') + spots[p].toFixed(1) + ',' + spots[p + 1].toFixed(1);
-        first = false;
-      }
-    }
-    d += 'Z';
-
-    let cx = 0, cy = 0;
-    for (let i = 0; i < topLen * 2; i += 2) {
-      cx += spots[i];
-      cy += spots[i + 1];
-    }
-    cx /= topLen;
-    cy /= topLen;
-    for (let i = 0; i < topLen; i++) {
-      const vx = spots[i * 2], vy = spots[i * 2 + 1];
-      const dx = cx - vx, dy = cy - vy;
-      const dist = Math.hypot(dx, dy);
-      const t = dist > 1e-3 ? Math.min(0.45 / dist, 0.35) : 0;
-      d += (i === 0 ? ' M' : 'L') + (vx + dx * t).toFixed(1) + ',' + (vy + dy * t).toFixed(1);
-    }
-    return d + 'Z';
   }
 
   // Give `polygon` the convex hull of the first `count` points in #spots.

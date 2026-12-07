@@ -1,6 +1,6 @@
 // Root SolidJS 2.0 application shell for Ghost Cube UI chrome.
 
-import { Loading, createSignal, lazy } from 'solid-js';
+import { Loading, createEffect, createSignal, lazy, onSettled } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
 import { AboutDialog } from './components/AboutDialog';
 import { BottomNav } from './components/BottomNav';
@@ -27,6 +27,83 @@ export const App: VoidComponent = () => {
   resetMenuToMain = () => theme.setMenuView('main', false);
 
   const [aboutOpen, setAboutOpen] = createSignal(false);
+
+  // Measure bottom menus and open popovers so the cube glides cleanly into the unobstructed view.
+  let heldNow = false;
+  let syncRaf = 0;
+
+  const measureFraming = (): void => {
+    const vh = window.innerHeight;
+    const vw = window.innerWidth;
+    if (!vh || !vw || heldNow) {
+      engine.cube.clearSafeArea();
+      return;
+    }
+
+    const nav = document.querySelector<HTMLElement>('nav');
+    const pop = document.querySelector<HTMLElement>('.color-popover');
+    let blockerTop = vh;
+
+    if (nav) {
+      const r = nav.getBoundingClientRect();
+      if (r.height > 0) {
+        const restingTop = vh - (vw < 640 ? 8 : 18) - r.height;
+        blockerTop = Math.min(blockerTop, r.top, restingTop);
+      }
+    }
+    if (pop) {
+      const r = pop.getBoundingClientRect();
+      if (r.height > 0 && r.bottom > vh * 0.25 && r.top < blockerTop) {
+        blockerTop = r.top;
+      }
+    }
+
+    const bottomGap = vw < 640 ? 12 : 16;
+    const safeBottom = Math.max(120, blockerTop - bottomGap);
+
+    let safeTop = 18;
+    if (vw < 640) {
+      const tools = document.querySelector<HTMLElement>('.tools');
+      const toolsBottom = tools ? tools.getBoundingClientRect().bottom : 56;
+      safeTop = Math.min(toolsBottom + 8, Math.max(14, safeBottom - 160));
+    }
+
+    engine.cube.setSafeArea(safeTop, safeBottom);
+  };
+
+  const scheduleFraming = (): void => {
+    cancelAnimationFrame(syncRaf);
+    syncRaf = requestAnimationFrame(measureFraming);
+  };
+
+  createEffect(
+    () => ({
+      held: cube.controlsHeld(),
+      view: theme.menuView(),
+      pop: theme.activePopover(),
+    }),
+    ({ held }) => {
+      heldNow = held;
+      scheduleFraming();
+    },
+  );
+
+  onSettled(() => {
+    const ro = new ResizeObserver(scheduleFraming);
+    const nav = document.querySelector<HTMLElement>('nav');
+    if (nav) ro.observe(nav);
+    window.addEventListener('resize', scheduleFraming);
+    window.addEventListener('ghost-overlay-layout', scheduleFraming);
+    scheduleFraming();
+
+    return () => {
+      cancelAnimationFrame(syncRaf);
+      ro.disconnect();
+      window.removeEventListener('resize', scheduleFraming);
+      window.removeEventListener('ghost-overlay-layout', scheduleFraming);
+      engine.cube.clearSafeArea();
+    };
+  });
 
   return (
     <AppContext value={{ engine, scheme, cube, theme }}>

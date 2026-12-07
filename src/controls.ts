@@ -74,6 +74,13 @@ export const ORBIT_MODES = {
     name: 'Steady turntable',
     about: 'Turntable that locks its spin direction for each drag, so hovering at or crossing the top never flips mid-drag',
   },
+  // Like Steady turntable during a drag, then resets the spin axis back to the
+  // top of the screen once the drag ends so navigation stays predictable even
+  // when the cube is shuffled and its own top is hard to tell.
+  reset: {
+    name: 'Steady (reset top)',
+    about: 'Steady turntable that resets its spin axis back to screen top after each drag, keeping navigation predictable when shuffled',
+  },
   // Across turns it about the screen's vertical, up and down about the
   // screen's horizontal, whatever way round it is.
   screen: { name: 'Screen axes', about: 'Turns about the screen\u2019s own axes, whatever way round the puzzle is' },
@@ -141,11 +148,12 @@ type Pinch = { scale: number; angle: number; middle: Vec2; zooming: boolean; twi
 
 export interface ControlSettings { orbitMode: OrbitMode; pickMode: PickMode }
 
-export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode = 'latched', pickMode = 'far' }: Partial<ControlSettings> = {}): ControlSettings {
+export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode = 'reset', pickMode = 'far' }: Partial<ControlSettings> = {}): ControlSettings {
   let press: Press | null = null;
   let lastTap: { at: number; xy: Vec2 } | null = null;
   let spinning = false;   // whether the wheel events coming now are a trackpad's
   const settings: ControlSettings = { orbitMode, pickMode };
+  if (orbitMode === 'reset') cube.resetSpinUp();
   // For Steady turntable: horizontal spin direction locked at the start of
   // each trackpad drag (+1 upright, -1 upside down).
   let latchedSign: 1 | -1 = 1;
@@ -158,7 +166,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
   // A position on the page relative to the middle of the drawing.
   const local = ([x, y]: Vec2): Vec2 => {
     const box = svg.getBoundingClientRect();
-    return [x - box.left - box.width / 2, y - box.top - box.height / 2];
+    return [x - box.left - box.width / 2, y - box.top - box.height / 2 - cube.renderer.offsetY];
   };
 
   const release = () => {
@@ -176,6 +184,11 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
   };
 
   const latchTurntable = () => {
+    if (settings.orbitMode === 'reset') {
+      cube.resetSpinUp();
+      latchedSign = 1;
+      return;
+    }
     const uy = mat3.apply(cube.view, cube.spinUp)[1];
     // Hold the previous sign when starting nearly dead-on at a pole (~±8.5°),
     // so pausing and resuming right on top does not flip on tiny drift.
@@ -242,6 +255,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         break;
       }
       case 'latched':
+      case 'reset':
         steady(dx, dy);
         break;
       case 'screen':
@@ -300,7 +314,10 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       if (last) {
         const dist = Math.hypot(...movement);
         if (press.mode === 'twist') cube.endDrag();
-        if (press.background && press.mode === 'orbit') spun('spinend', dist > DRAG_THRESHOLD);
+        if (press.background && press.mode === 'orbit') {
+          if (settings.orbitMode === 'reset') cube.resetSpinUp();
+          spun('spinend', dist > DRAG_THRESHOLD);
+        }
         const now = performance.now();
         if (press.tap && !canceled && press.mode !== 'twist' && press.mode !== 'pinched' && press.mode !== 'zoom'
           && dist <= TAP_SLOP && now - press.tap.at <= TAP_MAX_MS) {
@@ -361,7 +378,10 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         if (press?.mode === 'pinched') {
           press = { start: press.start, mode: 'orbit', background: true };
           latchTurntable();
-        } else spun('spinend', true);
+        } else {
+          if (settings.orbitMode === 'reset') cube.resetSpinUp();
+          spun('spinend', true);
+        }
       }
       return { scale, angle, middle, zooming, twisting } satisfies Pinch;
     },
@@ -382,7 +402,10 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       }
       if (last) {
         // The steps stopped: the fingers lifted still, or the glide ran out.
-        if (spinning && !gliding) spun('spinend', true, 'stopped');
+        if (spinning) {
+          if (settings.orbitMode === 'reset') cube.resetSpinUp();
+          if (!gliding) spun('spinend', true, 'stopped');
+        }
         return;
       }
       if (event.ctrlKey || event.metaKey) return;

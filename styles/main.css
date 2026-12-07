@@ -202,6 +202,24 @@
   from { opacity: 0; transform: translateY(6px) scale(0.98); }
 }
 
+@keyframes pin-loupe-in {
+  from { opacity: 0; transform: translate(-50%, 8px) scale(0.95); }
+}
+
+@keyframes pin-slot-pop {
+  0% { transform: scale(0.72); opacity: 0.4; }
+  65% { transform: scale(1.08); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+
+.pin-loupe {
+  animation: pin-loupe-in 0.16s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.pin-slot-pop {
+  animation: pin-slot-pop 0.24s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
 body.cp-scrubbing, body.cp-scrubbing * {
   cursor: ew-resize !important;
   user-select: none !important;

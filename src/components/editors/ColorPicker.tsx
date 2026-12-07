@@ -25,7 +25,14 @@ import {
 } from '../../color';
 import type { ColorFormatId, Oklch } from '../../color';
 import { clamp } from '../../math';
-import { ChevronDownIcon } from '../../ui/icons';
+import {
+  mobileTooltipPlacement,
+  setMobileTooltipPlacement,
+  setShowOpacitySlider,
+  showOpacitySlider,
+} from '../../state/picker-prefs';
+import { ChevronDownIcon, SettingsIcon } from '../../ui/icons';
+import { ariaBool } from '../../ui/styles';
 import { oklchHueBarColor, oklchHueBarGradient, oklchToOkhsv, okhsvSquareLayers, okhsvToOklch } from './okhsv';
 
 type ChannelSlot = 0 | 1 | 2 | 'alpha';
@@ -79,6 +86,8 @@ export interface ColorPickerBodyProps {
   hex: string;
   alpha: boolean;
   alphaValue: number;
+  showBottomClose?: boolean;
+  onClose?: () => void;
   onChange: (hex: string, alpha: number) => void;
   onCommit: (hex: string, alpha: number) => void;
 }
@@ -95,6 +104,7 @@ export const ColorPickerBody: VoidComponent<ColorPickerBodyProps> = (props) => {
   const [hexDraft, setHexDraft] = createSignal('#ffffff');
   const [alphaDraft, setAlphaDraft] = createSignal('100');
   const [channelDrafts, setChannelDrafts] = createSignal<[string, string, string]>(['0', '0', '0']);
+  const [settingsOpen, setSettingsOpen] = createSignal(false);
 
   // Synchronous mirrors for rapid pointer/wheel gestures before microtask flush.
   let lastEmittedHex = '';
@@ -117,6 +127,7 @@ export const ColorPickerBody: VoidComponent<ColorPickerBodyProps> = (props) => {
 
   let planeEl: HTMLDivElement | undefined;
   let hueEl: HTMLDivElement | undefined;
+  let alphaEl: HTMLDivElement | undefined;
   let barEl: HTMLDivElement | undefined;
 
   const planeFromHexOklch = (nextHex: string, nextOklch: Oklch, preserveHue?: number): { h: number; s: number; v: number } => {
@@ -314,6 +325,48 @@ export const ColorPickerBody: VoidComponent<ColorPickerBodyProps> = (props) => {
       const r = el.getBoundingClientRect();
       const pct = clamp((clientX - r.left) / Math.max(1, r.width), 0, 1);
       applyHue(pct * 360, commit);
+    };
+
+    update(event.clientX, false);
+
+    const onMove = (e: PointerEvent): void => {
+      e.preventDefault();
+      update(e.clientX, false);
+    };
+    const onEnd = (e: PointerEvent): void => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onEnd);
+      window.removeEventListener('pointercancel', onEnd);
+      try { if (el.hasPointerCapture(pid)) el.releasePointerCapture(pid); } catch { /* ignore */ }
+      update(e.clientX, true);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onEnd);
+    window.addEventListener('pointercancel', onEnd);
+  };
+
+  const applyAlpha = (nextAlpha: number, commit: boolean): void => {
+    const pct = Math.round(clamp(nextAlpha, 0, 1) * 100);
+    const aStr = String(pct);
+    liveAlphaDraft = aStr;
+    setAlphaDraft(aStr);
+    emitColor(liveHex, liveOklch, commit, pct / 100);
+  };
+
+  const handleAlphaPointerDown = (event: PointerEvent): void => {
+    if (event.button !== 0 || !alphaEl || !props.alpha) return;
+    event.preventDefault();
+    clearTimeout(wheelCommitTimer);
+    scrubbingSlot = null;
+    const el = alphaEl;
+    const pid = event.pointerId;
+    try { el.setPointerCapture(pid); } catch { /* synthetic pointer */ }
+    el.focus();
+
+    const update = (clientX: number, commit = false): void => {
+      const r = el.getBoundingClientRect();
+      const pct = clamp((clientX - r.left) / Math.max(1, r.width), 0, 1);
+      applyAlpha(pct, commit);
     };
 
     update(event.clientX, false);
@@ -567,7 +620,7 @@ export const ColorPickerBody: VoidComponent<ColorPickerBodyProps> = (props) => {
 
   return (
     <div class="flex flex-col gap-[10px]">
-      <div class="flex items-center gap-[8px] px-[2px]">
+      <div class="flex items-center gap-[6px] px-[2px]">
         <span class="text-[0.78rem] font-semibold text-muted tracking-[0.01em] mr-auto">{props.label}</span>
         <Show when={support.fallbackActive}>
           <span
@@ -590,7 +643,81 @@ export const ColorPickerBody: VoidComponent<ColorPickerBodyProps> = (props) => {
             'background-repeat': 'no-repeat, repeat',
           }}
         />
+        <button
+          type="button"
+          aria-label="Color picker settings"
+          aria-expanded={ariaBool(settingsOpen())}
+          title="Color picker settings"
+          class={[
+            'grid place-items-center w-[24px] h-[24px] -my-[4px] -mr-[4px] p-0 border rounded-full cursor-pointer transition-colors duration-150',
+            settingsOpen()
+              ? 'border-line-strong bg-surface text-ink'
+              : 'border-transparent bg-transparent text-muted hover:bg-surface hover:text-ink',
+          ]}
+          onClick={() => setSettingsOpen((v) => !v)}
+        >
+          <SettingsIcon class="w-[15px] h-[15px]" />
+        </button>
       </div>
+
+      {/* Collapsible picker settings tray */}
+      <Show when={settingsOpen()}>
+        <div
+          role="region"
+          aria-label="Color picker settings"
+          class="flex flex-col gap-[8px] px-[10px] py-[8px] rounded-[9px] border border-line bg-well text-[0.76rem]"
+        >
+          <div class="flex items-center justify-between gap-[8px]">
+            <span class="text-ink font-medium">Opacity slider</span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={ariaBool(showOpacitySlider())}
+              aria-label="Toggle opacity slider"
+              class={[
+                'relative inline-flex items-center w-[34px] h-[20px] p-[2px] border rounded-full cursor-pointer transition-colors duration-150',
+                showOpacitySlider()
+                  ? 'bg-ink border-ink justify-end'
+                  : 'bg-surface border-line-strong justify-start',
+              ]}
+              onClick={() => setShowOpacitySlider(!showOpacitySlider())}
+            >
+              <span
+                class={[
+                  'block w-[14px] h-[14px] rounded-full transition-colors duration-150',
+                  showOpacitySlider() ? 'bg-ink-inverse' : 'bg-muted',
+                ]}
+              />
+            </button>
+          </div>
+
+          <div class="flex items-center justify-between gap-[8px] pt-[7px] border-t border-line">
+            <span class="text-ink font-medium">Mobile position</span>
+            <div
+              class="inline-flex border border-line rounded-[7px] overflow-hidden bg-raised"
+              role="group"
+              aria-label="Mobile tooltip placement"
+            >
+              <button
+                type="button"
+                aria-pressed={ariaBool(mobileTooltipPlacement() === 'bottom')}
+                class="h-[24px] px-[8px] border-0 bg-transparent text-muted text-[0.72rem] font-medium cursor-pointer transition-colors duration-150 hover:text-ink aria-[pressed=true]:bg-ink aria-[pressed=true]:text-ink-inverse"
+                onClick={() => setMobileTooltipPlacement('bottom')}
+              >
+                Bottom
+              </button>
+              <button
+                type="button"
+                aria-pressed={ariaBool(mobileTooltipPlacement() === 'above')}
+                class="h-[24px] px-[8px] border-0 border-l border-line bg-transparent text-muted text-[0.72rem] font-medium cursor-pointer transition-colors duration-150 hover:text-ink aria-[pressed=true]:bg-ink aria-[pressed=true]:text-ink-inverse"
+                onClick={() => setMobileTooltipPlacement('above')}
+              >
+                Above menu
+              </button>
+            </div>
+          </div>
+        </div>
+      </Show>
 
       {/* 2D perceptual OKHSV (or fallback HSV) saturation/lightness plane */}
       <div
@@ -599,8 +726,7 @@ export const ColorPickerBody: VoidComponent<ColorPickerBodyProps> = (props) => {
         tabindex="0"
         aria-label="Color saturation and lightness"
         aria-valuetext={`${hex()} (${Math.round(planePos().s * 100)}% saturation, ${Math.round(planePos().v * 100)}% lightness)`}
-        class="relative w-full h-[156px] rounded-[9px] overflow-hidden cursor-crosshair touch-none shadow-[inset_0_0_0_1px_var(--line)] focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-        style={useOklchPicker ? undefined : { 'background-color': `hsl(${planePos().h.toFixed(1)} 100% 50%)` }}
+        class="relative w-full h-[156px] rounded-[9px] cursor-crosshair touch-none focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
         onPointerDown={handlePlanePointerDown}
         onKeyDown={(e) => {
           const step = e.shiftKey ? 0.08 : 0.02;
@@ -610,28 +736,33 @@ export const ColorPickerBody: VoidComponent<ColorPickerBodyProps> = (props) => {
           else if (e.key === 'ArrowDown') { e.preventDefault(); applyPlaneSV(planePos().s, planePos().v - step, true); }
         }}
       >
-        <Show
-          when={useOklchPicker}
-          fallback={
-            <>
-              <div class="absolute inset-0 pointer-events-none" style={{ background: 'linear-gradient(to right, #fff, transparent)' }} />
-              <div class="absolute inset-0 pointer-events-none" style={{ background: 'linear-gradient(to bottom, transparent, #000)' }} />
-            </>
-          }
+        <div
+          class="absolute inset-0 rounded-[9px] overflow-hidden shadow-[inset_0_0_0_1px_var(--line)] pointer-events-none"
+          style={useOklchPicker ? undefined : { 'background-color': `hsl(${planePos().h.toFixed(1)} 100% 50%)` }}
         >
-          <For each={squareLayers()}>
-            {(layer) => (
-              <div
-                class="absolute inset-0 pointer-events-none"
-                style={{
-                  background: layer.background,
-                  'mask-image': layer.mask,
-                  '-webkit-mask-image': layer.mask,
-                }}
-              />
-            )}
-          </For>
-        </Show>
+          <Show
+            when={useOklchPicker}
+            fallback={
+              <>
+                <div class="absolute inset-0 pointer-events-none" style={{ background: 'linear-gradient(to right, #fff, transparent)' }} />
+                <div class="absolute inset-0 pointer-events-none" style={{ background: 'linear-gradient(to bottom, transparent, #000)' }} />
+              </>
+            }
+          >
+            <For each={squareLayers()}>
+              {(layer) => (
+                <div
+                  class="absolute inset-0 pointer-events-none"
+                  style={{
+                    background: layer.background,
+                    'mask-image': layer.mask,
+                    '-webkit-mask-image': layer.mask,
+                  }}
+                />
+              )}
+            </For>
+          </Show>
+        </div>
 
         <div
           aria-hidden="true"
@@ -671,6 +802,44 @@ export const ColorPickerBody: VoidComponent<ColorPickerBodyProps> = (props) => {
           }}
         />
       </div>
+
+      {/* Optional Opacity slider (toggled via Color Picker Settings when alpha is enabled) */}
+      <Show when={props.alpha && showOpacitySlider()}>
+        <div
+          ref={(el) => { alphaEl = el; }}
+          role="slider"
+          tabindex="0"
+          aria-label="Opacity"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          aria-valuenow={Math.round(alpha() * 100)}
+          class="relative w-full h-[14px] rounded-full cursor-pointer touch-none shadow-[inset_0_0_0_1px_var(--line)] focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+          style={{
+            'background-image': `linear-gradient(to right, ${hexAlphaCss(hex(), 0)}, ${hexAlphaCss(hex(), 1)}), repeating-conic-gradient(var(--chk-a) 0 25%, var(--chk-b) 0 50%)`,
+            'background-size': '100% 100%, 8px 8px',
+            'background-repeat': 'no-repeat, repeat',
+          }}
+          onPointerDown={handleAlphaPointerDown}
+          onKeyDown={(e) => {
+            const step = e.shiftKey ? 0.1 : 0.01;
+            if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') { e.preventDefault(); applyAlpha(alpha() - step, true); }
+            else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') { e.preventDefault(); applyAlpha(alpha() + step, true); }
+            else if (e.key === 'Home') { e.preventDefault(); applyAlpha(0, true); }
+            else if (e.key === 'End') { e.preventDefault(); applyAlpha(1, true); }
+          }}
+        >
+          <div
+            aria-hidden="true"
+            class="absolute top-1/2 w-[18px] h-[18px] rounded-full border-2 border-white shadow-[0_1px_4px_rgb(0_0_0/0.45),0_0_0_1px_rgb(0_0_0/0.16)] -translate-x-1/2 -translate-y-1/2 pointer-events-none overflow-hidden"
+            style={{
+              left: `${(alpha() * 100).toFixed(2)}%`,
+              'background-image': `linear-gradient(${hexAlphaCss(hex(), alpha())}, ${hexAlphaCss(hex(), alpha())}), repeating-conic-gradient(var(--chk-a) 0 25%, var(--chk-b) 0 50%)`,
+              'background-size': '100% 100%, 6px 6px',
+              'background-repeat': 'no-repeat, repeat',
+            }}
+          />
+        </div>
+      </Show>
 
       {/* Segmented format selector + channel cells + opt-in alpha % cell */}
       <div
@@ -876,6 +1045,16 @@ export const ColorPickerBody: VoidComponent<ColorPickerBodyProps> = (props) => {
           </div>
         </Show>
       </div>
+
+      <Show when={props.showBottomClose && props.onClose}>
+        <button
+          type="button"
+          class="w-full h-[34px] mt-[1px] border border-line rounded-[9px] bg-well text-ink text-[0.82rem] font-medium cursor-pointer transition-colors duration-150 hover:bg-surface hover:border-line-strong active:scale-[0.99]"
+          onClick={() => props.onClose?.()}
+        >
+          Close
+        </button>
+      </Show>
     </div>
   );
 };

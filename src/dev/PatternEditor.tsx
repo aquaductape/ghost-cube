@@ -13,6 +13,7 @@ import {
 import type { VoidComponent } from 'solid-js';
 import { ColorPickerBody } from '../components/editors/ColorPicker';
 import { clamp } from '../math';
+import { isMobileViewport, mobileTooltipPlacement } from '../state/picker-prefs';
 import { Popover } from '../ui/Popover';
 import { ariaBool } from '../ui/styles';
 import {
@@ -1338,14 +1339,17 @@ export const PatternEditor: VoidComponent<PatternEditorProps> = (props) => {
           <Popover
             anchor={pp().anchor}
             ariaLabel={`${pp().label} picker`}
+            mobilePlacement={mobileTooltipPlacement()}
             onClose={() => setPicker(null)}
-            class="w-[344px] max-w-[calc(100vw-24px)] p-[11px]"
+            class="w-[344px] max-w-[calc(100vw-24px)] p-[12px] max-sm:w-[calc(100vw-16px)] max-sm:max-w-none"
           >
             <ColorPickerBody
               label={pp().label}
               hex={pp().hex}
               alpha={true}
               alphaValue={pp().alpha}
+              showBottomClose={isMobileViewport() && mobileTooltipPlacement() === 'bottom'}
+              onClose={() => setPicker(null)}
               onChange={(h, a) => handlePickerColor(pp().target, h, a)}
               onCommit={(h, a) => handlePickerColor(pp().target, h, a)}
             />

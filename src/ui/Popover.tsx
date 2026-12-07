@@ -11,41 +11,54 @@ export interface PopoverProps {
   anchor: HTMLElement;
   ariaLabel: string;
   class?: string;
+  mobilePlacement?: 'bottom' | 'above';
   onClose: () => void;
 }
 
 export const Popover: ParentComponent<PopoverProps> = (props) => {
   let hostEl: HTMLDivElement | undefined;
   let currentAnchor: HTMLElement | undefined;
+  let currentMobilePlacement: 'bottom' | 'above' = 'above';
 
   const position = (): void => {
     const el = hostEl;
     const anchor = currentAnchor;
     if (!el || !anchor) return;
-    const anchorRect = anchor.getBoundingClientRect();
-    const navRect = anchor.closest('nav')?.getBoundingClientRect();
-    const popWidth = el.offsetWidth;
-    const popHeight = el.offsetHeight;
-    const margin = 12;
-    const gap = 10;
+    const isMobile = window.innerWidth < 640;
+    const margin = isMobile ? 8 : 12;
+    const gap = isMobile ? 8 : 10;
 
-    // Sit cleanly above the entire nav bar (never overlapping its upper saved-colors row).
-    const topEdge = navRect ? Math.min(anchorRect.top, navRect.top) : anchorRect.top;
-    let top = topEdge - popHeight - gap;
-    if (top < margin) {
-      top = Math.min(window.innerHeight - popHeight - margin, (navRect?.bottom ?? anchorRect.bottom) + gap);
+    if (isMobile && currentMobilePlacement === 'bottom') {
+      el.style.left = `${margin}px`;
+      el.style.top = '';
+      el.style.bottom = `${margin}px`;
+    } else {
+      el.style.bottom = '';
+      const anchorRect = anchor.getBoundingClientRect();
+      const navRect = anchor.closest('nav')?.getBoundingClientRect();
+      const popWidth = el.offsetWidth;
+      const popHeight = el.offsetHeight;
+
+      // Sit cleanly above the entire nav bar (never overlapping its upper saved-colors row).
+      const topEdge = navRect ? Math.min(anchorRect.top, navRect.top) : anchorRect.top;
+      let top = topEdge - popHeight - gap;
+      if (top < margin) {
+        top = Math.min(window.innerHeight - popHeight - margin, (navRect?.bottom ?? anchorRect.bottom) + gap);
+      }
+      const desiredLeft = anchorRect.left + anchorRect.width / 2 - popWidth / 2;
+      const left = clamp(desiredLeft, margin, Math.max(margin, window.innerWidth - popWidth - margin));
+
+      el.style.left = `${Math.round(left)}px`;
+      el.style.top = `${Math.round(top)}px`;
     }
-    const desiredLeft = anchorRect.left + anchorRect.width / 2 - popWidth / 2;
-    const left = clamp(desiredLeft, margin, Math.max(margin, window.innerWidth - popWidth - margin));
-
-    el.style.left = `${Math.round(left)}px`;
-    el.style.top = `${Math.round(top)}px`;
+    window.dispatchEvent(new Event('ghost-overlay-layout'));
   };
 
   createEffect(
-    () => props.anchor,
-    (anchor) => {
+    () => ({ anchor: props.anchor, placement: props.mobilePlacement ?? 'above' }),
+    ({ anchor, placement }) => {
       currentAnchor = anchor;
+      currentMobilePlacement = placement;
       position();
       const raf = requestAnimationFrame(position);
       return () => cancelAnimationFrame(raf);
@@ -87,6 +100,7 @@ export const Popover: ParentComponent<PopoverProps> = (props) => {
       document.removeEventListener('pointerdown', onOutsidePointerDown, true);
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('resize', position);
+      requestAnimationFrame(() => window.dispatchEvent(new Event('ghost-overlay-layout')));
     };
   });
 

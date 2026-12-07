@@ -277,6 +277,10 @@ export class GhostCube extends EventTarget {
   #livePhase = 0;
   #lastTick = 0;
   #bootHold = false;
+  #safeArea: { top: number; bottom: number } | null = null;
+  #frameTargetY = 0;
+  #frameTargetScale = 1;
+  readonly #reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
   // `opening` plays the puzzle's entrance before anything else. It is left
   // out for anyone who has asked their system for less motion.
@@ -296,7 +300,11 @@ export class GhostCube extends EventTarget {
     this.homeUp = upright(this.view);
     this.spinUp = this.homeUp;
 
-    new ResizeObserver(() => { this.renderer.resize(); this.#dirty = true; }).observe(svg);
+    new ResizeObserver(() => {
+      this.renderer.resize();
+      this.#updateFramingTarget();
+      this.#dirty = true;
+    }).observe(svg);
     const frame = (now: number) => { this.#tick(now); requestAnimationFrame(frame); };
     requestAnimationFrame(frame);
   }
@@ -321,6 +329,42 @@ export class GhostCube extends EventTarget {
     if (this.#bootHold === held) return;
     this.#bootHold = held;
     if (!held) this.#dirty = true;
+  }
+
+  // Keep the puzzle unobstructed above bottom menus and popovers.
+  setSafeArea(top: number, bottom: number): void {
+    this.#safeArea = { top, bottom };
+    this.#updateFramingTarget();
+  }
+
+  clearSafeArea(): void {
+    if (!this.#safeArea) return;
+    this.#safeArea = null;
+    this.#frameTargetY = 0;
+    this.#frameTargetScale = 1;
+  }
+
+  #updateFramingTarget(): void {
+    const area = this.#safeArea;
+    const vh = this.renderer.viewHeight;
+    if (!area || !vh) {
+      this.#frameTargetY = 0;
+      this.#frameTargetScale = 1;
+      return;
+    }
+    const reach = this.renderer.baseReachPx(this.explode);
+    if (!reach) return;
+    const safeTop = clamp(area.top, 8, vh * 0.45);
+    const safeBottom = clamp(area.bottom, safeTop + 80, vh);
+    const availH = safeBottom - safeTop;
+    const fitScale = clamp(availH / (2 * reach), 0.25, 1);
+    const scaledReach = reach * fitScale;
+    const cy = vh / 2;
+    const minCy = safeTop + scaledReach;
+    const maxCy = safeBottom - scaledReach;
+    const targetCy = minCy >= maxCy ? (safeTop + safeBottom) / 2 : clamp(cy, minCy, maxCy);
+    this.#frameTargetY = targetCy - cy;
+    this.#frameTargetScale = fitScale;
   }
   get moveCount(): number { return this.history.filter((twist) => twist.signs.some(Boolean)).length; }
   get canRewind(): boolean { return this.history.length + this.#earlier.length > 0; }
@@ -689,6 +733,12 @@ export class GhostCube extends EventTarget {
     this.#dirty = true;
   }
 
+  // Reset the turntable spin axis to straight up on the screen without moving
+  // the puzzle itself (used by the resetting Steady turntable orbit mode).
+  resetSpinUp(): void {
+    this.spinUp = normalize(mat3.apply(mat3.transpose(this.view), AXES[1]));
+  }
+
   // Turn the whole puzzle about the line of sight, by `angle` clockwise on the screen.
   turnView(angle: number): void {
     if (this.#celebrating || this.#resetting) return;
@@ -719,6 +769,7 @@ export class GhostCube extends EventTarget {
   }
   setExplode(amount: number): void {
     this.explode = clamp(amount, 0, 1.5);
+    this.#updateFramingTarget();
     if (this.#looks) {
       const now = performance.now();
       for (const look of this.#looks) {
@@ -1212,6 +1263,20 @@ export class GhostCube extends EventTarget {
       this.renderer.setZoom(tweened(this.#zooming, now));
       if (now >= this.#zooming.start + this.#zooming.duration) this.#zooming = null;
       this.#dirty = true;
+    }
+    // Smoothly glide the cube into the unobstructed viewport band when menus or popovers cover it.
+    const curY = this.renderer.offsetY;
+    const curS = this.renderer.fitScale;
+    if (Math.abs(curY - this.#frameTargetY) > 0.1 || Math.abs(curS - this.#frameTargetScale) > 0.0008) {
+      const instant = dt <= 0 || this.#reducedMotion.matches;
+      const k = instant ? 1 : 1 - Math.exp(-dt * 14);
+      const nextY = instant || Math.abs(curY - this.#frameTargetY) < 0.25
+        ? this.#frameTargetY
+        : curY + (this.#frameTargetY - curY) * k;
+      const nextS = instant || Math.abs(curS - this.#frameTargetScale) < 0.0015
+        ? this.#frameTargetScale
+        : curS + (this.#frameTargetScale - curS) * k;
+      if (this.renderer.setFraming(nextY, nextS)) this.#dirty = true;
     }
     // As of the last frame, whether the view is home, said when that changes.
     const home = this.atHome;

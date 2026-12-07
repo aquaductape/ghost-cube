@@ -1,7 +1,7 @@
 // Dev-only settings overlay shown in the top-left while running `npm run dev`.
 // Lazy-imported strictly behind `import.meta.env.DEV` so production builds exclude it.
 
-import { For, createEffect, createSignal } from 'solid-js';
+import { For, Show, createEffect, createSignal } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
 import { Portal } from '@solidjs/web';
 import { ORBIT_MODES, PICK_MODES } from '../controls';
@@ -78,6 +78,7 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
   const initPick = readMode(PICK_KEY, PICK_MODES, props.settings.pickMode);
   const initTex = readMode(TEX_KEY, TEX_INSTANCE_MODES, props.cube.renderer.texInstanceMode);
 
+  const [open, setOpen] = createSignal(false);
   const [orbitMode, setOrbitMode] = createSignal(initOrbit);
   const [pickMode, setPickMode] = createSignal(initPick);
   const [texMode, setTexMode] = createSignal(initTex);
@@ -93,6 +94,7 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
     () => orbitMode(),
     (mode) => {
       props.settings.orbitMode = mode;
+      if (mode === 'reset') props.cube.resetSpinUp();
       writeStore(ORBIT_KEY, mode);
     },
   );
@@ -146,7 +148,10 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
         const overlay = axesSvgEl;
         if (!overlay) return;
         const { width, height } = overlay.getBoundingClientRect();
-        overlay.setAttribute('viewBox', `${-width / 2} ${-height / 2} ${width} ${height}`);
+        overlay.setAttribute(
+          'viewBox',
+          `${-width / 2} ${-height / 2 - props.cube.renderer.offsetY} ${width} ${height}`,
+        );
         updateAxis(spinGroupEl, props.settings.orbitMode === 'screen' ? [0, 1, 0] : mat3.apply(props.cube.view, props.cube.spinUp));
         updateAxis(tipGroupEl, [1, 0, 0]);
         frame = requestAnimationFrame(loop);
@@ -295,66 +300,104 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
 
   return (
     <>
-      <div
-        role="group"
-        aria-label="Developer settings"
-        class="dev-panel fixed top-[20px] left-[24px] max-w-[min(330px,calc(100vw-150px))] px-[10px] pt-[8px] pb-[9px] border border-dashed border-line rounded-[12px] bg-panel backdrop-blur-[14px] text-ink text-[0.78rem]"
+      <Show
+        when={open()}
+        fallback={
+          <button
+            type="button"
+            aria-expanded="false"
+            aria-label="Open developer settings"
+            title="Developer settings"
+            class="dev-panel fixed top-[20px] left-[24px] z-[20] px-[7px] py-[3px] border-0 rounded-[5px] bg-[#d9822b] text-white text-[0.68rem] font-bold tracking-[0.06em] uppercase leading-[1.35] shadow-[0_2px_8px_rgb(0_0_0/0.22)] cursor-pointer transition-[filter,transform] duration-150 hover:brightness-110 active:scale-95"
+            onClick={() => setOpen(true)}
+          >
+            Dev
+          </button>
+        }
       >
-        <details class="group/sec">
-          <summary class={summaryCls}>
-            <span class="px-[5px] py-[1px] rounded-[4px] bg-[#d9822b] text-white text-[0.66rem] font-bold tracking-[0.06em] uppercase">
-              Dev
-            </span>
-            <span id={`${ORBIT_KEY}-label`} class="mr-[10px]">Trackpad orbit</span>
-          </summary>
-          <ModePicker id={ORBIT_KEY} modes={ORBIT_MODES} value={orbitMode()} onChange={setOrbitMode} />
-          <label
-            class="flex items-center gap-[5px] mt-[6px] cursor-pointer"
-            title="Lines through the puzzle for the two axes a trackpad drag turns it about"
-          >
-            <input
-              type="checkbox"
-              checked={showAxes()}
-              class="m-0 accent-[#d9822b]"
-              onChange={(e) => setShowAxes(e.currentTarget.checked)}
-            />
-            <span>Show axes</span>
-          </label>
-        </details>
-
-        <details class="group/sec mt-[8px] pt-[7px] border-t border-dashed border-line">
-          <summary class={summaryCls}>
-            <span id={`${PICK_KEY}-label`} class="mr-[10px]">Selecting cubie</span>
-          </summary>
-          <ModePicker id={PICK_KEY} modes={PICK_MODES} value={pickMode()} onChange={setPickMode} />
-          <label
-            class="flex items-center gap-[5px] mt-[6px] cursor-pointer"
-            title="With Far side: point at or hold a centre to paint the parts of its layer that turn it"
-          >
-            <input
-              type="checkbox"
-              checked={showPaint()}
-              class="m-0 accent-[#d9822b]"
-              onChange={(e) => setShowPaint(e.currentTarget.checked)}
-            />
-            <span>Show painted areas</span>
-          </label>
-        </details>
-
-        <details class="group/sec mt-[8px] pt-[7px] border-t border-dashed border-line">
-          <summary class={summaryCls}>
-            <span id={`${TEX_KEY}-label`} class="mr-[10px]">SVG textures</span>
-          </summary>
-          <ModePicker id={TEX_KEY} modes={TEX_INSTANCE_MODES} value={texMode()} onChange={setTexMode} />
-        </details>
-
-        <a
-          href="./dev-gradients.html"
-          class="block mt-[8px] pt-[7px] border-t border-dashed border-line text-muted no-underline font-[550] hover:text-ink"
+        <div
+          role="group"
+          aria-label="Developer settings"
+          class="dev-panel fixed top-[20px] left-[24px] z-[20] max-w-[min(330px,calc(100vw-150px))] px-[10px] pt-[8px] pb-[9px] border border-dashed border-line rounded-[12px] bg-panel backdrop-blur-[14px] text-ink text-[0.78rem]"
         >
-          CSS → SVG Gradient Lab →
-        </a>
-      </div>
+          <div class="flex items-center justify-between gap-[8px] pb-[7px] mb-[7px] border-b border-dashed border-line">
+            <button
+              type="button"
+              aria-expanded="true"
+              aria-label="Collapse developer settings"
+              title="Collapse developer settings"
+              class="inline-flex items-center gap-[7px] p-0 border-0 bg-transparent text-muted cursor-pointer hover:text-ink"
+              onClick={() => setOpen(false)}
+            >
+              <span class="px-[5px] py-[1px] rounded-[4px] bg-[#d9822b] text-white text-[0.66rem] font-bold tracking-[0.06em] uppercase">
+                Dev
+              </span>
+              <span class="text-[0.75rem] font-medium">Settings</span>
+            </button>
+            <button
+              type="button"
+              aria-label="Close developer settings"
+              title="Close"
+              class="grid place-items-center w-[20px] h-[20px] p-0 border-0 rounded-full bg-transparent text-muted text-[0.95rem] leading-none cursor-pointer hover:bg-surface hover:text-ink"
+              onClick={() => setOpen(false)}
+            >
+              ×
+            </button>
+          </div>
+
+          <details class="group/sec">
+            <summary class={summaryCls}>
+              <span id={`${ORBIT_KEY}-label`} class="mr-[10px]">Trackpad orbit</span>
+            </summary>
+            <ModePicker id={ORBIT_KEY} modes={ORBIT_MODES} value={orbitMode()} onChange={setOrbitMode} />
+            <label
+              class="flex items-center gap-[5px] mt-[6px] cursor-pointer"
+              title="Lines through the puzzle for the two axes a trackpad drag turns it about"
+            >
+              <input
+                type="checkbox"
+                checked={showAxes()}
+                class="m-0 accent-[#d9822b]"
+                onChange={(e) => setShowAxes(e.currentTarget.checked)}
+              />
+              <span>Show axes</span>
+            </label>
+          </details>
+
+          <details class="group/sec mt-[8px] pt-[7px] border-t border-dashed border-line">
+            <summary class={summaryCls}>
+              <span id={`${PICK_KEY}-label`} class="mr-[10px]">Selecting cubie</span>
+            </summary>
+            <ModePicker id={PICK_KEY} modes={PICK_MODES} value={pickMode()} onChange={setPickMode} />
+            <label
+              class="flex items-center gap-[5px] mt-[6px] cursor-pointer"
+              title="With Far side: point at or hold a centre to paint the parts of its layer that turn it"
+            >
+              <input
+                type="checkbox"
+                checked={showPaint()}
+                class="m-0 accent-[#d9822b]"
+                onChange={(e) => setShowPaint(e.currentTarget.checked)}
+              />
+              <span>Show painted areas</span>
+            </label>
+          </details>
+
+          <details class="group/sec mt-[8px] pt-[7px] border-t border-dashed border-line">
+            <summary class={summaryCls}>
+              <span id={`${TEX_KEY}-label`} class="mr-[10px]">SVG textures</span>
+            </summary>
+            <ModePicker id={TEX_KEY} modes={TEX_INSTANCE_MODES} value={texMode()} onChange={setTexMode} />
+          </details>
+
+          <a
+            href="./dev-gradients.html"
+            class="block mt-[8px] pt-[7px] border-t border-dashed border-line text-muted no-underline font-[550] hover:text-ink"
+          >
+            CSS → SVG Gradient Lab →
+          </a>
+        </div>
+      </Show>
 
       <Portal mount={document.body}>
         <svg

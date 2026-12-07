@@ -25,6 +25,7 @@ import { LazyInsetGradientForm } from './editors/lazy-editors';
 export const SurfaceMenu: VoidComponent = () => {
   const { engine, theme } = useContext(AppContext);
   let colorBtnEl: HTMLButtonElement | undefined;
+  let edgeColorBtnEl: HTMLButtonElement | undefined;
   let alignBtnEl: HTMLButtonElement | undefined;
   let pasteEl: HTMLTextAreaElement | undefined;
 
@@ -222,9 +223,26 @@ export const SurfaceMenu: VoidComponent = () => {
     void loadStickerInset().then((mod) => applyInsetOn(mod));
   };
 
+  const currentEdge = createMemo(() => (
+    (isStickers() ? theme.custom.stickerEdge : theme.custom.plasticEdge) ?? null
+  ));
+  const edgeMode = createMemo<'auto' | 'folded' | 'color'>(() => (
+    currentEdge() === 'folded' ? 'folded' : currentEdge() ? 'color' : 'auto'
+  ));
+  const effectiveEdgeColor = createMemo(() => {
+    const e = currentEdge();
+    return e && e !== 'folded' ? e : surfaceHex();
+  });
+
   const isColorOpen = createMemo(() => {
     const pop = theme.activePopover();
     return pop?.kind === 'color' && pop.target === theme.surfaceTarget();
+  });
+
+  const isEdgeColorOpen = createMemo(() => {
+    const pop = theme.activePopover();
+    const expected = isStickers() ? 'sticker-edge' : 'plastic-edge';
+    return pop?.kind === 'color' && pop.target === expected;
   });
 
   const isAlignOpen = createMemo(() => {
@@ -345,6 +363,97 @@ export const SurfaceMenu: VoidComponent = () => {
           </button>
         </Show>
       </div>
+
+      <Show when={!theme.custom.metallic}>
+        <div class="flex items-center gap-[8px] min-w-0 max-sm:flex-wrap max-sm:gap-y-[6px]">
+          <span class="text-[0.76rem] font-medium text-muted mr-auto pl-[2px] whitespace-nowrap">Edge</span>
+
+          <button
+            type="button"
+            id="surface-edge-auto"
+            class={BTN_PILL}
+            aria-pressed={ariaBool(edgeMode() === 'auto')}
+            title="Automatically shade edge from surface color"
+            onClick={() => {
+              if (theme.theme() !== 'custom') theme.applyTheme('custom');
+              if (isEdgeColorOpen()) theme.closePopover();
+              theme.applyCustom(
+                isStickers() ? { stickerEdge: null } : { plasticEdge: null },
+                { immediateFavicon: false },
+              );
+            }}
+          >
+            Auto
+          </button>
+
+          <button
+            type="button"
+            id="surface-edge-folded"
+            class={BTN_PILL}
+            disabled={!activeCss()}
+            aria-pressed={ariaBool(edgeMode() === 'folded')}
+            title={
+              activeCss()
+                ? 'Fold pattern seamlessly around raised 3D edge'
+                : 'Paste a CSS/SVG pattern to fold onto edge'
+            }
+            onClick={() => {
+              if (!activeCss()) return;
+              if (theme.theme() !== 'custom') theme.applyTheme('custom');
+              if (isEdgeColorOpen()) theme.closePopover();
+              theme.applyCustom(
+                isStickers() ? { stickerEdge: 'folded' } : { plasticEdge: 'folded' },
+                { immediateFavicon: false },
+              );
+            }}
+          >
+            Folded
+          </button>
+
+          <button
+            ref={(el) => { edgeColorBtnEl = el; }}
+            type="button"
+            id="surface-edge-color"
+            data-popover-trigger="true"
+            aria-haspopup="dialog"
+            aria-expanded={ariaBool(isEdgeColorOpen())}
+            aria-pressed={ariaBool(edgeMode() === 'color')}
+            title={`Choose custom ${title().toLowerCase()} edge color`}
+            class={[
+              BTN_COLOR_PICK,
+              'aria-[pressed=true]:border-ink aria-[pressed=true]:shadow-[0_0_0_1px_var(--ink)]',
+            ]}
+            onClick={() => {
+              if (!edgeColorBtnEl) return;
+              if (isEdgeColorOpen()) {
+                theme.closePopover();
+                return;
+              }
+              const target = isStickers() ? 'sticker-edge' : 'plastic-edge';
+              const hex = effectiveEdgeColor();
+              if (theme.theme() !== 'custom') theme.applyTheme('custom');
+              if (edgeMode() !== 'color') {
+                theme.applyCustom(
+                  isStickers() ? { stickerEdge: hex } : { plasticEdge: hex },
+                  { immediateFavicon: false },
+                );
+              }
+              theme.openPopover({
+                kind: 'color',
+                target,
+                anchor: edgeColorBtnEl,
+                label: `${title()} edge`,
+                hex: stripHexAlpha(hex),
+                alpha: true,
+                alphaValue: hexAlpha(hex),
+              });
+            }}
+          >
+            <ColorDot id="surface-edge-dot" color={effectiveEdgeColor()} />
+            <span>Color</span>
+          </button>
+        </div>
+      </Show>
 
       <Show when={parsedInsetGrad()}>
         {(spec) => (

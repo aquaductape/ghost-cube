@@ -16,6 +16,7 @@ import {
   encodeCustomTheme,
   normalizeFaceRot,
   normalizeLogoOutline,
+  normalizeSurfaceEdge,
 } from '../renderer';
 import type { CustomTheme, ThemeName } from '../renderer';
 import { loadStickerInset, onStickerInsetLoaded } from '../sticker-inset-loader';
@@ -23,7 +24,15 @@ import type { GhostEngine } from './engine';
 
 export type BuiltinTheme = keyof typeof THEMES;
 export type SurfaceTarget = 'stickers' | 'plastic';
-export type PickerTarget = 'stickers' | 'plastic' | 'logo' | 'logo-film' | 'finish' | 'inset-stop';
+export type PickerTarget =
+  | 'stickers'
+  | 'plastic'
+  | 'sticker-edge'
+  | 'plastic-edge'
+  | 'logo'
+  | 'logo-film'
+  | 'finish'
+  | 'inset-stop';
 
 export interface SavedColor extends CustomTheme {
   code: string;
@@ -98,9 +107,11 @@ export function sanitizeCustom(raw: unknown): CustomTheme | null {
     stickerAlign: Boolean(stickerCss && !stickerInset && rec.stickerAlign === true),
     stickerFaceRot: stickerCss && !stickerInset ? normalizeFaceRot(rec.stickerFaceRot as number[] | null | undefined) : null,
     stickerInset,
+    stickerEdge: normalizeSurfaceEdge(rec.stickerEdge, Boolean(stickerCss)),
     plasticCss,
     plasticAlign: Boolean(plasticCss && rec.plasticAlign === true),
     plasticFaceRot: plasticCss ? normalizeFaceRot(rec.plasticFaceRot as number[] | null | undefined) : null,
+    plasticEdge: normalizeSurfaceEdge(rec.plasticEdge, Boolean(plasticCss)),
   };
 }
 
@@ -314,11 +325,13 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
         draft.stickerFaceRot = next.stickerFaceRot ? [...next.stickerFaceRot] : null;
       }
       if (draft.stickerInset !== next.stickerInset) draft.stickerInset = next.stickerInset;
+      if (draft.stickerEdge !== next.stickerEdge) draft.stickerEdge = next.stickerEdge;
       if (draft.plasticCss !== next.plasticCss) draft.plasticCss = next.plasticCss;
       if (draft.plasticAlign !== next.plasticAlign) draft.plasticAlign = next.plasticAlign;
       if (JSON.stringify(draft.plasticFaceRot) !== JSON.stringify(next.plasticFaceRot)) {
         draft.plasticFaceRot = next.plasticFaceRot ? [...next.plasticFaceRot] : null;
       }
+      if (draft.plasticEdge !== next.plasticEdge) draft.plasticEdge = next.plasticEdge;
     });
   };
 
@@ -351,11 +364,19 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
         ? normalizeFaceRot('stickerFaceRot' in next ? next.stickerFaceRot : customNow.stickerFaceRot)
         : null,
       stickerInset,
+      stickerEdge: normalizeSurfaceEdge(
+        'stickerEdge' in next ? next.stickerEdge : customNow.stickerEdge,
+        Boolean(stickerCss),
+      ),
       plasticCss,
       plasticAlign: Boolean(plasticCss && ('plasticAlign' in next ? next.plasticAlign : customNow.plasticAlign)),
       plasticFaceRot: plasticCss
         ? normalizeFaceRot('plasticFaceRot' in next ? next.plasticFaceRot : customNow.plasticFaceRot)
         : null,
+      plasticEdge: normalizeSurfaceEdge(
+        'plasticEdge' in next ? next.plasticEdge : customNow.plasticEdge,
+        Boolean(plasticCss),
+      ),
     };
 
     customNow = merged;
@@ -366,7 +387,7 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
     const pop = activePopoverNow;
     if (pop?.kind === 'color') {
       if (
-        (pop.target === 'plastic' && merged.metallic)
+        ((pop.target === 'plastic' || pop.target === 'sticker-edge' || pop.target === 'plastic-edge') && merged.metallic)
         || (pop.target === 'finish' && !merged.metallic)
         || ((pop.target === 'logo' || pop.target === 'logo-film') && !merged.logo)
         || (pop.target === 'inset-stop' && (!merged.stickerInset || merged.metallic))
