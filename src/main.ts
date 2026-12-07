@@ -7,7 +7,7 @@ import { attachControls } from './controls';
 import { setFavicon } from './favicon';
 import type { Piece } from './puzzle';
 import { Story } from './story';
-import { BUILTIN_CUSTOM_BASES, DEFAULT_CUSTOM_THEME, STICKER_TEX_SIZE, THEMES, autoLogoColorForCustom, decodeCustomTheme, encodeCustomTheme, normalizeFaceRot } from './renderer';
+import { BUILTIN_CUSTOM_BASES, DEFAULT_CUSTOM_THEME, STICKER_TEX_SIZE, THEMES, autoLogoColorForCustom, decodeCustomTheme, encodeCustomTheme, normalizeFaceRot, normalizeLogoOutline } from './renderer';
 import type { CustomTheme, ThemeName } from './renderer';
 import {
   getCssToSvg,
@@ -374,6 +374,7 @@ const nav = $<HTMLElement>('nav');
 const mainMenu = $<HTMLElement>('.menu-main');
 const colorsMenu = $<HTMLElement>('.menu-colors');
 const surfaceMenu = $<HTMLElement>('.menu-surface');
+const logoMenu = $<HTMLElement>('.menu-logo');
 const pinsMenu = $<HTMLElement>('.menu-pins');
 const colorsBack = $<HTMLButtonElement>('#colors-back');
 const colorsShare = $<HTMLButtonElement>('#colors-share');
@@ -401,7 +402,16 @@ const mainSwatches = $<HTMLElement>('#main-swatches');
 const customSwatch = $<HTMLButtonElement>('[data-choice="theme"] button[value="custom"]');
 const stickersPick = $<HTMLButtonElement>('#stickers-pick');
 const bodyPick = $<HTMLButtonElement>('#body-pick');
+const logoNav = $<HTMLButtonElement>('#logo-nav');
+const logoNavDot = $<HTMLElement>('#logo-nav-dot');
+const logoBack = $<HTMLButtonElement>('#logo-back');
 const logoPick = $<HTMLButtonElement>('#logo-pick');
+const logoFilmPick = $<HTMLButtonElement>('#logo-film-pick');
+const logoFilmDot = $<HTMLElement>('#logo-film-dot');
+const logoFilmClear = $<HTMLButtonElement>('#logo-film-clear');
+const logoOutlineField = $<HTMLElement>('#logo-outline-field');
+const logoOutlineSlider = $<HTMLInputElement>('#logo-outline');
+const logoOutlineVal = $<HTMLElement>('#logo-outline-val');
 const stickersDot = $<HTMLElement>('#stickers-dot');
 const plasticDot = $<HTMLElement>('#plastic-dot');
 const logoDot = $<HTMLElement>('#logo-dot');
@@ -410,7 +420,7 @@ const metallicButton = $<HTMLButtonElement>('#custom-metallic');
 const logoButton = $<HTMLButtonElement>('#custom-logo');
 const logoAutoButton = $<HTMLButtonElement>('#logo-color-auto');
 
-type PickerTarget = 'stickers' | 'plastic' | 'logo';
+type PickerTarget = 'stickers' | 'plastic' | 'logo' | 'logo-film' | 'finish';
 type PickerModule = typeof import('./color-picker');
 let pickerModule: PickerModule | null = null;
 let pickerLoadPromise: Promise<PickerModule> | null = null;
@@ -451,7 +461,18 @@ function closeOpenPicker(): void {
   pickerModule?.closeColorPicker();
 }
 
+let lastLogoFilmRgb = '#ffffff';
+
 function pickerMeta(target: PickerTarget): { anchor: HTMLButtonElement; label: string; hex: string; alphaValue: number; alpha: boolean } {
+  if (target === 'finish') {
+    return {
+      anchor: stickersPick,
+      label: 'Finish',
+      hex: stripHexAlpha(custom.stickers),
+      alphaValue: 1,
+      alpha: false,
+    };
+  }
   if (target === 'stickers') {
     return {
       anchor: surfaceColorBtn,
@@ -470,10 +491,20 @@ function pickerMeta(target: PickerTarget): { anchor: HTMLButtonElement; label: s
       alpha: true,
     };
   }
+  if (target === 'logo-film') {
+    const filmHex = custom.logoFilmColor;
+    return {
+      anchor: logoFilmPick,
+      label: 'Transparent area',
+      hex: filmHex ? stripHexAlpha(filmHex) : lastLogoFilmRgb,
+      alphaValue: filmHex ? hexAlpha(filmHex) : 0,
+      alpha: true,
+    };
+  }
   const logoHex = custom.logoColor ?? autoLogoColorForCustom(custom);
   return {
     anchor: logoPick,
-    label: 'Logo',
+    label: 'Solid logo',
     hex: stripHexAlpha(logoHex),
     alphaValue: hexAlpha(logoHex),
     alpha: true,
@@ -484,7 +515,11 @@ function syncOpenPicker(): void {
   const active = pickerModule?.getActivePickerTarget();
   if (!active || !pickerModule || active === 'inset-stop') return;
   const target = active as PickerTarget;
-  if ((target === 'plastic' && custom.metallic) || (target === 'logo' && !custom.logo)) {
+  if (
+    (target === 'plastic' && custom.metallic)
+    || (target === 'finish' && !custom.metallic)
+    || ((target === 'logo' || target === 'logo-film') && !custom.logo)
+  ) {
     pickerModule.closeColorPicker();
     return;
   }
@@ -494,18 +529,30 @@ function syncOpenPicker(): void {
 
 function toggleColorPicker(target: PickerTarget): void {
   if (target === 'plastic' && custom.metallic) return;
-  if (target === 'logo' && !custom.logo) return;
+  if (target === 'finish' && !custom.metallic) return;
+  if ((target === 'logo' || target === 'logo-film') && !custom.logo) return;
   closeOpenFaceAlign();
   if (pickerModule?.getActivePickerTarget() === target) {
     pickerModule.closeColorPicker();
     return;
   }
-  const requiredView: MenuView = target === 'logo' ? 'colors' : 'surface';
+  const requiredView: MenuView = target === 'finish'
+    ? 'colors'
+    : (target === 'logo' || target === 'logo-film')
+      ? 'logo'
+      : 'surface';
   const seq = ++pickerRequestSeq;
   void loadColorPicker().then((mod) => {
     if (seq !== pickerRequestSeq || currentView !== requiredView) return;
-    if ((target === 'plastic' && custom.metallic) || (target === 'logo' && !custom.logo)) return;
+    if (
+      (target === 'plastic' && custom.metallic)
+      || (target === 'finish' && !custom.metallic)
+      || ((target === 'logo' || target === 'logo-film') && !custom.logo)
+    ) return;
     const meta = pickerMeta(target);
+    let filmAutoOpaque = target === 'logo-film' && !custom.logoFilmColor;
+    let filmPrevHex = meta.hex.toLowerCase();
+    let filmPrevAlpha = meta.alphaValue;
     mod.openColorPicker({
       target,
       anchor: meta.anchor,
@@ -516,7 +563,9 @@ function toggleColorPicker(target: PickerTarget): void {
       onChange: (hex, alpha) => {
         if (cube.renderer.theme !== 'custom') applyTheme('custom');
         const value = meta.alpha ? withHexAlpha(hex, alpha) : stripHexAlpha(hex);
-        if (target === 'stickers') {
+        if (target === 'finish') {
+          applyCustom({ stickers: value }, { immediateFavicon: false });
+        } else if (target === 'stickers') {
           clearSurfaceInvalid();
           surfacePaste.value = '';
           applyCustom({ stickers: value, stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false }, { immediateFavicon: false });
@@ -524,6 +573,24 @@ function toggleColorPicker(target: PickerTarget): void {
           clearSurfaceInvalid();
           surfacePaste.value = '';
           applyCustom({ plastic: value, plasticCss: null, plasticAlign: false, plasticFaceRot: null }, { immediateFavicon: false });
+        } else if (target === 'logo-film') {
+          const lowerHex = stripHexAlpha(hex);
+          lastLogoFilmRgb = lowerHex;
+          let effectiveAlpha = alpha;
+          if (filmAutoOpaque) {
+            if (Math.abs(alpha - filmPrevAlpha) > 0.002) {
+              filmAutoOpaque = false;
+            } else if (lowerHex !== filmPrevHex && alpha <= 0.004) {
+              filmAutoOpaque = false;
+              effectiveAlpha = 1;
+            }
+          }
+          filmPrevHex = lowerHex;
+          filmPrevAlpha = effectiveAlpha;
+          applyCustom(
+            { logoFilmColor: effectiveAlpha <= 0.004 ? null : withHexAlpha(lowerHex, effectiveAlpha) },
+            { immediateFavicon: false },
+          );
         } else {
           applyCustom({ logoColor: value }, { immediateFavicon: false });
         }
@@ -533,7 +600,7 @@ function toggleColorPicker(target: PickerTarget): void {
   });
 }
 
-const VIEW_ORDER: Record<MenuView, number> = { main: 0, colors: 1, surface: 2, pins: 2 };
+const VIEW_ORDER: Record<MenuView, number> = { main: 0, colors: 1, surface: 2, logo: 2, pins: 2 };
 let currentView: MenuView = 'main';
 let surfaceTarget: SurfaceTarget = 'stickers';
 let surfaceCodeTimer: number | undefined;
@@ -613,6 +680,7 @@ function setMenuView(view: MenuView, animate = true): void {
     ['main', mainMenu],
     ['colors', colorsMenu],
     ['surface', surfaceMenu],
+    ['logo', logoMenu],
     ['pins', pinsMenu],
   ];
   for (const [name, el] of views) {
@@ -645,6 +713,8 @@ function sanitizeCustom(raw: unknown): CustomTheme | null {
     metallic: typeof rec.metallic === 'boolean' ? rec.metallic : false,
     logo: typeof rec.logo === 'boolean' ? rec.logo : true,
     logoColor: isHex(rec.logoColor) ? rec.logoColor.toLowerCase() : null,
+    logoFilmColor: isHex(rec.logoFilmColor) ? rec.logoFilmColor.toLowerCase() : null,
+    logoOutline: normalizeLogoOutline(rec.logoOutline as number | null | undefined),
     stickerCss,
     stickerAlign: Boolean(stickerCss && !stickerInset && rec.stickerAlign === true),
     stickerFaceRot: stickerCss && !stickerInset ? normalizeFaceRot(rec.stickerFaceRot as number[] | null | undefined) : null,
@@ -1497,21 +1567,46 @@ function syncCustomUI(): void {
   const effectiveLogo = custom.logoColor ?? autoLogoColorForCustom(custom);
   const cssPattern = !custom.metallic ? (custom.stickerCss?.trim() || null) : null;
   const plasticPattern = !custom.metallic ? (custom.plasticCss?.trim() || null) : null;
-  setDotPreview(stickersDot, custom.stickers, cssPattern, 'dot-st', Boolean(custom.stickerInset), false);
+  setDotPreview(stickersDot, custom.metallic ? stripHexAlpha(custom.stickers) : custom.stickers, cssPattern, 'dot-st', Boolean(custom.stickerInset), false);
   setDotPreview(plasticDot, custom.plastic, plasticPattern, 'dot-pl', false, true);
+  logoNavDot.style.setProperty('--dot-bg', effectiveLogo);
+  logoNav.dataset.off = String(!custom.logo);
   logoDot.style.setProperty('--dot-bg', effectiveLogo);
+  logoFilmDot.style.setProperty('--dot-bg', custom.logoFilmColor ?? 'transparent');
   customSwatch.style.setProperty('--custom-dot', custom.stickers);
   stickersLabel.dataset.alt = String(custom.metallic);
   stickersLabel.querySelector('.swap-a')?.setAttribute('aria-hidden', String(custom.metallic));
   stickersLabel.querySelector('.swap-b')?.setAttribute('aria-hidden', String(!custom.metallic));
+  stickersPick.classList.toggle('nav-pick', !custom.metallic);
+  if (custom.metallic) {
+    stickersPick.setAttribute('aria-haspopup', 'dialog');
+    stickersPick.setAttribute('aria-expanded', String(pickerModule?.getActivePickerTarget() === 'finish'));
+    stickersPick.title = 'Choose metallic finish color';
+  } else {
+    stickersPick.removeAttribute('aria-haspopup');
+    stickersPick.removeAttribute('aria-expanded');
+    stickersPick.title = 'Edit stickers color or pattern';
+  }
   bodyPick.disabled = custom.metallic;
   bodyPick.dataset.disabled = String(custom.metallic);
   metallicButton.setAttribute('aria-pressed', String(custom.metallic));
   logoButton.setAttribute('aria-pressed', String(custom.logo));
+  logoAutoButton.disabled = !custom.logo;
+  logoAutoButton.setAttribute('aria-pressed', String(custom.logo && custom.logoColor === null));
   logoPick.disabled = !custom.logo;
   logoPick.dataset.disabled = String(!custom.logo);
-  logoPick.title = custom.logoColor ? `Logo color (${custom.logoColor})` : 'Choose logo color (auto contrast)';
-  logoAutoButton.hidden = !custom.logo || custom.logoColor === null;
+  logoPick.title = custom.logoColor ? `Logo solid color (${custom.logoColor})` : 'Color on logo sticker solid mark (auto contrast)';
+  logoFilmPick.disabled = !custom.logo;
+  logoFilmPick.dataset.disabled = String(!custom.logo);
+  logoFilmPick.title = custom.logoFilmColor
+    ? `Logo transparent area color (${custom.logoFilmColor})`
+    : 'Color on logo sticker transparent area (clear)';
+  logoFilmClear.hidden = !custom.logo || !custom.logoFilmColor;
+  const outlinePct = Math.round((custom.logoOutline ?? 1) * 100);
+  logoOutlineField.dataset.disabled = String(!custom.logo);
+  logoOutlineSlider.disabled = !custom.logo;
+  if (document.activeElement !== logoOutlineSlider) logoOutlineSlider.value = String(outlinePct);
+  logoOutlineVal.textContent = `${outlinePct}%`;
   if (currentView === 'surface') syncSurfaceUI();
   syncSavedActive();
   syncOpenPicker();
@@ -1533,6 +1628,10 @@ function applyCustom(next: Partial<CustomTheme>, { save = true, immediateFavicon
     logoColor: 'logoColor' in next
       ? (next.logoColor ? next.logoColor.toLowerCase() : null)
       : custom.logoColor,
+    logoFilmColor: 'logoFilmColor' in next
+      ? (next.logoFilmColor ? next.logoFilmColor.toLowerCase() : null)
+      : (custom.logoFilmColor ?? null),
+    logoOutline: normalizeLogoOutline('logoOutline' in next ? next.logoOutline : custom.logoOutline),
     stickerCss,
     stickerAlign: Boolean(stickerCss && !stickerInset && ('stickerAlign' in next ? next.stickerAlign : custom.stickerAlign)),
     stickerFaceRot: stickerCss && !stickerInset
@@ -1545,6 +1644,7 @@ function applyCustom(next: Partial<CustomTheme>, { save = true, immediateFavicon
       ? normalizeFaceRot('plasticFaceRot' in next ? next.plasticFaceRot : custom.plasticFaceRot)
       : null,
   };
+  if (custom.logoFilmColor) lastLogoFilmRgb = stripHexAlpha(custom.logoFilmColor);
   cube.setCustomTheme(custom);
   if (cube.renderer.theme === 'custom') cube.toggleLogo(custom.logo);
   syncCustomUI();
@@ -1648,10 +1748,11 @@ colorsSave.addEventListener('click', () => {
 colorsPins.addEventListener('click', () => setMenuView('pins'));
 pinsBack.addEventListener('click', () => setMenuView('colors'));
 surfaceBack.addEventListener('click', () => setMenuView('colors'));
+logoBack.addEventListener('click', () => setMenuView('colors'));
 colorsBack.addEventListener('click', () => setMenuView('main'));
 window.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
-  if (currentView === 'pins' || currentView === 'surface') {
+  if (currentView === 'pins' || currentView === 'surface' || currentView === 'logo') {
     event.preventDefault();
     setMenuView('colors');
   } else if (currentView === 'colors') {
@@ -1660,8 +1761,12 @@ window.addEventListener('keydown', (event) => {
   }
 });
 
-stickersPick.addEventListener('click', () => openSurfaceMenu('stickers'));
+stickersPick.addEventListener('click', () => {
+  if (custom.metallic) toggleColorPicker('finish');
+  else openSurfaceMenu('stickers');
+});
 bodyPick.addEventListener('click', () => openSurfaceMenu('plastic'));
+logoNav.addEventListener('click', () => setMenuView('logo'));
 
 surfaceColorBtn.addEventListener('click', () => toggleColorPicker(surfaceTarget));
 
@@ -1810,10 +1915,33 @@ logoButton.addEventListener('click', () => {
 });
 
 logoPick.addEventListener('click', () => toggleColorPicker('logo'));
+logoFilmPick.addEventListener('click', () => toggleColorPicker('logo-film'));
+
+logoFilmClear.addEventListener('click', () => {
+  if (cube.renderer.theme !== 'custom') applyTheme('custom');
+  applyCustom({ logoFilmColor: null }, { immediateFavicon: false });
+});
 
 logoAutoButton.addEventListener('click', () => {
+  if (!custom.logo) return;
   if (cube.renderer.theme !== 'custom') applyTheme('custom');
-  applyCustom({ logoColor: null }, { immediateFavicon: false });
+  if (custom.logoColor === null) {
+    applyCustom({ logoColor: autoLogoColorForCustom(custom) }, { immediateFavicon: false });
+  } else {
+    applyCustom({ logoColor: null }, { immediateFavicon: false });
+  }
+});
+
+logoOutlineSlider.addEventListener('input', () => {
+  if (cube.renderer.theme !== 'custom') applyTheme('custom');
+  const next = normalizeLogoOutline(Number(logoOutlineSlider.value) / 100);
+  applyCustom({ logoOutline: next }, { immediateFavicon: false });
+});
+
+logoOutlineField.addEventListener('dblclick', () => {
+  if (!custom.logo) return;
+  if (cube.renderer.theme !== 'custom') applyTheme('custom');
+  applyCustom({ logoOutline: null }, { immediateFavicon: false });
 });
 
 let shareResetTimer: number | undefined;

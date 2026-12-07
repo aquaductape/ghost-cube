@@ -188,11 +188,13 @@
         </div>
 
         <div class="group logo-controls" role="group" aria-label="Logo customization">
-          <button id="custom-logo" class="pill" aria-pressed="true" title="Toggle logos on cube">Logo</button>
-          <button type="button" class="color-pick dot-only" id="logo-pick" aria-haspopup="dialog" aria-expanded="false" aria-label="Choose logo color" title="Choose logo color (auto contrast by default)">
-            <span class="pick-dot" id="logo-dot" aria-hidden="true"></span>
+          <button type="button" class="color-pick nav-pick" id="logo-nav" title="Customize cube logos">
+            <span class="pick-dot" id="logo-nav-dot" aria-hidden="true"></span>
+            <span class="pick-label">Logo</span>
+            <svg class="nav-chevron" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4.5 2.5L8 6l-3.5 3.5"/>
+            </svg>
           </button>
-          <button id="logo-color-auto" class="auto-btn" hidden aria-label="Reset logo color to auto contrast" title="Reset logo color to auto contrast">Auto</button>
         </div>
 
         <div class="group share-controls">
@@ -238,6 +240,42 @@
             </svg>
           </button>
         </div>
+      </div>
+    </div>
+
+    <div class="menu-view menu-logo" hidden inert>
+      <div class="surface-head">
+        <button id="logo-back" class="icon" aria-label="Back to color editor" title="Back (Esc)">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12.5 5L7.5 10l5 5"/>
+          </svg>
+        </button>
+        <span class="surface-title">Logo</span>
+        <button type="button" id="custom-logo" class="pill" aria-pressed="true" title="Show or hide logos on cube">Show</button>
+        <button type="button" id="logo-color-auto" class="pill" aria-pressed="true" title="Automatically contrast logo color against surface">Auto contrast</button>
+      </div>
+
+      <div class="logo-row">
+        <button type="button" class="color-pick" id="logo-pick" aria-haspopup="dialog" aria-expanded="false" title="Color on logo sticker solid mark">
+          <span class="pick-dot" id="logo-dot" aria-hidden="true"></span>
+          <span class="pick-label">Solid</span>
+        </button>
+        <div class="logo-film-group">
+          <button type="button" class="color-pick" id="logo-film-pick" aria-haspopup="dialog" aria-expanded="false" title="Color on logo sticker transparent area">
+            <span class="pick-dot" id="logo-film-dot" aria-hidden="true"></span>
+            <span class="pick-label">Transparent</span>
+          </button>
+          <button type="button" id="logo-film-clear" class="logo-clear-btn" hidden aria-label="Clear transparent area color" title="Reset transparent area to clear vinyl">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>
+            </svg>
+          </button>
+        </div>
+        <label class="logo-outline-field" id="logo-outline-field" for="logo-outline" title="Logo sticker outline strength (0%–200%)">
+          <span class="logo-outline-label">Outline</span>
+          <input type="range" id="logo-outline" class="logo-outline-slider" min="0" max="200" step="5" value="100" aria-label="Sticker outline strength">
+          <span class="logo-outline-val" id="logo-outline-val">100%</span>
+        </label>
       </div>
     </div>
 

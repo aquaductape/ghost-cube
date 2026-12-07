@@ -8,13 +8,13 @@ import { formatOklch, getCssColorSupport, hexAlpha, hexToOklch, oklchToHex, pars
 import type { ColorInput, CssColorSupport, Oklch } from './color';
 import { getCssToSvg, isCssBackgroundInput, isSvgMarkup, loadCssToSvg, normalizeCssBackground } from './css-svg-loader';
 import type { CssToSvgResult, ImageSize } from './css-svg-loader';
-import { BUILTIN_CUSTOM_BASES, STICKER_TEX_SIZE, THEMES, autoLogoColorForCustom, decodeCustomTheme, encodeCustomTheme, normalizeFaceRot } from './renderer';
+import { BUILTIN_CUSTOM_BASES, STICKER_TEX_SIZE, THEMES, autoLogoColorForCustom, decodeCustomTheme, encodeCustomTheme, normalizeFaceRot, normalizeLogoOutline } from './renderer';
 import type { CustomTheme, FaceRotations, ThemeName } from './renderer';
 import { defaultInsetCss } from './sticker-inset-loader';
 
 type BuiltinTheme = keyof typeof THEMES;
 export type MainSlots = [string, string, string];
-export type MenuView = 'main' | 'colors' | 'surface' | 'pins';
+export type MenuView = 'main' | 'colors' | 'surface' | 'logo' | 'pins';
 
 export interface SavedColorSnapshot extends CustomTheme {
   readonly index: number;
@@ -45,6 +45,8 @@ export interface ColorPatch {
   metallic?: boolean;
   logo?: boolean;
   logoColor?: ColorInput | 'auto' | null;
+  logoFilmColor?: ColorInput | 'clear' | null;
+  logoOutline?: number | null;
 }
 
 export interface ColorStateSnapshot {
@@ -67,6 +69,8 @@ export interface ColorStateSnapshot {
   readonly metallic: boolean;
   readonly logo: boolean;
   readonly logoColor: string | null;
+  readonly logoFilmColor: string | null;
+  readonly logoOutline: number;
   readonly effectiveLogoColor: string;
   readonly oklch: {
     readonly stickers: Oklch;
@@ -211,6 +215,8 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       metallic: eff.metallic,
       logo: eff.logo,
       logoColor: eff.logoColor,
+      logoFilmColor: eff.logoFilmColor ?? null,
+      logoOutline: eff.logoOutline ?? 1,
       effectiveLogoColor,
       oklch: {
         stickers: hexToOklch(eff.stickers),
@@ -452,6 +458,14 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       if ('logoColor' in rec && rec.logoColor !== undefined) {
         patch.logoColor = resolveLogoColor(rec.logoColor);
       }
+      if ('logoFilmColor' in rec && rec.logoFilmColor !== undefined) {
+        patch.logoFilmColor = rec.logoFilmColor === null || rec.logoFilmColor === 'clear'
+          ? null
+          : resolveColor(rec.logoFilmColor, 'logo film');
+      }
+      if ('logoOutline' in rec && rec.logoOutline !== undefined) {
+        patch.logoOutline = normalizeLogoOutline(rec.logoOutline);
+      }
       return editCustom(patch);
     }
 
@@ -538,7 +552,14 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
 
     line(`  Metallic   ${snap.metallic ? 'on' : 'off'}`, 'opacity:0.85;');
 
-    parts.push(`%c  Logo       %c %c ${snap.logo ? (snap.logoColor ? `on · ${snap.logoColor}` : `on · auto (${snap.effectiveLogoColor})`) : 'off'}\n`);
+    const logoParts = snap.logo
+      ? [
+        snap.logoColor ? `on · ${snap.logoColor}` : `on · auto (${snap.effectiveLogoColor})`,
+        ...(snap.logoFilmColor ? [`film ${snap.logoFilmColor}`] : []),
+        ...(Math.abs(snap.logoOutline - 1) > 0.005 ? [`outline ${Math.round(snap.logoOutline * 100)}%`] : []),
+      ].join(' · ')
+      : 'off';
+    parts.push(`%c  Logo       %c %c ${logoParts}\n`);
     styles.push('opacity:0.75;', swatchStyle(snap.effectiveLogoColor), '');
 
     parts.push('\n%c  Main slots ');
@@ -564,7 +585,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
     parts.push('\n');
     line("  cube.color('black' | 'white' | 'silver' | '#hex' | 'oklch(...)' | 'background: ...' | '<svg>...</svg>' | { ... })", 'opacity:0.68;');
     line('  cube.colors.stickers(c)  .css(css|null)  .svg(svg|null)  .align(bool?)  .body(c)  .bodyAlign(bool?)  .metallic(bool?)', 'opacity:0.68;');
-    line('  cube.colors.logo(bool|c|"auto")  .random()  .save()  .pin(1..3, id?)  .share()  .open("colors"|"surface"|"pins")', 'opacity:0.68;');
+    line('  cube.colors.logo(bool|c|"auto")  .random()  .save()  .pin(1..3, id?)  .share()  .open("colors"|"surface"|"logo"|"pins")', 'opacity:0.68;');
 
     console.log(parts.join(''), ...styles);
     return snap;
@@ -661,6 +682,8 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
         metallic,
         logo: true,
         logoColor: null,
+        logoFilmColor: null,
+        logoOutline: null,
       });
     },
     import(codeOrUrl) {
@@ -740,7 +763,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       return [...bridge.getMainSlots()] as MainSlots;
     },
     open(view = 'colors') {
-      if (view === 'colors' || view === 'surface') {
+      if (view === 'colors' || view === 'surface' || view === 'logo') {
         const active = bridge.getTheme();
         if (active !== 'custom') bridge.applyCustom(BUILTIN_CUSTOM_BASES[active], { save: false });
       }

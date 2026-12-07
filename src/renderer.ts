@@ -206,12 +206,20 @@ export function normalizeFaceRot(rot: readonly number[] | null | undefined): Fac
   return any ? out : null;
 }
 
+export function normalizeLogoOutline(value: number | null | undefined): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  const clamped = clamp(Math.round(value * 100) / 100, 0, 2);
+  return Math.abs(clamped - 1) < 0.005 ? null : clamped;
+}
+
 export interface CustomTheme {
   stickers: string;             // #rrggbb or #rrggbbaa (solid/translucent color, or backing under CSS pattern)
   plastic: string;              // #rrggbb or #rrggbbaa (solid/translucent color, or backing under CSS pattern)
   metallic: boolean;
   logo: boolean;
   logoColor: string | null;     // null = automatic contrast against stickers (#rrggbb or #rrggbbaa)
+  logoFilmColor?: string | null; // null = clear vinyl sheen; #rrggbb/#rrggbbaa = tint on transparent cutout area
+  logoOutline?: number | null;  // null/1 = default built-in outline strength; 0..2 = custom strength (0%..200%)
   stickerCss?: string | null;   // optional CSS background/gradient/image or <svg> for stickers
   stickerAlign?: boolean;       // line up sticker pattern seamlessly across adjacent cube faces
   stickerFaceRot?: FaceRotations | null; // per-face 90° CW rotations [R, L, F, B, D, U]
@@ -227,6 +235,8 @@ export const DEFAULT_CUSTOM_THEME: CustomTheme = {
   metallic: false,
   logo: true,
   logoColor: null,
+  logoFilmColor: null,
+  logoOutline: null,
   stickerCss: null,
   stickerAlign: false,
   stickerFaceRot: null,
@@ -239,9 +249,9 @@ export const DEFAULT_CUSTOM_THEME: CustomTheme = {
 // Custom-theme equivalents of each built-in finish, used to seed the color
 // editor from whichever built-in finish was active when entering Customize.
 export const BUILTIN_CUSTOM_BASES: Record<keyof typeof THEMES, CustomTheme> = {
-  black: { stickers: '#1a1c20', plastic: '#f7f6f3', metallic: false, logo: true, logoColor: null, stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false, plasticCss: null, plasticAlign: false, plasticFaceRot: null },
-  white: { stickers: '#e7e4dc', plastic: '#15171c', metallic: false, logo: true, logoColor: null, stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false, plasticCss: null, plasticAlign: false, plasticFaceRot: null },
-  silver: { stickers: '#f4f5f7', plastic: '#15171c', metallic: true, logo: true, logoColor: null, stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false, plasticCss: null, plasticAlign: false, plasticFaceRot: null },
+  black: { stickers: '#1a1c20', plastic: '#f7f6f3', metallic: false, logo: true, logoColor: null, logoFilmColor: null, logoOutline: null, stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false, plasticCss: null, plasticAlign: false, plasticFaceRot: null },
+  white: { stickers: '#e7e4dc', plastic: '#15171c', metallic: false, logo: true, logoColor: null, logoFilmColor: null, logoOutline: null, stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false, plasticCss: null, plasticAlign: false, plasticFaceRot: null },
+  silver: { stickers: '#f4f5f7', plastic: '#15171c', metallic: true, logo: true, logoColor: null, logoFilmColor: null, logoOutline: null, stickerCss: null, stickerAlign: false, stickerFaceRot: null, stickerInset: false, plasticCss: null, plasticAlign: false, plasticFaceRot: null },
 };
 
 export function autoLogoColor(stickersHex: string): string {
@@ -249,14 +259,20 @@ export function autoLogoColor(stickersHex: string): string {
 }
 
 export function autoLogoColorForCustom(custom: CustomTheme): string {
+  let surfaceHex: string;
   if (!custom.metallic && custom.stickerInset && custom.stickerCss) {
     const insetMod = getStickerInset();
-    if (insetMod) {
-      const spec = insetMod.parseLinearGradientSpec(custom.stickerCss);
-      if (spec) return autoLogoColor(insetMod.insetCenterHex(spec, custom.plastic));
-    }
+    const spec = insetMod ? insetMod.parseLinearGradientSpec(custom.stickerCss) : null;
+    surfaceHex = spec && insetMod
+      ? insetMod.insetCenterHex(spec, custom.plastic)
+      : compositeHex(custom.stickers, custom.plastic);
+  } else {
+    surfaceHex = custom.metallic ? stripHexAlpha(custom.stickers) : compositeHex(custom.stickers, custom.plastic);
   }
-  return autoLogoColor(compositeHex(custom.stickers, custom.plastic));
+  if (custom.logoFilmColor) {
+    surfaceHex = compositeHex(custom.logoFilmColor, surfaceHex);
+  }
+  return autoLogoColor(surfaceHex);
 }
 
 function encodeBase64Url(text: string): string {
@@ -279,8 +295,8 @@ function decodeBase64Url(encoded: string): string | null {
 }
 
 // Compact shareable code:
-//   "<stickers>-<plastic>[-<logoColor>]-<m|p><1|0>[a|i][r<6×0-3>][b][q<6×0-3>][~<b64(stickerCss)>][~<b64(plasticCss)>]"
-// Omits <logoColor> when using automatic contrast, omits align/inset/rotation flags when off,
+//   "<stickers>-<plastic>[-<logoColor>]-<m|p><1|0>[a|i][r<6×0-3>][b][q<6×0-3>][f<filmHex>][o<0-200>][~<b64(stickerCss)>][~<b64(plasticCss)>]"
+// Omits <logoColor> when using automatic contrast, omits align/inset/rotation/film/outline flags when default,
 // and omits ~<css> segments for solid colours (100% backward-compatible).
 export function encodeCustomTheme(custom: CustomTheme): string {
   const s = custom.stickers.replace(/^#/, '').toLowerCase();
@@ -293,7 +309,10 @@ export function encodeCustomTheme(custom: CustomTheme): string {
     ? (custom.stickerInset ? 'i' : `${custom.stickerAlign ? 'a' : ''}${sRot ? `r${sRot.join('')}` : ''}`)
     : '';
   const plasticFlag = pCss ? `${custom.plasticAlign ? 'b' : ''}${pRot ? `q${pRot.join('')}` : ''}` : '';
-  const mode = `${custom.metallic ? 'm' : 'p'}${custom.logo ? '1' : '0'}${stickerFlag}${plasticFlag}`;
+  const filmFlag = custom.logoFilmColor ? `f${custom.logoFilmColor.replace(/^#/, '').toLowerCase()}` : '';
+  const outlineNorm = normalizeLogoOutline(custom.logoOutline);
+  const outlineFlag = outlineNorm !== null ? `o${Math.round(outlineNorm * 100)}` : '';
+  const mode = `${custom.metallic ? 'm' : 'p'}${custom.logo ? '1' : '0'}${stickerFlag}${plasticFlag}${filmFlag}${outlineFlag}`;
   const base = custom.logoColor
     ? `${s}-${p}-${custom.logoColor.replace(/^#/, '').toLowerCase()}-${mode}`
     : `${s}-${p}-${mode}`;
@@ -308,7 +327,7 @@ export function decodeCustomTheme(code: string): CustomTheme | null {
   const parts = trimmed.split('~');
   if (parts.length > 3) return null;
   const basePart = parts[0];
-  const m = /^([0-9a-f]{6}(?:[0-9a-f]{2})?)-([0-9a-f]{6}(?:[0-9a-f]{2})?)(?:-([0-9a-f]{6}(?:[0-9a-f]{2})?|auto))?(?:-([mp])([01])?([ai])?(?:r([0-3]{6}))?(b)?(?:q([0-3]{6}))?)?$/i.exec(basePart);
+  const m = /^([0-9a-f]{6}(?:[0-9a-f]{2})?)-([0-9a-f]{6}(?:[0-9a-f]{2})?)(?:-([0-9a-f]{6}(?:[0-9a-f]{2})?|auto))?(?:-([mp])([01])?([ai])?(?:r([0-3]{6}))?(b)?(?:q([0-3]{6}))?(?:f([0-9a-f]{6}(?:[0-9a-f]{2})?))?(?:o(\d{1,3}))?)?$/i.exec(basePart);
   if (!m) return null;
 
   let stickerCss: string | null = null;
@@ -345,12 +364,16 @@ export function decodeCustomTheme(code: string): CustomTheme | null {
   const plasticFaceRot = plasticCss && m[9]
     ? normalizeFaceRot([...m[9]].map(Number))
     : null;
+  const logoFilmColor = m[10] ? `#${m[10].toLowerCase()}` : null;
+  const logoOutline = m[11] !== undefined ? normalizeLogoOutline(Number(m[11]) / 100) : null;
   return {
     stickers,
     plastic,
     metallic,
     logo,
     logoColor,
+    logoFilmColor,
+    logoOutline,
     stickerCss,
     stickerAlign,
     stickerFaceRot,
@@ -885,13 +908,14 @@ function decalNode(decal: Decal, defs: SVGDefsElement): DecalNode {
     defs.append(clip, sheen);
 
     const filmGroup = el('g', { class: 'sticker-film' });
+    const tint = el('path', { class: 'film-tint', d });
     const body = el('path', { class: 'film-body', d, fill: `url(#${sheenId})` });
     const bevel = el('g', { 'clip-path': `url(#${clipId})` });
     const shadow = el('path', { class: 'film-shadow', d, fill: 'none', 'stroke-width': 5.5, 'stroke-linejoin': 'round' });
     const highlight = el('path', { class: 'film-highlight', d, fill: 'none', 'stroke-width': 5.5, 'stroke-linejoin': 'round' });
     const edge = el('path', { class: 'film-edge', d, fill: 'none', 'stroke-width': 2.2, 'stroke-linejoin': 'round' });
     bevel.append(shadow, highlight);
-    filmGroup.append(body, bevel, edge);
+    filmGroup.append(tint, body, bevel, edge);
     group.append(filmGroup);
     film = { sheen, highlight, shadow, radius };
   }
@@ -1176,18 +1200,23 @@ export class Renderer {
       || (this.#hasActivePlasticCss && this.#plasticSlot.hasAnimatedImage);
   }
   get isPlated(): boolean { return this.#theme === 'silver' || (this.#theme === 'custom' && this.#custom.metallic); }
-  get isDarkSurface(): boolean {
-    if (this.#theme === 'black') return true;
-    if (this.#theme !== 'custom') return false;
+  #surfaceHexForCustom(): string {
     if (!this.#custom.metallic && this.#custom.stickerInset && this.#stickerInsetSpec) {
       const insetMod = getStickerInset();
-      if (insetMod) return isDarkHex(insetMod.insetCenterHex(this.#stickerInsetSpec, this.#custom.plastic));
+      if (insetMod) return insetMod.insetCenterHex(this.#stickerInsetSpec, this.#custom.plastic);
     }
     if (this.#hasActiveStickerCss && this.#stickerSlot.result && !this.#stickerSlot.result.opaque) {
       const rep = this.#stickerSlot.result.representativeColor;
-      return isDarkHex(compositeHex(rep ? `${stripHexAlpha(rep)}80` : '#00000000', this.#custom.plastic));
+      return compositeHex(rep ? `${stripHexAlpha(rep)}80` : '#00000000', this.#custom.plastic);
     }
-    return isDarkHex(compositeHex(this.#custom.stickers, this.#custom.plastic));
+    return this.#custom.metallic
+      ? stripHexAlpha(this.#custom.stickers)
+      : compositeHex(this.#custom.stickers, this.#custom.plastic);
+  }
+  get isDarkSurface(): boolean {
+    if (this.#theme === 'black') return true;
+    if (this.#theme !== 'custom') return false;
+    return isDarkHex(this.#surfaceHexForCustom());
   }
   get #hasActiveStickerCss(): boolean {
     return this.#theme === 'custom' && !this.#custom.metallic && this.#stickerSlot.active;
@@ -1202,14 +1231,55 @@ export class Renderer {
   get unit(): number { return this.focal / CAMERA; }
 
   #syncSurface(): void {
+    const dark = this.isDarkSurface;
     this.#svg.dataset.theme = this.#theme;
-    this.#svg.dataset.surface = this.isDarkSurface ? 'dark' : 'light';
+    this.#svg.dataset.surface = dark ? 'dark' : 'light';
+
     if (this.#theme === 'custom' && this.#custom.logoColor) {
       this.#svg.dataset.logoCustom = 'true';
       this.#svg.style.setProperty('--custom-decal', this.#custom.logoColor);
+    } else if (this.#theme === 'custom' && this.#custom.logoFilmColor) {
+      // Auto contrast adapts to the logo's custom film tint composited over the sticker.
+      this.#svg.dataset.logoCustom = 'true';
+      this.#svg.style.setProperty(
+        '--custom-decal',
+        autoLogoColor(compositeHex(this.#custom.logoFilmColor, this.#surfaceHexForCustom())),
+      );
     } else {
       delete this.#svg.dataset.logoCustom;
       this.#svg.style.removeProperty('--custom-decal');
+    }
+
+    if (this.#theme === 'custom' && this.#custom.logoFilmColor) {
+      this.#svg.dataset.logoFilm = 'true';
+      this.#svg.style.setProperty('--custom-decal-film', this.#custom.logoFilmColor);
+    } else {
+      delete this.#svg.dataset.logoFilm;
+      this.#svg.style.removeProperty('--custom-decal-film');
+    }
+
+    const outline = this.#theme === 'custom' ? normalizeLogoOutline(this.#custom.logoOutline) : null;
+    if (outline !== null) {
+      this.#svg.dataset.logoOutline = 'custom';
+      let shA: number, hiA: number, edA: number;
+      if (outline <= 1) {
+        shA = (dark ? 0.16 : 0.13) * outline;
+        hiA = (dark ? 0.055 : 0.52) * outline;
+        edA = (dark ? 0.018 : 0.08) * outline;
+      } else {
+        const t = outline - 1;
+        shA = dark ? 0.16 + 0.36 * t : 0.13 + 0.35 * t;
+        hiA = dark ? 0.055 + 0.485 * t : 0.52 + 0.43 * t;
+        edA = dark ? 0.018 + 0.282 * t : 0.08 + 0.36 * t;
+      }
+      this.#svg.style.setProperty('--logo-film-shadow', shA < 0.002 ? 'none' : dark ? `rgb(0 0 0 / ${shA.toFixed(3)})` : `rgb(28 24 20 / ${shA.toFixed(3)})`);
+      this.#svg.style.setProperty('--logo-film-highlight', hiA < 0.002 ? 'none' : `rgb(255 255 255 / ${hiA.toFixed(3)})`);
+      this.#svg.style.setProperty('--logo-film-edge', edA < 0.002 ? 'none' : dark ? `rgb(255 255 255 / ${edA.toFixed(3)})` : `rgb(64 58 52 / ${edA.toFixed(3)})`);
+    } else {
+      delete this.#svg.dataset.logoOutline;
+      this.#svg.style.removeProperty('--logo-film-shadow');
+      this.#svg.style.removeProperty('--logo-film-highlight');
+      this.#svg.style.removeProperty('--logo-film-edge');
     }
   }
 
@@ -2907,9 +2977,11 @@ export class Renderer {
     node.film.sheen.setAttribute('x2', (-dx * r).toFixed(1));
     node.film.sheen.setAttribute('y2', (-dy * r).toFixed(1));
     const dark = this.isDarkSurface;
-    node.film.sheen.children[0].setAttribute('stop-opacity', (dark ? 0.008 + 0.016 * lit : 0.03 + 0.05 * lit).toFixed(3));
-    node.film.sheen.children[1].setAttribute('stop-opacity', dark ? '0.004' : '0.015');
-    node.film.sheen.children[2].setAttribute('stop-opacity', dark ? '0.006' : '0.025');
+    const outline = this.#theme === 'custom' ? (this.#custom.logoOutline ?? 1) : 1;
+    const sheenScale = Math.min(1, clamp(outline, 0, 2));
+    node.film.sheen.children[0].setAttribute('stop-opacity', ((dark ? 0.008 + 0.016 * lit : 0.03 + 0.05 * lit) * sheenScale).toFixed(3));
+    node.film.sheen.children[1].setAttribute('stop-opacity', ((dark ? 0.004 : 0.015) * sheenScale).toFixed(3));
+    node.film.sheen.children[2].setAttribute('stop-opacity', ((dark ? 0.006 : 0.025) * sheenScale).toFixed(3));
   }
 
   // Rotation and translation taking a piece's own coordinates to view space.
