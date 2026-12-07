@@ -1,5 +1,7 @@
 @import "./tokens.css";
 @import "./cube.css";
+@source not "../src/dev/PatternEditor.tsx";
+@source not "../src/dev/GradientLab.tsx";
 
 @layer components {
   /* ───── Animated chrome states, pseudo-element swatches, & SVG popover helpers ───── */

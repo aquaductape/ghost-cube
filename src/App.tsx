@@ -1,6 +1,6 @@
 // Root SolidJS 2.0 application shell for Ghost Cube UI chrome.
 
-import { createSignal, onSettled } from 'solid-js';
+import { Loading, createSignal, lazy } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
 import { AboutDialog } from './components/AboutDialog';
 import { BottomNav } from './components/BottomNav';
@@ -12,6 +12,8 @@ import { createCubeStore } from './state/cube-store';
 import { getOrCreateEngine } from './state/engine';
 import { createSchemeStore } from './state/scheme-store';
 import { createThemeStore } from './state/theme-store';
+
+const LazyDevPanel = import.meta.env.DEV ? lazy(() => import('./dev/DevPanel')) : null;
 
 export const App: VoidComponent = () => {
   const engine = getOrCreateEngine();
@@ -26,12 +28,6 @@ export const App: VoidComponent = () => {
 
   const [aboutOpen, setAboutOpen] = createSignal(false);
 
-  onSettled(() => {
-    if (import.meta.env.DEV && !document.querySelector('.dev-panel')) {
-      void import('./dev').then(({ devPanel }) => devPanel(engine.input, engine.cube));
-    }
-  });
-
   return (
     <AppContext value={{ engine, scheme, cube, theme }}>
       <TopTools onOpenAbout={() => setAboutOpen(true)} />
@@ -39,6 +35,11 @@ export const App: VoidComponent = () => {
       <Toast />
       <AboutDialog open={aboutOpen()} onClose={() => setAboutOpen(false)} />
       <PopoverHost />
+      {LazyDevPanel && (
+        <Loading>
+          <LazyDevPanel settings={engine.input} cube={engine.cube} />
+        </Loading>
+      )}
     </AppContext>
   );
 };
