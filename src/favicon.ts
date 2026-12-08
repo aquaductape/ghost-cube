@@ -4,7 +4,6 @@
 // assets/favicon.svg is this same drawing saved once for the default finish,
 // so there is an icon before any script has run.
 
-import { mat3 } from './math';
 import type { Vec2 } from './math';
 import type { Puzzle } from './puzzle';
 import { chromaForLightness, hexAlpha, hexToOklch, oklchToHex, stripHexAlpha } from './color';
@@ -72,16 +71,14 @@ export function faviconSvg(
     ? (custom.metallic ? { shapes: 'url(#shine)', between: '#14161b' } : { shapes: custom.stickers, between: custom.plastic })
     : LOOKS[theme];
   const tiles = puzzle.pieces.flatMap((piece) => {
-    // Where the piece sits when solved: at home, its outer layers offset.
-    const solved = mat3.mul(puzzle.frame, mat3.rotation([0, 1, 0], piece.home[1] ? puzzle.ghost : 0));
     return piece.faces.filter((face) => face.shell === FRONT).flatMap((face) => {
       // At favicon scale, sticker outlines keep the black seams crisp and legible.
       const outline = face.sticker?.top ?? face.bevelled.top;
       if (!outline) return [];
       // Looking straight at the face, x runs right and z runs down the page.
-      const points = outline.map((v) => mat3.apply(solved, v)).map(([x, , z]) => `${x.toFixed(3)},${z.toFixed(3)}`);
+      const points = outline.map((v) => puzzle.toShellPoint(piece, v)).map(([x, , z]) => `${x.toFixed(3)},${z.toFixed(3)}`);
       const sharp2d: Vec2[] = (face.sticker?.sharp ?? outline).map((v) => {
-        const [x, , z] = mat3.apply(solved, v);
+        const [x, , z] = puzzle.toShellPoint(piece, v);
         return [x, z];
       });
       return [{ poly: `<polygon points="${points.join(' ')}"/>`, sharp2d, cornerRadius: face.sticker?.cornerRadius ?? 0 }];

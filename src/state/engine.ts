@@ -7,8 +7,16 @@ import { welcome } from '../console';
 import type { ColorCommand, ColorConsoleApi } from '../color-console';
 import { ORBIT_MODES, PICK_MODES, attachControls } from '../controls';
 import type { ControlSettings, OrbitMode, PickMode } from '../controls';
-import { GhostCube } from '../cube';
+import { GhostCube, formatCubeSize, parseCubeSize } from '../cube';
+import type { CubeSize } from '../cube';
 import { Story } from '../story';
+
+const SIZE_BOOT_CAP_MS = 1500;
+
+export function requestedUrlSize(): CubeSize | null {
+  const n = parseCubeSize(new URLSearchParams(location.search).get('size'));
+  return n !== null ? formatCubeSize(n) : null;
+}
 
 export type ConsoleCube = GhostCube & {
   color: ColorCommand;
@@ -46,7 +54,20 @@ export function getOrCreateEngine(): GhostEngine {
   }
 
   const svg = requireEl<SVGSVGElement>('#cube');
-  const cube = new GhostCube(svg);
+  const sharedSize = requestedUrlSize();
+  const sharedCustomSize = sharedSize !== null && sharedSize !== '3x3';
+  const cube = new GhostCube(svg, sharedCustomSize ? { opening: false } : undefined);
+  if (sharedCustomSize) {
+    cube.setBootHold(true, 'size');
+    let capTimer: number | undefined;
+    const cap = new Promise<void>((resolve) => {
+      capTimer = window.setTimeout(resolve, SIZE_BOOT_CAP_MS);
+    });
+    void Promise.race([cube.setSize(sharedSize), cap]).finally(() => {
+      clearTimeout(capTimer);
+      cube.setBootHold(false, 'size');
+    });
+  }
   const initialControls: Partial<ControlSettings> = {};
   if (import.meta.env.DEV) {
     try {

@@ -8,8 +8,7 @@ import type { VoidComponent } from 'solid-js';
 import { hexAlpha, stripHexAlpha } from '../../color';
 import { getCssToSvg, loadCssToSvg } from '../../css-svg-loader';
 import type { ImageSize } from '../../css-svg-loader';
-import { GHOST } from '../../geometry';
-import { dot, mat3 } from '../../math';
+import { dot } from '../../math';
 import type { Vec2, Vec3 } from '../../math';
 import type { Puzzle } from '../../puzzle';
 import { SHELL_UV_UPRIGHT, STICKER_TEX_SIZE, normalizeFaceRot } from '../../renderer';
@@ -78,15 +77,16 @@ function formatPoints(pts: readonly Vec2[]): string {
 
 function projectPolyToFace(
   verts: readonly Vec3[],
-  toShell: readonly number[],
+  puzzle: Puzzle,
+  piece: Puzzle['pieces'][number],
   uv: { across: Vec3; down: Vec3 },
   spec: KociembaFaceSpec,
 ): string {
-  const span = GHOST.half * 2;
+  const span = puzzle.half * 2;
   const pts: Vec2[] = verts.map((v) => {
-    const p = mat3.apply(toShell, v);
-    const u = (dot(p, uv.across) + GHOST.half) / span;
-    const w = (dot(p, uv.down) + GHOST.half) / span;
+    const p = puzzle.toShellPoint(piece, v);
+    const u = (dot(p, uv.across) + puzzle.half) / span;
+    const w = (dot(p, uv.down) + puzzle.half) / span;
     return mapPoint(spec, u, w);
   });
   return formatPoints(pts);
@@ -101,15 +101,13 @@ function getKociembaGeometry(puzzle: Puzzle): readonly FaceGeometry[] {
   const specByShell = new Map(KOCIEMBA_FACES.map((f) => [f.shell, f]));
 
   for (const piece of puzzle.pieces) {
-    const theta = piece.home[1] ? puzzle.ghost : 0;
-    const toShell = mat3.mul(puzzle.frame, mat3.rotation([0, 1, 0], theta));
     for (const face of piece.faces) {
       if (face.shell < 0) continue;
       const spec = specByShell.get(face.shell);
       if (!spec) continue;
       const uv = SHELL_UV_UPRIGHT[face.shell];
-      if (face.plate) platesByShell[face.shell].push(projectPolyToFace(face.plate.top, toShell, uv, spec));
-      if (face.sticker) stickersByShell[face.shell].push(projectPolyToFace(face.sticker.top, toShell, uv, spec));
+      if (face.plate) platesByShell[face.shell].push(projectPolyToFace(face.plate.top, puzzle, piece, uv, spec));
+      if (face.sticker) stickersByShell[face.shell].push(projectPolyToFace(face.sticker.top, puzzle, piece, uv, spec));
     }
   }
 

@@ -265,36 +265,38 @@ export const ColorsMenu: VoidComponent = () => {
           </button>
         </div>
 
-        <div
-          class="flex items-center gap-[6px] pl-[11px] border-l border-line max-sm:pl-0 max-sm:border-l-0"
-          role="group"
-          aria-label="Logo customization"
-        >
-          <button
-            type="button"
-            id="logo-nav"
-            data-off={String(!theme.custom.logo)}
-            title="Customize cube logos"
-            class={[BTN_COLOR_PICK, 'group/nav nav-pick !pr-[7px]']}
-            onClick={() => theme.setMenuView('logo')}
+        <Show when={cube.hasLogos()}>
+          <div
+            class="flex items-center gap-[6px] pl-[11px] border-l border-line max-sm:pl-0 max-sm:border-l-0"
+            role="group"
+            aria-label="Logo customization"
           >
-            <ColorDot
-              id="logo-nav-dot"
-              color={effectiveLogo()}
-              class={!theme.custom.logo ? 'opacity-[0.32]' : undefined}
-            />
-            <span>Logo</span>
-            <ChevronRightIcon class="w-[11px] h-[11px] -ml-[1px] flex-none text-muted transition-[transform,color,opacity] duration-150 group-hover/nav:text-ink group-hover/nav:translate-x-[1.5px]" />
-          </button>
-        </div>
+            <button
+              type="button"
+              id="logo-nav"
+              data-off={String(!theme.custom.logo)}
+              title="Customize cube logos"
+              class={[BTN_COLOR_PICK, 'group/nav nav-pick !pr-[7px]']}
+              onClick={() => theme.setMenuView('logo')}
+            >
+              <ColorDot
+                id="logo-nav-dot"
+                color={effectiveLogo()}
+                class={!theme.custom.logo ? 'opacity-[0.32]' : undefined}
+              />
+              <span>Logo</span>
+              <ChevronRightIcon class="w-[11px] h-[11px] -ml-[1px] flex-none text-muted transition-[transform,color,opacity] duration-150 group-hover/nav:text-ink group-hover/nav:translate-x-[1.5px]" />
+            </button>
+          </div>
+        </Show>
 
         <div class="flex items-center gap-[6px] pl-[11px] border-l border-line max-sm:pl-0 max-sm:border-l-0">
           <button
             id="colors-share"
             type="button"
             data-copied={theme.shareCopied() ? 'true' : undefined}
-            aria-label="Share color code"
-            title="Copy color share link"
+            aria-label={cube.size() !== '3x3' ? `Share ${cube.size().replace('x', '×')} color link` : 'Share color code'}
+            title={cube.size() !== '3x3' ? `Copy ${cube.size().replace('x', '×')} color share link` : 'Copy color share link'}
             class={[
               BTN_ICON,
               { '!text-good !border-good': theme.shareCopied() },

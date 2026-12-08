@@ -23,7 +23,6 @@ import type {
   StickerInsetGeometry,
   StickerInsetModule,
 } from './sticker-inset-loader';
-import { GHOST } from './geometry';
 import type { Decal, Face, Tile } from './geometry';
 import type { Piece, Puzzle } from './puzzle';
 import { Covered } from './covered';
@@ -1120,7 +1119,14 @@ export class Renderer {
     this.#svg = svg;
     this.#puzzle = puzzle;
     const identity = mat3.identity();
-    this.#last = { toView: identity, layerView: [identity, identity, identity], axis: 1, explode: 0, staged: null, offset: null };
+    this.#last = {
+      toView: identity,
+      layerView: puzzle.layers.map(() => identity),
+      axis: 1,
+      explode: 0,
+      staged: null,
+      offset: null,
+    };
     this.#corners = puzzle.pieces.map((piece) => {
       const unique: Vec3[] = [];
       for (const face of piece.faces) {
@@ -1166,7 +1172,7 @@ export class Renderer {
     this.#nodes = puzzle.pieces.map((piece, p) => {
       const group = el('g', { class: `piece ${piece.type}` });
       const part = (name: string, f: number) => el('polygon', { class: name, 'data-p': p, 'data-f': f });
-      const theta = piece.home[1] ? puzzle.ghost : 0;
+      const theta = puzzle.ghostOf(piece.home[1]);
       const toShell = mat3.mul(puzzle.frame, mat3.rotation([0, 1, 0], theta));
       const toLocal = mat3.transpose(toShell);
       const tile = (name: string, f: number, sourceTile: Tile | null): TileNode => {
@@ -1182,15 +1188,15 @@ export class Renderer {
         if (sourceTile && face.shell >= 0) {
           const topVerts = sourceTile.top;
           const origin = scale(topVerts.reduce(add), 1 / topVerts.length);
-          const originShell = mat3.apply(toShell, origin);
-          const span = GHOST.half * 2;
+          const originShell = puzzle.toShellPoint(piece, origin);
+          const span = puzzle.half * 2;
           const facePxPerCubie = STICKER_TEX_SIZE / span;
           const makeFrame = (uv: { across: Vec3; down: Vec3 }): StickerFrame => ({
             origin,
             across: mat3.apply(toLocal, uv.across),
             down: mat3.apply(toLocal, uv.down),
-            u0: (dot(originShell, uv.across) + GHOST.half) * facePxPerCubie,
-            v0: (dot(originShell, uv.down) + GHOST.half) * facePxPerCubie,
+            u0: (dot(originShell, uv.across) + puzzle.half) * facePxPerCubie,
+            v0: (dot(originShell, uv.down) + puzzle.half) * facePxPerCubie,
             pxPerCubie: facePxPerCubie,
           });
           frames = [makeFrame(SHELL_UV_UPRIGHT[face.shell]), makeFrame(SHELL_UV_ALIGNED[face.shell])];
@@ -1263,6 +1269,17 @@ export class Renderer {
     });
     this.setTheme(this.#theme);
     this.resize();
+  }
+
+  dispose(): void {
+    this.clearGhosts();
+    this.#clearCssSlot(this.#stickerSlot);
+    this.#clearCssSlot(this.#plasticSlot);
+    for (const node of this.#stickerInsetDefs) node.remove();
+    this.#stickerInsetDefs = [];
+    this.#gradients.remove();
+    this.#shadow.remove();
+    this.#root.remove();
   }
 
   get theme(): ThemeName { return this.#theme; }
@@ -3783,10 +3800,10 @@ export class Renderer {
     if (part?.world && part.shift) {
       return { world: part.world, shift: offset ? add(part.shift, offset) : part.shift };
     }
-    const layer = layerView[piece.pos[axis] + 1];
+    const layer = layerView[piece.pos[axis] + this.#puzzle.radius];
     const spread = part ? part.spread : explode;
     let world = mat3.mul(layer, piece.rot);
-    let shift = spread ? mat3.apply(layer, scale(piece.pos, spread)) : NONE;
+    let shift = spread && this.#puzzle.radius ? mat3.apply(layer, scale(piece.pos, spread / this.#puzzle.radius)) : NONE;
     if (part?.tumble) {
       // Turned about its own middle: turn it about the puzzle's, then carry
       // it back to where its middle was.
@@ -3813,6 +3830,25 @@ export class Renderer {
   // between stacked or neighboring wedges of uneven size.
   #freeformPaintOrder(pieces: readonly Piece[]): number[] {
     const n = pieces.length;
+    // Bitmask Kahn's topological sort handles up to 31 pieces (3×3×3 = 26).
+    // For larger puzzles (5×5×5 = 98 pieces), bare-minimum centroid depth sort
+    // stays O(n log n) at 60fps.
+    if (n > 31) {
+      const d2 = new Float64Array(n);
+      const order: number[] = new Array(n);
+      for (let p = 0; p < n; p++) {
+        const { world, shift } = this.#placement(pieces[p], p);
+        const mid = this.#middles[p];
+        const cx = world[0] * mid[0] + world[1] * mid[1] + world[2] * mid[2] + shift[0];
+        const cy = world[3] * mid[0] + world[4] * mid[1] + world[5] * mid[2] + shift[1];
+        const cz = world[6] * mid[0] + world[7] * mid[1] + world[8] * mid[2] + shift[2];
+        const dz = cz - CAMERA;
+        d2[p] = cx * cx + cy * cy + dz * dz;
+        order[p] = p;
+      }
+      order.sort((a, b) => d2[b] - d2[a]);
+      return order;
+    }
     const focal = this.focal || 1;
     const verts: Vec3[][] = new Array(n);
     const planes: { nx: number; ny: number; nz: number; d: number; eyeSide: number }[][] = new Array(n);
@@ -4022,13 +4058,22 @@ export class Renderer {
   // Back-to-front list of piece indices for an eye at `eye` (grid coordinates).
   #paintOrder(axis: number, layerRot: readonly Mat3[], eye: Vec3, explode: number): number[] {
     const b = (axis + 1) % 3, c = (axis + 2) % 3;
-    const edge = GHOST.cut + explode / 2;
-    // Far side first; if the eye is level with the middle slab, that goes last.
-    const walk = (e: number) => (e > edge ? [-1, 0, 1] : e < -edge ? [1, 0, -1] : [-1, 1, 0]);
+    const { cuts, layers, radius, size } = this.#puzzle;
+    const step = radius ? explode / radius : 0;
+    // Far side first; if the eye is aligned with a slab, that slab goes last.
+    const walk = (e: number): number[] => {
+      let pivot = 0;
+      while (pivot < cuts.length && e > cuts[pivot] + (pivot - radius + 0.5) * step) pivot++;
+      const out: number[] = [];
+      for (let i = 0; i < pivot; i++) out.push(layers[i]);
+      for (let i = size - 1; i > pivot; i--) out.push(layers[i]);
+      out.push(layers[pivot]);
+      return out;
+    };
     const at = new Map(this.#puzzle.pieces.map((piece, p) => [piece.pos.join(), p]));
     const order: number[] = [];
     for (const i of walk(eye[axis])) {
-      const local = mat3.apply(mat3.transpose(layerRot[i + 1]), eye);
+      const local = mat3.apply(mat3.transpose(layerRot[i + radius]), eye);
       for (const j of walk(local[b])) for (const k of walk(local[c])) {
         const pos = [0, 0, 0];
         pos[axis] = i; pos[b] = j; pos[c] = k;

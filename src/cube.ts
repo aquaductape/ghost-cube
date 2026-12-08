@@ -9,29 +9,53 @@
 
 import { AXES, DEG, QUARTER, add, ease, clamp, mat3, normalize, scale } from './math';
 import type { Easing, Mat3, Vec2, Vec3 } from './math';
+import { GHOST } from './geometry';
 import { Puzzle } from './puzzle';
-import type { Pair, Piece } from './puzzle';
-import { Renderer } from './renderer';
+import type { LayerSigns, Piece } from './puzzle';
+import { BUILTIN_CUSTOM_BASES, Renderer, encodeCustomTheme } from './renderer';
 import type { CustomTheme, Staged, ThemeName } from './renderer';
 import { BURST, BURST_SECONDS, KICK, KICK_AXIS, OPENING_SECONDS, SNAP, burstAt, kickAt, openingAt } from './opening';
 import { CELEBRATE_ECHOES, CELEBRATE_SECONDS, celebrateAt } from './celebration';
 import { CubeletView, SliceView, inspectCube } from './console';
 import type { Facing, FacingFrame } from './console';
 import { randomStateScramble, solveGhostCube } from './solver';
-import type { BreakSimulation } from './break-loader';
+import type { BreakController } from './break-loader';
 import { getBreakPhysics, loadBreakPhysics } from './break-loader';
+import { getGhost4x4, loadGhost4x4 } from './ghost4x4-loader';
+import { getGhost5x5, loadGhost5x5 } from './ghost5x5-loader';
+
+export type CubeSize = `${number}x${number}`;
+
+export function formatCubeSize(n: number): CubeSize {
+  return `${n}x${n}`;
+}
+
+export function parseCubeSize(target: unknown): number | null {
+  if (typeof target === 'number') {
+    return Number.isInteger(target) && target >= 1 ? target : null;
+  }
+  if (typeof target === 'string') {
+    const raw = target.trim().toLowerCase();
+    const m = raw.match(/^(\d+)(?:[x×](\d+))?$/);
+    if (!m) return null;
+    const a = Number(m[1]);
+    const b = m[2] !== undefined ? Number(m[2]) : a;
+    return Number.isInteger(a) && a === b && a >= 1 ? a : null;
+  }
+  return null;
+}
 
 export interface Twist {
-  axis: number;       // the mechanism axis the layers turn about: 0, 1 or 2
-  signs: Pair;        // how the [bottom, top] layers turn, as multiples of `angle`
-  viewSign: number;   // how the whole puzzle turns, as a multiple of `angle`
-  angle: number;      // radians
+  axis: number;        // the mechanism axis the layers turn about: 0, 1 or 2
+  signs: LayerSigns;   // how the non-center layers turn, as multiples of `angle`
+  viewSign: number;    // how the whole puzzle turns, as a multiple of `angle`
+  angle: number;       // radians
 }
 
 // Something waiting its turn to be played. A `scramble` move is part of a
 // shuffle rather than one of the player's own.
 type Queued =
-  | { kind: 'move'; letter: string; turns: number; fast: boolean; scramble: boolean }   // notation, read against the view when played
+  | { kind: 'move'; letter: string; turns: number; depth: number; wide: boolean; fast: boolean; scramble: boolean }   // notation, read against the view when played
   | { kind: 'twist'; twist: Twist; fast: boolean; scramble: boolean }
   | { kind: 'shift' }
   | { kind: 'shuffle' }
@@ -211,16 +235,18 @@ function upright(view: Mat3): Vec3 {
   return scale(AXES[j], view[3 + j] < 0 ? -1 : 1);
 }
 const PERMUTATIONS = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
-const MOVE = /([RLUDFBMESrludfbmesXYZxyz])(2|'|’)?/g;
+const MOVE = /(\d+)?([RLUDFBMESrludfbmesXYZxyz])(w)?(2|'|’)?/g;
 
 // Events: 'change' (detail: { solved }), 'solved' and 'blocked'; 'home' when
 // the view comes to or leaves where realigning takes it (detail: { home },
-// see `atHome`); and around the opening, 'opening' as it begins and 'opened'
-// when it is over (detail: { finished }, false if it was cut short).
+// see `atHome`); 'sizechange' when switching between 3×3 and lazy-loaded 5×5;
+// and around the opening, 'opening' as it begins and 'opened' when it is over
+// (detail: { finished }, false if it was cut short).
 export class GhostCube extends EventTarget {
-  readonly puzzle = new Puzzle();
-  readonly renderer: Renderer;
-  readonly views: Record<ViewName, Mat3>;
+  readonly #svg: SVGSVGElement;
+  #puzzle = new Puzzle();
+  #renderer: Renderer;
+  views: Record<ViewName, Mat3>;
   // The puzzle's way up as it first stands (as Blender's world Z).
   readonly homeUp: Vec3;
   // The way up a turntable spins the puzzle about, in its own terms: its top
@@ -289,15 +315,16 @@ export class GhostCube extends EventTarget {
   #looks: { spread: Tween; opacity: Tween }[] | null = null;
   #bursting: { start: number; strength: number; ghosted: boolean } | null = null;
   #strain: Strain | null = null;
-  #broken: BreakSimulation | null = null;
+  #broken: BreakController | null = null;
   #breakLoading = false;
   #zooming: Tween | null = null;
+  #sizeToken = 0;
   // Smooth envelope and oscillator phase for `lively`, so swaying and breathing
   // wake up and settle to rest with zero frame-to-frame jump.
   #liveRaw = 0;
   #livePhase = 0;
   #lastTick = 0;
-  #bootHold = false;
+  readonly #bootHolds = new Set<string>();
   #safeArea: { top: number; bottom: number } | null = null;
   #frameTargetY = 0;
   #frameTargetScale = 1;
@@ -307,27 +334,154 @@ export class GhostCube extends EventTarget {
   // out for anyone who has asked their system for less motion.
   constructor(svg: SVGSVGElement, { opening = !window.matchMedia('(prefers-reduced-motion: reduce)').matches } = {}) {
     super();
+    this.#svg = svg;
     if (opening) this.#opening = { start: null };
-    this.renderer = new Renderer(svg, this.puzzle);
-    this.renderer.onPatternUpdate = (refreshUi = true) => {
+    this.#renderer = new Renderer(svg, this.#puzzle);
+    this.#renderer.onPatternUpdate = (refreshUi = true) => {
       this.#dirty = true;
       if (refreshUi) this.dispatchEvent(new Event('pattern'));
     };
     this.views = {
       cube: MARKS_IN_FRONT,                                                                      // shell square to you
-      mechanism: mat3.mul(THREE_QUARTER, mat3.mul(rotX(90 * DEG), mat3.transpose(this.puzzle.frame))),  // canonical Front (+Y) square to you
+      mechanism: mat3.mul(THREE_QUARTER, mat3.mul(rotX(90 * DEG), mat3.transpose(this.#puzzle.frame))),  // canonical Front (+Y) square to you
     };
     this.view = this.#homeView = this.views.cube;
     this.homeUp = upright(this.view);
     this.spinUp = this.homeUp;
 
     new ResizeObserver(() => {
-      this.renderer.resize();
+      this.#renderer.resize();
       this.#updateFramingTarget();
       this.#dirty = true;
     }).observe(svg);
     const frame = (now: number) => { this.#tick(now); requestAnimationFrame(frame); };
     requestAnimationFrame(frame);
+  }
+
+  get puzzle(): Puzzle { return this.#puzzle; }
+  get renderer(): Renderer { return this.#renderer; }
+  get size(): CubeSize { return formatCubeSize(this.#puzzle.size); }
+  get hasLogos(): boolean { return this.#puzzle.pieces.some((p) => p.faces.some((f) => f.decal !== null)); }
+
+  // Switch between the default 3×3 Ghost Cube and any lazy-loaded [even]×[even]
+  // (4×4 engine derivative) or [odd]×[odd] (5×5 engine derivative) Ghost Cube.
+  // DevTools console API: `await cube.setSize('4x4')`, `'5x5'`, `'6x6'`, `'7x7'`, `'2x2'`, `'3x3'`.
+  async setSize(target: CubeSize | number | string): Promise<CubeSize> {
+    const want = parseCubeSize(target);
+    if (want === null) {
+      throw new RangeError(`Unsupported Ghost Cube size "${String(target)}". Use an integer >= 1 or "NxN" (e.g. "1x1", "2x2", "3x3", "4x4", "5x5", "6x6", "7x7").`);
+    }
+    if (this.#puzzle.size === want) return this.size;
+
+    const token = ++this.#sizeToken;
+    const config = want === 3
+      ? GHOST
+      : want % 2 === 0
+        ? (await loadGhost4x4()).ghostEvenConfig(want)
+        : (await loadGhost5x5()).ghostOddConfig(want);
+    if (token !== this.#sizeToken) return this.size;
+
+    if (this.#broken) {
+      this.#broken.dispose();
+      this.#broken = null;
+      this.#emit('repaired');
+    }
+    this.#opening = null;
+    this.#celebrating = null;
+    this.#resetting = false;
+    this.#batch = null;
+    this.#queue = [];
+    this.history.length = 0;
+    this.#earlier.length = 0;
+    this.#active = this.#motion = null;
+    this.#viewMotion = null;
+    this.#dragging = false;
+    this.#grab = null;
+    this.#looks = null;
+    this.#bursting = null;
+    this.#strain = null;
+    this.#zooming = null;
+    this.#liveRaw = 0;
+    this.#livePhase = 0;
+    this.#clearShuffle();
+
+    const prev = this.#renderer;
+    const prevTheme = prev.theme;
+    const prevCustom = prev.customTheme;
+    const prevShowLogos = prev.showLogos;
+    const prevZoom = prev.zoom;
+    const prevOffsetY = prev.offsetY;
+    const prevFitScale = prev.fitScale;
+    const prevTexMode = prev.texInstanceMode;
+    const prevOnPatternUpdate = prev.onPatternUpdate;
+
+    prev.dispose();
+
+    this.#puzzle = new Puzzle(config);
+    const next = new Renderer(this.#svg, this.#puzzle);
+    next.showLogos = prevShowLogos;
+    next.texInstanceMode = prevTexMode;
+    next.onPatternUpdate = prevOnPatternUpdate;
+    next.setCustomTheme(prevCustom);
+    next.setTheme(prevTheme);
+    next.setZoom(prevZoom);
+    next.setFraming(prevOffsetY, prevFitScale);
+    this.#renderer = next;
+
+    this.views = {
+      cube: MARKS_IN_FRONT,
+      mechanism: mat3.mul(THREE_QUARTER, mat3.mul(rotX(90 * DEG), mat3.transpose(this.#puzzle.frame))),
+    };
+    this.view = this.#homeView = this.views.cube;
+    this.spinUp = this.homeUp;
+    this.#wasHome = this.atHome;
+    this.#wasSolved = true;
+    this.#updateFramingTarget();
+    this.#dirty = true;
+
+    try {
+      const nextUrl = new URL(location.href);
+      if (want !== 3) nextUrl.searchParams.set('size', this.size);
+      else nextUrl.searchParams.delete('size');
+      if (nextUrl.toString() !== location.href) {
+        history.replaceState(null, '', nextUrl.toString());
+      }
+    } catch { /* ignore history restrictions */ }
+
+    this.#emit('sizechange', { size: this.size });
+    this.#emit('home', { home: this.#wasHome });
+    this.#emit('change', { solved: true });
+
+    if (want !== 3) {
+      console.info(`Ghost Cube: switched to ${want}×${want} (${this.#puzzle.pieces.length} pieces). Use cube.share() for a shareable link or cube.setSize("3x3") to switch back.`);
+    } else {
+      console.info('Ghost Cube: switched back to 3×3 (26 pieces).');
+    }
+    return this.size;
+  }
+
+  // Build a shareable URL for the current puzzle size (and active custom color, if any).
+  shareUrl({ color = this.#renderer.theme === 'custom' } = {}): string {
+    const url = new URL(location.href);
+    url.search = '';
+    url.hash = '';
+    if (this.size !== '3x3') url.searchParams.set('size', this.size);
+    if (color) {
+      const spec = this.#renderer.theme === 'custom'
+        ? this.#renderer.customTheme
+        : BUILTIN_CUSTOM_BASES[this.#renderer.theme];
+      url.searchParams.set('color', encodeCustomTheme(spec));
+    }
+    return url.toString();
+  }
+
+  // Copy a shareable URL for the current puzzle (includes ?size=5x5 when on 5×5).
+  share(options?: { color?: boolean }): string {
+    const url = this.shareUrl(options);
+    try {
+      void navigator.clipboard?.writeText(url).catch(() => { /* clipboard unavailable */ });
+    } catch { /* clipboard unavailable */ }
+    return url;
   }
 
   // The drag going on, if a piece is being dragged: see #grab.
@@ -346,12 +500,20 @@ export class GhostCube extends EventTarget {
   }
   get straining(): boolean { return !!this.#strain?.dragging; }
 
-  // Briefly pause first-frame rendering while an initial ?color= / saved pattern
-  // chunk finishes loading (capped in main.ts so slow networks never stall).
-  setBootHold(held: boolean): void {
-    if (this.#bootHold === held) return;
-    this.#bootHold = held;
-    if (!held) this.#dirty = true;
+  // Briefly pause first-frame rendering while an initial ?size=5x5 or ?color=
+  // pattern chunk finishes loading (capped so slow networks never stall).
+  setBootHold(held: boolean, key = 'default'): void {
+    const had = this.#bootHolds.size > 0;
+    if (held) this.#bootHolds.add(key);
+    else this.#bootHolds.delete(key);
+    const has = this.#bootHolds.size > 0;
+    if (has === had) return;
+    const page = document.documentElement;
+    if (has) page.dataset.bootWait = '';
+    else {
+      delete page.dataset.bootWait;
+      this.#dirty = true;
+    }
   }
 
   // Keep the puzzle unobstructed above bottom menus and popovers.
@@ -404,7 +566,7 @@ export class GhostCube extends EventTarget {
     return {
       version: 1,
       pieces: this.puzzle.pieces.map(({ home, pos, rot }) => ({ home, pos, rot: [...rot] })),
-      offset: [...this.puzzle.offset],
+      offset: [this.puzzle.offset[0] ?? 0, this.puzzle.offset[1] ?? 0],
       history: twists(this.history),
       earlier: twists(this.#earlier),
       home: [...this.#homeView],
@@ -494,12 +656,13 @@ export class GhostCube extends EventTarget {
     return this.#enqueue(notation, fast, false);
   }
 
-  twistSlice(axis: number, layer: -1 | 0 | 1, turns = 1, { fast = false } = {}): this {
+  twistSlice(axis: number, layer: number, turns = 1, { fast = false } = {}): this {
     if (this.#celebrating || this.#resetting || this.#broken) return this;
+    const clamped = this.puzzle.layers.reduce((best, l) => (Math.abs(l - layer) < Math.abs(best - layer) ? l : best));
     const twist: Twist = {
       axis,
-      signs: layer ? [layer < 0 ? 1 : 0, layer > 0 ? 1 : 0] : [-1, -1],
-      viewSign: layer ? 0 : 1,
+      signs: this.puzzle.sliceSigns(clamped),
+      viewSign: clamped ? 0 : 1,
       angle: turns * QUARTER,
     };
     this.#queue.push({ kind: 'twist', twist, fast, scramble: false });
@@ -507,13 +670,15 @@ export class GhostCube extends EventTarget {
   }
 
   #enqueue(notation: string, fast: boolean, scramble: boolean): this {
-    for (const [, raw, suffix] of notation.matchAll(MOVE)) {
+    for (const [, prefix, raw, wideRaw, suffix] of notation.matchAll(MOVE)) {
       const whole = /^[xyz]$/i.test(raw);
       const letter = whole ? raw.toLowerCase() : raw.toUpperCase();
-      const reverse = !whole && raw !== letter;
+      const wide = Boolean(wideRaw);
+      const depth = prefix ? Number(prefix) : 1;
+      const reverse = !whole && !prefix && !wide && raw !== letter;
       const base = suffix === '2' ? 2 : suffix ? -1 : 1;
       const turns = base === 2 ? 2 : reverse ? -base : base;
-      this.#queue.push({ kind: 'move', letter, turns, fast, scramble });
+      this.#queue.push({ kind: 'move', letter, turns, depth, wide, fast, scramble });
     }
     return this;
   }
@@ -521,7 +686,7 @@ export class GhostCube extends EventTarget {
   // Slide the outer layers between aligned (everything turns) and the ghost
   // offset (the only position in which the puzzle can be a cube).
   shift(): this {
-    if (this.#celebrating || this.#resetting || this.#broken) return this;
+    if (this.#celebrating || this.#resetting || this.#broken || this.puzzle.size === 1) return this;
     this.#queue.push({ kind: 'shift' });
     return this;
   }
@@ -893,7 +1058,7 @@ export class GhostCube extends EventTarget {
     const layer = this.puzzle.pieces[piece].pos[axis];
     this.#active = {
       axis,
-      signs: layer ? [layer < 0 ? 1 : 0, layer > 0 ? 1 : 0] : [-1, -1],
+      signs: this.puzzle.sliceSigns(layer),
       viewSign: layer ? 0 : 1,
       angle: 0,
       perPixel: [speed[0] / (size * size), speed[1] / (size * size)],
@@ -978,15 +1143,22 @@ export class GhostCube extends EventTarget {
     // Compute each piece's actual placed centre (accounting for the Y offset)
     // so tension falls on the cubies physically being pushed and those jammed
     // across the misaligned cut boundary.
+    const invRadius = this.puzzle.radius ? 1 / this.puzzle.radius : 1;
     const placed = this.puzzle.pieces.map((p) => {
       const yAngle = this.puzzle.baseAngle(1, p.pos[1]);
-      return yAngle ? mat3.apply(mat3.rotation(AXES[1], yAngle), p.pos) : p.pos;
+      const pNorm = scale(p.pos, invRadius);
+      return yAngle ? mat3.apply(mat3.rotation(AXES[1], yAngle), pNorm) : pNorm;
     });
     const grabSlice = placed[grabbed][axis];
     const axialSign = grabSlice > 0.35 ? 1 : grabSlice < -0.35 ? -1 : 0;
+    const band = this.puzzle.size === 3 ? 0.6 : Math.min(0.6, 1.65 / this.puzzle.size);
     const weights = placed.map((pos, i) => {
       if (i === grabbed) return 1;
       const c = pos[axis];
+      if (this.puzzle.size !== 3) {
+        const dist = Math.abs(c - grabSlice);
+        return dist <= band ? 1 : dist <= band * 2.1 ? 0.35 : 0;
+      }
       if (axialSign > 0) return c > 0.35 ? 1 : c > -0.25 ? 0.35 : 0;
       if (axialSign < 0) return c < -0.35 ? 1 : c < 0.25 ? 0.35 : 0;
       return Math.abs(c) <= 0.35 ? 1 : Math.abs(c) <= 0.85 ? 0.35 : 0;
@@ -1017,8 +1189,13 @@ export class GhostCube extends EventTarget {
 
   #triggerBreak(): void {
     const strain = this.#strain;
-    const mod = getBreakPhysics();
-    if (!strain || !mod || this.#broken) return;
+    if (!strain || this.#broken) return;
+    const isCustomSize = this.puzzle.size !== 3;
+    const bareMod = isCustomSize
+      ? (this.puzzle.size % 2 === 0 ? getGhost4x4() : getGhost5x5())
+      : null;
+    const mod3 = isCustomSize ? null : getBreakPhysics();
+    if (isCustomSize ? !bareMod : !mod3) return;
     const snapView = Math.abs(strain.angle) > 1e-5
       ? this.#turned(this.view, strain.axis, strain.angle * 0.18)
       : this.view;
@@ -1031,7 +1208,7 @@ export class GhostCube extends EventTarget {
     this.#motion = null;
     this.#batch = null;
     this.#queue = [];
-    this.#broken = mod.createBreakSimulation({
+    const init = {
       puzzle: this.puzzle,
       view: snapView,
       explode: this.explode,
@@ -1041,7 +1218,10 @@ export class GhostCube extends EventTarget {
       strainDirs: strain.dirs,
       middles: this.renderer.middles,
       corners: this.renderer.corners,
-    });
+    };
+    this.#broken = isCustomSize
+      ? bareMod!.createBareMinimumBreak(init)
+      : mod3!.createBreakSimulation(init);
     this.#emit('strain', { active: false });
     this.#emit('broken');
     this.#dirty = true;
@@ -1125,17 +1305,56 @@ export class GhostCube extends EventTarget {
   }
 
   // Turn a notation letter into a twist, using the current view.
-  #resolve(letter: string, turns: number): Twist {
+  #resolve(letter: string, turns: number, depth = 1, wide = false): Twist {
     const facing = this.facing();
     const angle = turns * QUARTER;
+    const radius = this.puzzle.radius;
     const outer = (face: Facing, side: number): Twist => {   // side: +1 for the named face, -1 for its opposite
       const sign = face.sign * side;
-      return { axis: face.axis, signs: [sign < 0 ? 1 : 0, sign > 0 ? 1 : 0], viewSign: 0, angle: -sign * angle };
+      const n = this.puzzle.size;
+      if (n === 1) {
+        return { axis: face.axis, signs: [], viewSign: 1, angle: -sign * angle };
+      }
+      if (n > 3) {
+        if (wide) {
+          const w = clamp(depth === 1 ? 2 : depth, 2, n - 1);
+          const turned = new Set<number>();
+          for (let k = 0; k < w; k++) turned.add(sign * (radius - k));
+          if (turned.has(0)) {
+            // Turning layers that include the fixed centre slice 0 = rotate whole puzzle + counter-rotate the rest.
+            const signs = this.puzzle.zeroSigns();
+            for (const layer of this.puzzle.nonCenter) {
+              if (!turned.has(layer)) signs[this.puzzle.signSlot(layer)] = -1;
+            }
+            return { axis: face.axis, signs, viewSign: 1, angle: -sign * angle };
+          }
+          const signs = this.puzzle.zeroSigns();
+          for (const layer of turned) signs[this.puzzle.signSlot(layer)] = 1;
+          return { axis: face.axis, signs, viewSign: 0, angle: -sign * angle };
+        }
+        const d = clamp(depth, 1, n);
+        const layer = sign * (radius - (d - 1));
+        if (layer === 0) {
+          return { axis: face.axis, signs: this.puzzle.sliceSigns(0), viewSign: 1, angle: sign * angle };
+        }
+        return { axis: face.axis, signs: this.puzzle.sliceSigns(layer), viewSign: 0, angle: -sign * angle };
+      }
+      return { axis: face.axis, signs: this.puzzle.sliceSigns(sign * radius), viewSign: 0, angle: -sign * angle };
     };
-    const slice = (face: Facing, direction: number): Twist =>
-      ({ axis: face.axis, signs: [-1, -1], viewSign: 1, angle: direction * face.sign * angle });
+    const slice = (face: Facing, direction: number): Twist => {
+      if (this.puzzle.size <= 2) {
+        return { axis: face.axis, signs: this.puzzle.zeroSigns(), viewSign: 1, angle: direction * face.sign * angle };
+      }
+      if (this.puzzle.size % 2 === 0) {
+        const signs = this.puzzle.zeroSigns();
+        signs[this.puzzle.signSlot(-0.5)] = 1;
+        signs[this.puzzle.signSlot(0.5)] = 1;
+        return { axis: face.axis, signs, viewSign: 0, angle: direction * face.sign * angle };
+      }
+      return { axis: face.axis, signs: this.puzzle.sliceSigns(0), viewSign: 1, angle: direction * face.sign * angle };
+    };
     const whole = (face: Facing): Twist =>
-      ({ axis: face.axis, signs: [0, 0], viewSign: 1, angle: -face.sign * angle });
+      ({ axis: face.axis, signs: this.puzzle.zeroSigns(), viewSign: 1, angle: -face.sign * angle });
     switch (letter) {
       case 'R': return outer(facing.R, 1);
       case 'L': return outer(facing.R, -1);
@@ -1153,12 +1372,31 @@ export class GhostCube extends EventTarget {
   }
 
   // The twist that brings offset layers back into line (or, from aligned,
-  // puts both at the ghost offset). Seen on screen as the middle turning.
+  // puts every ghosted layer back at its solved offset). On 3×3, where both
+  // outer layers share one angle, the outer layers stay visually steady while
+  // the middle turns; on 5×5, all four staggered Y layers glide simultaneously.
   #shiftTwist(): Twist {
-    const [bottom, top] = this.puzzle.offset;
-    const g = this.puzzle.ghost;
-    if (bottom === top) return { axis: 1, signs: [-1, -1], viewSign: 1, angle: bottom ? g : -g };
-    return { axis: 1, signs: [-bottom, -top], viewSign: 0, angle: g };
+    const { offset, ghosts, aligned } = this.puzzle;
+    if (this.puzzle.size === 3) {
+      const [bottom, top] = offset;
+      const g = this.puzzle.ghost;
+      if (bottom === top) return { axis: 1, signs: this.puzzle.outerSigns(-1, -1), viewSign: 1, angle: bottom ? g : -g };
+      return { axis: 1, signs: this.puzzle.outerSigns(-bottom, -top), viewSign: 0, angle: g };
+    }
+    const deltas = ghosts.map((g, s) => {
+      if (Math.abs(g) < 1e-4) return 0;
+      return aligned ? g : (offset[s] ? -g : 0);
+    });
+    const maxAbs = Math.max(0, ...deltas.map(Math.abs));
+    if (maxAbs < 1e-4) {
+      return { axis: 1, signs: this.puzzle.zeroSigns(), viewSign: 0, angle: 0 };
+    }
+    return {
+      axis: 1,
+      signs: deltas.map((d) => d / maxAbs),
+      viewSign: 0,
+      angle: maxAbs,
+    };
   }
 
   #startBatch(
@@ -1203,7 +1441,15 @@ export class GhostCube extends EventTarget {
     this.#earlier.push(...this.history.splice(0));
     const moves: Twist[] = [];
     if (!this.puzzle.aligned) moves.push(this.#shiftTwist());
-    moves.push(...randomStateScramble(this.puzzle));
+    if (this.puzzle.size === 3) {
+      moves.push(...randomStateScramble(this.puzzle));
+    } else if (this.puzzle.size % 2 === 0) {
+      const modEven = getGhost4x4();
+      if (modEven) moves.push(...modEven.scrambleEven(this.puzzle));
+    } else {
+      const modOdd = getGhost5x5();
+      if (modOdd) moves.push(...modOdd.scrambleOdd(this.puzzle));
+    }
     this.#queue.unshift(...moves.map((twist): Queued => ({ kind: 'twist', twist, fast: true, scramble: true })));
     this.#changed('scramble');
   }
@@ -1221,13 +1467,13 @@ export class GhostCube extends EventTarget {
     }
     const turnCount = all.filter(isLayerTurn).length;
     let moves: Twist[];
-    if (turnCount > REWIND_SOLVE_AFTER || !all.length) {
-      // Past REWIND_SOLVE_AFTER turns: compute a Ghost Cube super-cube
+    if (this.puzzle.size === 3 && (turnCount > REWIND_SOLVE_AFTER || !all.length)) {
+      // Past REWIND_SOLVE_AFTER turns on 3×3: compute a Ghost Cube super-cube
       // solution instead of rewinding every move in history.
       moves = [];
       if (!this.puzzle.aligned) moves.push(this.#shiftTwist());
       moves.push(...solveGhostCube(this.puzzle));
-      moves.push({ axis: 1, signs: [-1, -1], viewSign: 1, angle: -this.puzzle.ghost });
+      moves.push({ axis: 1, signs: this.puzzle.outerSigns(-1, -1), viewSign: 1, angle: -this.puzzle.ghost });
     } else {
       const relevant = resetView ? all.filter((tw) => tw.signs.some(Boolean)) : all;
       moves = relevant.reverse().map((tw) => ({ ...tw, angle: -tw.angle }));
@@ -1275,7 +1521,7 @@ export class GhostCube extends EventTarget {
         break;
       }
       case 'move':
-        twist = this.#resolve(item.letter, item.turns);
+        twist = this.#resolve(item.letter, item.turns, item.depth, item.wide);
         ({ fast, scramble } = item);
         break;
       case 'twist':
@@ -1314,7 +1560,7 @@ export class GhostCube extends EventTarget {
 
   #commitTwist(tw: Twist, record: Twist[] | null): void {
     const { axis, signs, viewSign, angle } = tw;
-    this.puzzle.commit(axis, [signs[0] * angle, signs[1] * angle]);
+    this.puzzle.commit(axis, signs.map((s) => s * angle));
     if (viewSign) {
       this.view = this.#turned(this.view, axis, viewSign * angle);
       if (signs.some(Boolean)) this.#homeView = this.#turned(this.#homeView, axis, viewSign * angle);
@@ -1347,10 +1593,10 @@ export class GhostCube extends EventTarget {
     if (source === 'scramble' && !solved) {
       this.#shuffled = true;
     } else if (source === 'player' && !solved && !this.#shuffled && this.#manualTurns >= 8 && this.#manualAxes.size === 3) {
-      // Treat a sufficiently thorough manual scramble (8+ layer turns across all
-      // 3 axes with at least 16 of the 20 movable pieces out of home) as shuffled.
+      // Treat a sufficiently thorough manual scramble as shuffled.
       const moved = this.puzzle.pieces.filter((p) => !p.pos.every((v, i) => v === p.home[i])).length;
-      if (moved >= 16) this.#shuffled = true;
+      const threshold = this.puzzle.size === 3 ? 16 : Math.max(5, Math.round(this.puzzle.pieces.length * 0.38));
+      if (moved >= threshold) this.#shuffled = true;
     }
     if (!this.#queue.length) {
       // Only declare solved when a shuffled puzzle was completed by the
@@ -1398,7 +1644,7 @@ export class GhostCube extends EventTarget {
   }
 
   #tick(now: number): void {
-    if (this.#bootHold) return;
+    if (this.#bootHolds.size > 0) return;
     const dt = this.#lastTick ? clamp((now - this.#lastTick) / 1000, 0, 0.05) : 0;
     this.#lastTick = now;
 
@@ -1465,7 +1711,7 @@ export class GhostCube extends EventTarget {
     if (this.#broken) {
       if (!this.renderer.focal) return;
       this.renderer.tickAnimated(now);
-      const angles = [-1, 0, 1].map((layer) => this.puzzle.baseAngle(1, layer));
+      const angles = this.puzzle.layers.map((layer) => this.puzzle.baseAngle(1, layer));
       if (this.#broken.repairing) {
         const { staged: repStaged, done } = this.#broken.stepRepair(now, this.view);
         const floor = done ? undefined : this.#broken.floor;
@@ -1545,9 +1791,13 @@ export class GhostCube extends EventTarget {
       }
       if (strain.stress >= 0.15 && !strain.preloadRequested) {
         strain.preloadRequested = true;
-        void loadBreakPhysics();
+        if (this.puzzle.size === 3) void loadBreakPhysics();
       }
       if (strain.stress >= 1) {
+        if (this.puzzle.size !== 3) {
+          this.#triggerBreak();
+          return;
+        }
         if (getBreakPhysics()) {
           this.#triggerBreak();
           return;
@@ -1653,8 +1903,9 @@ export class GhostCube extends EventTarget {
     }
     this.renderer.render({
       axis,
-      angles: [-1, 0, 1].map((layer) =>
-        this.puzzle.baseAngle(axis, layer) + (turning && layer ? turning.signs[layer < 0 ? 0 : 1] * turning.angle : 0)),
+      angles: this.puzzle.layers.map((layer) =>
+        this.puzzle.baseAngle(axis, layer)
+        + (turning && layer ? turning.signs[this.puzzle.signSlot(layer)] * turning.angle : 0)),
       view: turned ? mat3.mul(turned, view) : view,
       explode: this.explode,
       staged: staged ?? undefined,

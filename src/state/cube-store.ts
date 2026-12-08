@@ -2,8 +2,11 @@
 // cubelet filter, toast notifications, and shuffle reload persistence.
 
 import { createSignal, onSettled } from 'solid-js';
+import type { CubeSize } from '../cube';
 import type { Piece } from '../puzzle';
+import { requestedUrlSize } from './engine';
 import type { GhostEngine } from './engine';
+import { copyText } from './theme-store';
 
 export type PieceKind = Piece['type'];
 
@@ -26,7 +29,11 @@ export interface CubeStore {
   readonly controlsHeld: () => boolean;
   readonly toastText: () => string;
   readonly toastVisible: () => boolean;
+  readonly size: () => CubeSize;
+  readonly hasLogos: () => boolean;
+  readonly cubeShareCopied: () => boolean;
   say(text: string): void;
+  copyCubeShareLink(): void;
   shift(): void;
   shuffle(): void;
   undo(): void;
@@ -56,11 +63,15 @@ export function createCubeStore(
   const [controlsHeld, setControlsHeld] = createSignal(cube.opening);
   const [toastText, setToastText] = createSignal('');
   const [toastVisible, setToastVisible] = createSignal(false);
+  const [size, setSizeSignal] = createSignal<CubeSize>(cube.size);
+  const [hasLogos, setHasLogosSignal] = createSignal(cube.hasLogos);
+  const [cubeShareCopied, setCubeShareCopied] = createSignal(false);
 
   // Synchronous backing mirrors for imperative event handlers (Solid 2.0 reads lag writes until flush).
   let engagedNow = false;
   let activeCubeletNow: PieceKind | null = null;
   let toastTimer: number | undefined;
+  let cubeShareResetTimer: number | undefined;
   let shiftHighlightTimer: number | undefined;
   let dragPause: number | undefined;
   let touching = false;
@@ -73,6 +84,19 @@ export function createCubeStore(
     setToastVisible(true);
     clearTimeout(toastTimer);
     toastTimer = window.setTimeout(() => setToastVisible(false), 2600);
+  };
+
+  const copyCubeShareLink = (): void => {
+    const url = cube.shareUrl();
+    const label = cube.size === '3x3' ? 'Cube' : cube.size.replace('x', '×');
+    void copyText(url).then((copied) => {
+      say(copied ? `${label} link copied` : url);
+      if (copied) {
+        setCubeShareCopied(true);
+        clearTimeout(cubeShareResetTimer);
+        cubeShareResetTimer = window.setTimeout(() => setCubeShareCopied(false), 1600);
+      }
+    });
   };
 
   const setEngaged = (next: boolean): void => {
@@ -113,6 +137,8 @@ export function createCubeStore(
   const refresh = (): void => {
     const { puzzle } = cube;
     const isSolved = puzzle.isSolved();
+    setSizeSignal(cube.size);
+    setHasLogosSignal(cube.hasLogos);
     setAligned(puzzle.aligned);
     setSolved(isSolved);
     setCanUndo(!isSolved && cube.history.length > 0);
@@ -121,6 +147,7 @@ export function createCubeStore(
   };
 
   const keepShuffle = (): void => {
+    if (cube.puzzle.size !== 3) return;
     try {
       if (cube.shuffled && !cube.puzzle.isSolved()) localStorage.setItem(SAVED_KEY, JSON.stringify(cube.save()));
       else localStorage.removeItem(SAVED_KEY);
@@ -156,8 +183,9 @@ export function createCubeStore(
   onSettled(() => {
     page.dataset.ready = '';
 
-    // Restore a saved shuffle across reload (once per engine lifetime).
-    if (!cube.shuffled && cube.history.length === 0) {
+    // Restore a saved shuffle across reload (once per engine lifetime; skipped for non-3×3 ?size= links).
+    const urlSize = requestedUrlSize();
+    if ((urlSize === null || urlSize === '3x3') && cube.puzzle.size === 3 && !cube.shuffled && cube.history.length === 0) {
       try {
         const kept = localStorage.getItem(SAVED_KEY);
         if (kept) {
@@ -219,9 +247,23 @@ export function createCubeStore(
       hold(true);
     };
     const onOpened = (event: Event): void => {
-      if (event instanceof CustomEvent && event.detail?.finished && !resumed) void tell();
+      if (event instanceof CustomEvent && event.detail?.finished && !resumed && cube.puzzle.size === 3) void tell();
       else hold(false);
       resume();
+    };
+    const onSizeChange = (): void => {
+      latestStory++;
+      resumed = false;
+      story.stop();
+      delete page.dataset.story;
+      hold(false);
+      setSizeSignal(cube.size);
+      setHasLogosSignal(cube.hasLogos);
+      setBroken(false);
+      setRepairing(false);
+      setCubelet(null, false);
+      highlightShift('off');
+      refresh();
     };
 
     const onWindowPointerDown = (event: PointerEvent): void => {
@@ -271,6 +313,7 @@ export function createCubeStore(
     cube.addEventListener('repaired', onRepaired);
     cube.addEventListener('opening', onOpening);
     cube.addEventListener('opened', onOpened);
+    cube.addEventListener('sizechange', onSizeChange);
 
     svg.addEventListener('pointerdown', onSvgPointerDown);
     svg.addEventListener('spinstart', onSvgSpinStart);
@@ -285,6 +328,7 @@ export function createCubeStore(
 
     return () => {
       clearTimeout(toastTimer);
+      clearTimeout(cubeShareResetTimer);
       clearTimeout(shiftHighlightTimer);
       clearTimeout(dragPause);
       cube.removeEventListener('change', onChange);
@@ -297,6 +341,7 @@ export function createCubeStore(
       cube.removeEventListener('repaired', onRepaired);
       cube.removeEventListener('opening', onOpening);
       cube.removeEventListener('opened', onOpened);
+      cube.removeEventListener('sizechange', onSizeChange);
 
       svg.removeEventListener('pointerdown', onSvgPointerDown);
       svg.removeEventListener('spinstart', onSvgSpinStart);
@@ -355,7 +400,11 @@ export function createCubeStore(
     controlsHeld,
     toastText,
     toastVisible,
+    size,
+    hasLogos,
+    cubeShareCopied,
     say,
+    copyCubeShareLink,
     shift,
     shuffle,
     undo,

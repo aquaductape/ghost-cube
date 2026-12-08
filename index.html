@@ -13,14 +13,24 @@
       const scheme = localStorage.getItem('ghost-cube-scheme');
       if (scheme === 'light' || scheme === 'dark') document.documentElement.dataset.scheme = scheme;
     } catch { /* storage unavailable: follow the system setting */ }
+    // Detect a shared ?size=4x4 / ?size=5x5 link so the lazy big cube loads
+    // cleanly without flashing the 3×3 entrance or restoring a 3×3 shuffle.
+    const isSharedBig = /^(?:4|4x4|5|5x5)$/i.test(new URLSearchParams(location.search).get('size')?.trim() ?? '');
+    if (isSharedBig) {
+      const page = document.documentElement;
+      page.dataset.bootWait = '';
+      setTimeout(() => { if (!('ready' in page.dataset)) delete page.dataset.bootWait; }, 4000);
+    }
     // A shuffle left on the page comes back as it was, with nothing gliding
     // in: no transitions until the page's script has drawn it.
-    try {
-      if (localStorage.getItem('ghost-cube-shuffle')) document.documentElement.dataset.resumed = '';
-    } catch { /* storage unavailable: nothing kept */ }
+    if (!isSharedBig) {
+      try {
+        if (localStorage.getItem('ghost-cube-shuffle')) document.documentElement.dataset.resumed = '';
+      } catch { /* storage unavailable: nothing kept */ }
+    }
     // Hold the page's controls back while the puzzle makes its entrance.
     // The page's script lets them in; should it never run, so does this timer.
-    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    if (!isSharedBig && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
       const page = document.documentElement;
       page.dataset.opening = '';
       setTimeout(() => { if (!('ready' in page.dataset)) delete page.dataset.opening; }, 8000);

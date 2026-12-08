@@ -1,7 +1,6 @@
 // Circular "Ghost Orb" colour swatches with recessed asymmetric seams drawn
 // directly from the puzzle's own front-face geometry.
 
-import { mat3 } from './math';
 import type { Vec2 } from './math';
 import type { Puzzle } from './puzzle';
 import { chromaForLightness, compositeHex, hexAlpha, hexToOklch, isDarkHex, isDarkOklch, oklchCss } from './color';
@@ -85,16 +84,15 @@ function frontPolygons(puzzle: Puzzle): readonly FrontTileData[] {
   const cached = POLYGONS.get(puzzle);
   if (cached) return cached;
   const polygons = puzzle.pieces.flatMap((piece) => {
-    const solved = mat3.mul(puzzle.frame, mat3.rotation([0, 1, 0], piece.home[1] ? puzzle.ghost : 0));
     return piece.faces.filter((face) => face.shell === FRONT).flatMap((face) => {
       const outline = face.sticker?.top ?? face.bevelled.top;
       if (!outline) return [];
       const points = outline
-        .map((v) => mat3.apply(solved, v))
+        .map((v) => puzzle.toShellPoint(piece, v))
         .map(([x, , z]) => `${x.toFixed(3)},${z.toFixed(3)}`);
       const sharp = face.sticker?.sharp ?? outline;
       const sharp2d: Vec2[] = sharp.map((v) => {
-        const [x, , z] = mat3.apply(solved, v);
+        const [x, , z] = puzzle.toShellPoint(piece, v);
         return [x, z];
       });
       return [{ points: points.join(' '), sharp2d, cornerRadius: face.sticker?.cornerRadius ?? 0 }];

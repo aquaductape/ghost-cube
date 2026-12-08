@@ -42,7 +42,7 @@ const bell = (u: number): number => (u > 0 && u < 1 ? Math.sin(Math.PI * u) ** 2
 
 export interface CelebrationMoment {
   view: Mat3;
-  angles: [number, number, number];   // [bottom, middle, top] about the free Y axis
+  angles: number[];   // per Y layer, bottom to top, about the free Y axis
   staged: Staged[];
   offset: Vec3;
 }
@@ -99,9 +99,20 @@ export function celebrateAt(
   // Weightless levitation and vertical oscillation above the shadow.
   const lift = env * (0.32 + 0.14 * Math.sin(Math.PI * 6 * t));
 
+  const innerTurnA = -up * TURN * whipBack((t - 0.05) / 0.83, 1.4);
+  const innerTurnB = up * TURN * whipBack((t - 0.07) / 0.81, 1.35);
+  const angles = puzzle.layers.map((layer, idx) => {
+    const base = puzzle.ghostOf(layer);
+    if (layer === -puzzle.radius) return base + botTurn;
+    if (layer === puzzle.radius) return base + topTurn;
+    if (layer === 0) return midTurn;
+    if (puzzle.size <= 4) return base + midTurn;
+    return base + (idx % 2 === 1 ? innerTurnA : innerTurnB);
+  });
+
   return {
     view,
-    angles: [puzzle.ghost + botTurn, midTurn, puzzle.ghost + topTurn],
+    angles,
     staged,
     offset: [0, lift, 0],
   };

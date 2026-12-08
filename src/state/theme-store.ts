@@ -538,10 +538,12 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
     const url = new URL(location.href);
     url.search = '';
     url.hash = '';
+    if (cube.size !== '3x3') url.searchParams.set('size', cube.size);
     url.searchParams.set('color', code);
     void copyText(url.toString()).then((copied) => {
       const label = customNow.stickerCss || customNow.plasticCss ? 'pattern' : shortCode(code);
-      say(copied ? `Color link copied (${label})` : `Color code: ${shortCode(code)}`);
+      const prefix = cube.size !== '3x3' ? `${cube.size.replace('x', '×')} color link copied` : 'Color link copied';
+      say(copied ? `${prefix} (${label})` : `Color code: ${shortCode(code)}`);
       if (copied) {
         setShareCopied(true);
         clearTimeout(shareResetTimer);
@@ -581,17 +583,14 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
       }
       if (pCss) needed.push(loadCssToSvg());
       if (needed.length) {
-        const page = document.documentElement;
-        page.dataset.bootWait = '';
-        cube.setBootHold(true);
+        cube.setBootHold(true, 'pattern');
         let capTimer: number | undefined;
         const cap = new Promise<void>((resolve) => {
           capTimer = window.setTimeout(resolve, BOOT_GATE_CAP_MS);
         });
         void Promise.race([Promise.allSettled(needed), cap]).then(() => {
           clearTimeout(capTimer);
-          delete page.dataset.bootWait;
-          cube.setBootHold(false);
+          cube.setBootHold(false, 'pattern');
         });
       }
     }
@@ -604,11 +603,18 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
     const onPattern = (): void => {
       if (themeNow === 'custom') bumpPattern();
     };
+    const onSizeChange = (): void => {
+      if (!cube.hasLogos && viewNow === 'logo') setMenuView('colors', false);
+      setPatternRevision((n) => n + 1);
+      refreshFavicon(true);
+    };
     cube.addEventListener('pattern', onPattern);
+    cube.addEventListener('sizechange', onSizeChange);
     onCssToSvgLoaded(bumpPattern);
     onStickerInsetLoaded(bumpPattern);
 
     Object.assign(window.cube, createColorConsole({
+      getSize: () => cube.size,
       getTheme: () => themeNow,
       getCustom: () => ({ ...customNow }),
       getCssResult: () => cube.renderer.customCssResult,
@@ -632,6 +638,7 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
       clearTimeout(faviconTimer);
       clearTimeout(shareResetTimer);
       cube.removeEventListener('pattern', onPattern);
+      cube.removeEventListener('sizechange', onSizeChange);
     };
   });
 

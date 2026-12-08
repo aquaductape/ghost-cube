@@ -9,6 +9,7 @@ import type { ColorInput, CssColorSupport, Oklch } from './color';
 import { getCssToSvg, isCssBackgroundInput, isSvgMarkup, loadCssToSvg, normalizeCssBackground } from './css-svg-loader';
 import type { CssToSvgResult, ImageSize } from './css-svg-loader';
 import { BUILTIN_CUSTOM_BASES, STICKER_TEX_SIZE, THEMES, autoLogoColorForCustom, decodeCustomTheme, encodeCustomTheme, normalizeFaceRot, normalizeLogoOutline } from './renderer';
+import type { CubeSize } from './cube';
 import type { CustomTheme, FaceRotations, ThemeName } from './renderer';
 import { defaultInsetCss } from './sticker-inset-loader';
 
@@ -119,6 +120,7 @@ export interface ColorConsoleApi {
 }
 
 export interface ColorConsoleBridge {
+  getSize(): CubeSize;
   getTheme(): ThemeName;
   getCustom(): CustomTheme;
   getCssResult(): CssToSvgResult | null;
@@ -182,6 +184,8 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
     const url = new URL(location.href);
     url.search = '';
     url.hash = '';
+    const size = bridge.getSize();
+    if (size !== '3x3') url.searchParams.set('size', size);
     url.searchParams.set('color', code);
     return url.toString();
   };

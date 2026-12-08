@@ -37,8 +37,9 @@ export type DecalArt =
   | { text: string; style: string; size: number };
 
 export type DecalSpec = DecalArt & {
-  at: Vec2;       // the spot on the shell's +Y face, looking straight at it: [x, -z]
-  turn: number;   // the direction the mark reads, in degrees anticlockwise
+  at: Vec2;       // the spot on the shell face: [x, -z] on +Y (default), or [u, v] in face UV for other shell faces
+  turn: number;   // the direction the mark reads, in degrees anticlockwise (or CW from UV +u on non-+Y faces)
+  shell?: number; // shell face index (+x=0, -x=1, +y=2, -y=3, +z=4, -z=5); defaults to 2 (+Y)
   name?: string;  // what to call it when describing the piece it is on
   cutout?: DecalCutout;
 };
@@ -54,13 +55,19 @@ export type Decal = DecalArt & {
 };
 
 export interface GhostConfig {
-  half: number;     // the shell spans [-half, half]³, one unit per cubie
-  cut: number;      // cutting planes sit ±cut from the centre
+  size?: number;                      // grid order N >= 2 (default 3)
+  half: number;                       // the shell spans [-half, half]³, one unit per cubie
+  cut: number;                        // cutting planes sit ±cut from the centre (3×3 shorthand)
+  cuts?: readonly number[];           // sorted cutting planes per axis (length = size - 1; defaults to [-cut, cut])
   tilt: number;
   lean: number;
-  spin: number;     // a small turn of the whole mechanism about its own Y axis
-  offset: number;   // how far the outer Y layers sit from aligned when solved
-  raise: number;    // how far each sticker stands proud of the plastic
+  spin: number;                       // a small turn of the whole mechanism about its own Y axis
+  offset: number;                     // default outer-Y ghost offset when solved
+  layerOffsets?: readonly number[];   // optional explicit per-Y-layer offsets (length = size, bottom to top)
+  frame?: Mat3;                       // optional explicit mechanism->shell frame (overrides tilt/lean/spin)
+  shellRot?: Mat3;                    // optional pure rotation aligning a chosen shell corner to the default front view
+  shellOffset?: Vec3;                 // optional translation of shell centre in mechanism space
+  raise: number;                      // how far each sticker stands proud of the plastic
   // The plastic itself: each outer face is a plate standing `raise` proud of
   // the grooves that run between pieces. `groove` is half a groove's width.
   plate: { raise: number; groove: number; radius: number };
@@ -177,9 +184,12 @@ const TYPES: readonly PieceType[] = ['center', 'edge', 'corner'];
 
 // Orientation of the mechanism's core (its middle layers) in shell space.
 // Columns are the mechanism's X, Y and Z axes.
-export function mechanismFrame({ tilt, lean, spin, offset }: GhostConfig = GHOST): Mat3 {
+export function mechanismFrame(config: GhostConfig = GHOST): Mat3 {
+  if (config.frame) return config.shellRot ? mat3.mul(config.shellRot, config.frame) : config.frame;
+  const { tilt, lean, spin, offset, shellRot } = config;
   const outer = mat3.mul(mat3.rotation([1, 1, 0], lean), mat3.rotation([0, 0, 1], tilt));
-  return mat3.mul(outer, mat3.rotation([0, 1, 0], spin - offset));
+  const base = mat3.mul(outer, mat3.rotation([0, 1, 0], spin - offset));
+  return shellRot ? mat3.mul(shellRot, base) : base;
 }
 
 // Newell's method: a normal whose length is twice the polygon's area.
@@ -258,12 +268,13 @@ function shellFacets(h: number): Facet[] {
 }
 
 // Which edges of a face run along an edge of the shell, rather than a cut?
-function shellEdges(facet: Facet, shellNormals: readonly Vec3[], half: number): boolean[] {
+function shellEdges(facet: Facet, shellNormals: readonly Vec3[], half: number, origin: Vec3): boolean[] {
   const { verts } = facet;
   return verts.map((a, i) => {
     const b = verts[(i + 1) % verts.length];
+    const ao = sub(a, origin), bo = sub(b, origin);
     return shellNormals.some((n, s) => s !== facet.shell
-      && Math.abs(dot(n, a) - half) < 1e-6 && Math.abs(dot(n, b) - half) < 1e-6);
+      && Math.abs(dot(n, ao) - half) < 1e-6 && Math.abs(dot(n, bo) - half) < 1e-6);
   });
 }
 
@@ -300,16 +311,22 @@ interface TileOutlineResult {
 
 // The outline left when every edge of a convex face is moved inward by its
 // own margin (outward, if negative), with the corners rounded. Null if what
-// is left has an area under `smallest`.
+// is left has an area under `smallest` (checked both before and after corner
+// rounding so acute slivers cannot collapse into microscopic dots).
 function tileOutline(facet: Facet, margins: readonly number[], radius: number, smallest: number): TileOutlineResult | null {
   const lines = edgeLines(facet, margins);
   const sharp = within(facet, lines, 0);
   if (!sharp.length || length(newell(sharp)) / 2 < smallest) return null;
   // Round the corners: pull the outline in by the corner radius, then grow
   // it back out with arcs. Halve the radius until the outline survives.
-  for (let r = radius; r > 0.004; r /= 2) {
+  const minR = Math.min(0.004, radius * 0.25);
+  for (let r = radius; r > minR; r /= 2) {
     const core = within(facet, lines, r);
-    if (core.length) return { outline: roundCorners(core, facet.normal, r), sharp, cornerRadius: r };
+    if (core.length) {
+      const outline = roundCorners(core, facet.normal, r);
+      if (length(newell(outline)) / 2 < smallest) return null;
+      return { outline, sharp, cornerRadius: r };
+    }
   }
   return { outline: sharp, sharp, cornerRadius: 0 };
 }
@@ -329,7 +346,8 @@ function bevelledFace(facet: Facet, onShellEdge: readonly boolean[], { chrome }:
   // Try concentric corner rounding from `chrome.radius` down until a core survives.
   let core: Vec3[] = [];
   let r = 0;
-  for (let tryR = chrome.radius; tryR > 0.004; tryR /= 2) {
+  const minR = Math.min(0.004, chrome.radius * 0.25);
+  for (let tryR = chrome.radius; tryR > minR; tryR /= 2) {
     const candidate = within(facet, feet, chrome.raise + tryR);
     if (candidate.length >= 3) { core = candidate; r = tryR; break; }
   }
@@ -354,7 +372,14 @@ function bevelledFace(facet: Facet, onShellEdge: readonly boolean[], { chrome }:
         : Math.min(0.022, r + chrome.raise);
       const bisector = normalize(add(from, to));
       const cosHalf = Math.max(0.15, Math.cos(sweep / 2));
-      const outCenter = add(corner, scale(bisector, (r + chrome.raise - rOut) / cosHalf));
+      // Keep the outer fillet circle inside every foot half-plane so acute
+      // corners (where a short edge clipped away in `core`) never spike out.
+      let dist = (r + chrome.raise - rOut) / cosHalf;
+      for (const line of feet) {
+        const s = dot(line.inward, bisector);
+        if (s < -1e-6) dist = Math.min(dist, (dot(line.inward, corner) - line.k - rOut) / -s);
+      }
+      const outCenter = add(corner, scale(bisector, Math.max(0, dist)));
       return { corner, prev, from, to, side, sweep, prevShell, nextShell, rOut, outCenter };
     });
 
@@ -497,22 +522,42 @@ function contains(verts: readonly Vec3[], normal: Vec3, point: Vec3): boolean {
   });
 }
 
-// Build all 26 pieces. Each piece's vertices are in the mechanism's own
-// coordinates with the piece at home and every layer aligned.
+// Shell face orthonormal bases (+x, -x, +y, -y, +z, -z), right-handed with
+// `across` pointing right and `down` pointing down in the default marks-in-front view.
+const SHELL_DECALS_BASIS: readonly { normal: Vec3; across: Vec3; down: Vec3 }[] = [
+  { normal: [1, 0, 0], across: [0, -1, 0], down: [0, 0, 1] },
+  { normal: [-1, 0, 0], across: [0, 1, 0], down: [0, 0, 1] },
+  { normal: [0, 1, 0], across: [1, 0, 0], down: [0, 0, 1] },
+  { normal: [0, -1, 0], across: [-1, 0, 0], down: [0, 0, 1] },
+  { normal: [0, 0, 1], across: [1, 0, 0], down: [0, -1, 0] },
+  { normal: [0, 0, -1], across: [1, 0, 0], down: [0, 1, 0] },
+];
+
+// Build all surface pieces (26 for 3×3, 98 for 5×5). Each piece's vertices
+// are in the mechanism's own coordinates with the piece at home and aligned.
 export function buildPieces(frame: Mat3, config: GhostConfig = GHOST): PieceShape[] {
   const { half, cut, offset, raise, plate } = config;
+  const size = config.size ?? 3;
+  const radius = (size - 1) / 2;
+  const cuts = config.cuts ?? [-cut, cut];
+  const ys = Array.from({ length: size }, (_, i) => radius - i);
+  const xs = Array.from({ length: size }, (_, i) => i - radius);
   const pieces: PieceShape[] = [];
-  for (const y of [1, 0, -1]) for (const z of [-1, 0, 1]) for (const x of [-1, 0, 1]) {
+  for (const y of ys) for (const z of xs) for (const x of xs) {
     const home: Vec3 = [x, y, z];
-    const order = home.filter(Boolean).length;
-    if (!order) continue;   // the hidden core
+    const order = home.filter((c) => Math.abs(c) === radius).length;
+    if (!order) continue;   // hidden interior core
 
-    // Solved, this piece sits at  shell = frame · Ry(θ) · local,  so bring
-    // the shell into the piece's coordinates with the inverse.
-    const theta = y ? offset : 0;
-    const toLocal = mat3.mul(mat3.rotation([0, 1, 0], -theta), mat3.transpose(frame));
+    // Solved, this piece sits at  shell = frame · (Ry(θ) · local - shellOffset),
+    // so bring the shell into the piece's coordinates with the inverse.
+    const theta = config.layerOffsets
+      ? config.layerOffsets[y + radius]
+      : (Math.abs(y) === radius ? offset : 0);
+    const invY = mat3.rotation([0, 1, 0], -theta);
+    const toLocal = mat3.mul(invY, mat3.transpose(frame));
+    const localOrigin: Vec3 = config.shellOffset ? mat3.apply(invY, config.shellOffset) : [0, 0, 0];
     let facets = shellFacets(half).map((f): Facet => ({
-      verts: f.verts.map((v) => mat3.apply(toLocal, v)),
+      verts: f.verts.map((v) => add(mat3.apply(toLocal, v), localOrigin)),
       normal: mat3.apply(toLocal, f.normal),
       shell: f.shell,
     }));
@@ -521,9 +566,9 @@ export function buildPieces(frame: Mat3, config: GhostConfig = GHOST): PieceShap
     // Slice out this piece's cell of the grid.
     for (let axis = 0; axis < 3; axis++) {
       const n = AXES[axis];
-      const i = home[axis];
-      if (i <= 0) facets = clipSolid(facets, n, i === 0 ? cut : -cut);
-      if (i >= 0) facets = clipSolid(facets, scale(n, -1), i === 0 ? cut : -cut);
+      const idx = home[axis] + radius;
+      if (idx > 0) facets = clipSolid(facets, scale(n, -1), -cuts[idx - 1]);
+      if (idx < size - 1) facets = clipSolid(facets, n, cuts[idx]);
     }
 
     // Plate every face, and put a sticker on those that came from the shell
@@ -531,7 +576,7 @@ export function buildPieces(frame: Mat3, config: GhostConfig = GHOST): PieceShap
     // the piece next door.
     const faces = facets.map((facet): Face => {
       const outer = facet.shell >= 0;
-      const onShellEdge = shellEdges(facet, shellNormals, half);
+      const onShellEdge = shellEdges(facet, shellNormals, half, localOrigin);
       const tile = (res: TileOutlineResult | null, from: number, to: number): Tile | null => res && {
         base: res.outline.map((v) => add(v, scale(facet.normal, from))),
         top: res.outline.map((v) => add(v, scale(facet.normal, to))),
@@ -546,20 +591,34 @@ export function buildPieces(frame: Mat3, config: GhostConfig = GHOST): PieceShap
 
     // Pin each printed mark to whichever of this piece's stickers it lands
     // on, so that it travels with the piece.
-    for (const { at, turn, ...art } of config.decals) {
+    for (const { at, turn, shell = 2, ...art } of config.decals) {
       const angle = turn * DEG;
-      const spot = mat3.apply(toLocal, [at[0], half, -at[1]]);
-      const face = faces.find((f) => f.shell === 2 && f.sticker && contains(f.sticker.base, f.normal, spot));
+      let spotShell: Vec3;
+      let acrossShell: Vec3;
+      let downShell: Vec3;
+      if (shell === 2) {
+        spotShell = [at[0], half, -at[1]];
+        acrossShell = [Math.cos(angle), 0, -Math.sin(angle)];
+        downShell = [Math.sin(angle), 0, Math.cos(angle)];
+      } else {
+        const basis = SHELL_DECALS_BASIS[shell];
+        const c = Math.cos(angle), s = Math.sin(angle);
+        spotShell = add(scale(basis.normal, half), add(scale(basis.across, at[0]), scale(basis.down, at[1])));
+        acrossShell = add(scale(basis.across, c), scale(basis.down, s));
+        downShell = add(scale(basis.across, -s), scale(basis.down, c));
+      }
+      const spot = add(mat3.apply(toLocal, spotShell), localOrigin);
+      const face = faces.find((f) => f.shell === shell && f.sticker && contains(f.sticker.base, f.normal, spot));
       if (!face) continue;
       face.decal = {
         ...art,
         origin: add(spot, scale(face.normal, plate.raise + raise + 0.002)),
         platedOrigin: add(spot, scale(face.normal, config.chrome.raise + 0.002)),
-        across: mat3.apply(toLocal, [Math.cos(angle), 0, -Math.sin(angle)]),
-        down: mat3.apply(toLocal, [Math.sin(angle), 0, Math.cos(angle)]),
+        across: mat3.apply(toLocal, acrossShell),
+        down: mat3.apply(toLocal, downShell),
       };
     }
-    pieces.push({ home, type: TYPES[order - 1], faces });
+    pieces.push({ home, type: size === 1 ? 'center' : TYPES[order - 1], faces });
   }
   return pieces;
 }

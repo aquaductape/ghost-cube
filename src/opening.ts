@@ -107,7 +107,7 @@ function departure(piece: Piece): number {
 
 export interface Moment {
   view: Mat3;
-  angles: [number, number, number];   // of the bottom, middle and top Y layers
+  angles: number[];   // per Y layer, bottom to top
   staged: Staged[];
   offset: Vec3;
   shadow: number;
@@ -123,13 +123,17 @@ export function openingAt(seconds: number, puzzle: Puzzle, rest: Mat3): Moment {
     mat3.mul(mat3.rotation(AXES[0], TURNS[0] * left), mat3.rotation(AXES[1], TURNS[1] * left)),
   );
 
-  // The shift. The outer layers stay where they will rest and the middle
-  // turns smoothly under them, easing cleanly out of alignment and settling
-  // gently into the ghost offset to form the cube.
+  // The shift. On 3×3 the outer layers stay steady while the middle glides into
+  // the ghost offset; on puzzles with distinct per-layer offsets, every layer
+  // glides simultaneously into its solved offset.
   const shifted = clamp((seconds - SHIFT.at) / SHIFT.for, 0, 1);
-  const reached = puzzle.ghost * ease.smooth(shifted);
+  const sCurve = ease.smooth(shifted);
+  const reached = puzzle.ghost * sCurve;
+  const uniform = puzzle.size === 3;
   const { frame } = puzzle;
-  const owed = mat3.mul(mat3.mul(frame, mat3.rotation(AXES[1], puzzle.ghost - reached)), mat3.transpose(frame));
+  const owed = uniform
+    ? mat3.mul(mat3.mul(frame, mat3.rotation(AXES[1], puzzle.ghost - reached)), mat3.transpose(frame))
+    : mat3.identity();
   const view = mat3.orthonormalize(mat3.mul(mat3.mul(spin, rest), owed));
 
   const risen = riseCurve(seconds / RISE);
@@ -152,7 +156,7 @@ export function openingAt(seconds: number, puzzle: Puzzle, rest: Mat3): Moment {
 
   return {
     view,
-    angles: [reached, 0, reached],
+    angles: puzzle.layers.map((layer) => puzzle.ghostOf(layer) * sCurve),
     staged,
     offset: [0, -BELOW * (1 - risen), -AWAY * (1 - riseCurve(seconds / (RISE * 1.1)))],
     // The shadow comes in smoothly under the puzzle as the pieces gather and it lands.
