@@ -17,8 +17,21 @@ const PICK_KEY = 'ghost-cube-dev-pick';
 const TEX_KEY = 'ghost-cube-dev-tex';
 const AXES_KEY = 'ghost-cube-dev-axes';
 const PAINT_KEY = 'ghost-cube-dev-paint';
+const INPUT_LOG_MAX = 200;
 const AXIS_REACH = 2.7;
 const NS = 'http://www.w3.org/2000/svg';
+
+function describeTarget(target: EventTarget | null): string {
+  if (!(target instanceof Element)) return target === window ? 'window' : target === document ? 'document' : String(target);
+  const tag = target.tagName.toLowerCase();
+  const id = target.id ? `#${target.id}` : '';
+  const piece = target.closest<SVGElement>('[data-p]')?.dataset.p;
+  if (piece !== undefined) return `${tag}${id}[p=${piece}]`;
+  const cls = typeof target.className === 'string' && target.className.trim()
+    ? `.${target.className.trim().split(/\s+/)[0]}`
+    : '';
+  return `${tag}${id}${cls}`;
+}
 
 function readMode<K extends string>(key: string, modes: Readonly<Record<K, unknown>>, fallback: K): K {
   try {
@@ -90,6 +103,9 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
   const [texMode, setTexMode] = createSignal(initTex);
   const [showAxes, setShowAxes] = createSignal(readFlag(AXES_KEY));
   const [showPaint, setShowPaint] = createSignal(readFlag(PAINT_KEY));
+  const [recordingInput, setRecordingInput] = createSignal(false);
+  const [inputLogs, setInputLogs] = createSignal<string[]>([]);
+  const [copiedLog, setCopiedLog] = createSignal(false);
 
   const applyOrbitMode = (mode: typeof initOrbit): void => {
     props.settings.orbitMode = mode;
@@ -111,6 +127,7 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
   let axesSvgEl: SVGSVGElement | undefined;
   let spinGroupEl: SVGGElement | undefined;
   let tipGroupEl: SVGGElement | undefined;
+  let logPreEl: HTMLPreElement | undefined;
 
   // Keep engine settings and UI state synchronized across browser tabs and tab switches.
   onSettled(() => {
@@ -355,6 +372,134 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
     },
   );
 
+  // Live capture-phase trackpad / pointer / wheel / visualViewport event recorder.
+  createEffect(
+    () => recordingInput(),
+    (active) => {
+      if (!active) return;
+      let lastAt = 0;
+      const push = (entry: string): void => {
+        const now = performance.now();
+        const dt = lastAt ? `+${Math.round(now - lastAt)}ms` : '0ms';
+        lastAt = now;
+        const line = `${dt.padStart(7)} ${entry}`;
+        console.log('[input]', line);
+        setInputLogs((prev) => {
+          const next = prev.length >= INPUT_LOG_MAX ? [...prev.slice(-(INPUT_LOG_MAX - 1)), line] : [...prev, line];
+          return next;
+        });
+        queueMicrotask(() => {
+          if (logPreEl) logPreEl.scrollTop = logPreEl.scrollHeight;
+        });
+      };
+
+      const fromDevPanel = (target: EventTarget | null): boolean =>
+        target instanceof Element && !!target.closest('.dev-panel');
+
+      const mods = (e: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean; altKey: boolean }): string => {
+        const m = `${e.ctrlKey ? 'C' : ''}${e.metaKey ? 'M' : ''}${e.shiftKey ? 'S' : ''}${e.altKey ? 'A' : ''}`;
+        return m ? ` mod=${m}` : '';
+      };
+
+      const onWheel = (e: WheelEvent): void => {
+        if (fromDevPanel(e.target)) return;
+        const legacy = e as WheelEvent & { wheelDeltaX?: number; wheelDeltaY?: number; wheelDelta?: number };
+        const wd = legacy.wheelDeltaY !== undefined || legacy.wheelDeltaX !== undefined
+          ? ` wd=(${legacy.wheelDeltaX ?? 0},${legacy.wheelDeltaY ?? 0})`
+          : '';
+        const z = props.cube.renderer.zoom.toFixed(2);
+        push(
+          `wheel dx=${e.deltaX.toFixed(2)} dy=${e.deltaY.toFixed(2)} dz=${e.deltaZ} mode=${e.deltaMode}`
+          + `${mods(e)} canc=${e.cancelable ? 1 : 0}${wd} @(${Math.round(e.clientX)},${Math.round(e.clientY)})`
+          + ` z=${z} -> ${describeTarget(e.target)}`,
+        );
+      };
+
+      const onPointer = (e: PointerEvent): void => {
+        if (fromDevPanel(e.target)) return;
+        push(
+          `${e.type} pt=${e.pointerType} btn=${e.button} btns=${e.buttons} id=${e.pointerId}`
+          + `${mods(e)} @(${Math.round(e.clientX)},${Math.round(e.clientY)}) -> ${describeTarget(e.target)}`,
+        );
+      };
+
+      const onMouse = (e: MouseEvent): void => {
+        if (fromDevPanel(e.target)) return;
+        push(
+          `${e.type} btn=${e.button} btns=${e.buttons} detail=${e.detail}`
+          + `${mods(e)} canc=${e.cancelable ? 1 : 0} @(${Math.round(e.clientX)},${Math.round(e.clientY)})`
+          + ` -> ${describeTarget(e.target)}`,
+        );
+      };
+
+      const onTouch = (e: TouchEvent): void => {
+        if (fromDevPanel(e.target)) return;
+        push(`${e.type} touches=${e.touches.length} changed=${e.changedTouches.length} -> ${describeTarget(e.target)}`);
+      };
+
+      const onGesture = (e: Event): void => {
+        if (fromDevPanel(e.target)) return;
+        const g = e as Event & { scale?: number; rotation?: number };
+        push(`${e.type} scale=${g.scale?.toFixed(3) ?? '?'} rot=${g.rotation?.toFixed(1) ?? '?'} -> ${describeTarget(e.target)}`);
+      };
+
+      const onKey = (e: KeyboardEvent): void => {
+        if (fromDevPanel(e.target)) return;
+        push(`${e.type} key=${JSON.stringify(e.key)} code=${e.code}${mods(e)} rep=${e.repeat ? 1 : 0}`);
+      };
+
+      const onVV = (e: Event): void => {
+        const vv = window.visualViewport;
+        if (!vv) return;
+        push(`vv.${e.type} scale=${vv.scale.toFixed(3)} ${Math.round(vv.width)}x${Math.round(vv.height)} off=(${Math.round(vv.offsetLeft)},${Math.round(vv.offsetTop)})`);
+      };
+
+      const pointerTypes = ['pointerdown', 'pointerup', 'pointercancel'] as const;
+      const mouseTypes = ['mousedown', 'mouseup', 'click', 'dblclick', 'auxclick', 'contextmenu'] as const;
+      const touchTypes = ['touchstart', 'touchend', 'touchcancel'] as const;
+      const gestureTypes = ['gesturestart', 'gesturechange', 'gestureend'] as const;
+      const keyTypes = ['keydown', 'keyup'] as const;
+      const opts: AddEventListenerOptions = { capture: true, passive: true };
+
+      window.addEventListener('wheel', onWheel, opts);
+      for (const t of pointerTypes) window.addEventListener(t, onPointer, opts);
+      for (const t of mouseTypes) window.addEventListener(t, onMouse, opts);
+      for (const t of touchTypes) window.addEventListener(t, onTouch, opts);
+      for (const t of gestureTypes) window.addEventListener(t, onGesture, opts);
+      for (const t of keyTypes) window.addEventListener(t, onKey, opts);
+      window.visualViewport?.addEventListener('resize', onVV);
+      window.visualViewport?.addEventListener('scroll', onVV);
+
+      return () => {
+        window.removeEventListener('wheel', onWheel, { capture: true });
+        for (const t of pointerTypes) window.removeEventListener(t, onPointer, { capture: true });
+        for (const t of mouseTypes) window.removeEventListener(t, onMouse, { capture: true });
+        for (const t of touchTypes) window.removeEventListener(t, onTouch, { capture: true });
+        for (const t of gestureTypes) window.removeEventListener(t, onGesture, { capture: true });
+        for (const t of keyTypes) window.removeEventListener(t, onKey, { capture: true });
+        window.visualViewport?.removeEventListener('resize', onVV);
+        window.visualViewport?.removeEventListener('scroll', onVV);
+      };
+    },
+  );
+
+  const copyInputLogs = async (): Promise<void> => {
+    const vv = window.visualViewport;
+    const header = [
+      `# Ghost Cube input log`,
+      `# ua: ${navigator.userAgent}`,
+      `# dpr=${window.devicePixelRatio} viewport=${window.innerWidth}x${window.innerHeight} vv.scale=${vv?.scale.toFixed(3) ?? 'n/a'}`,
+    ].join('\n');
+    const text = `${header}\n${inputLogs().join('\n')}`;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedLog(true);
+      setTimeout(() => setCopiedLog(false), 1500);
+    } catch {
+      console.log(text);
+    }
+  };
+
   const summaryCls =
     'flex items-center gap-[7px] text-muted list-none cursor-pointer select-none [&::-webkit-details-marker]:hidden after:content-[""] after:flex-none after:w-[5px] after:h-[5px] after:ml-auto after:mr-[3px] after:border-r-[1.5px] after:border-b-[1.5px] after:border-current after:-rotate-45 group-open/sec:after:rotate-45 group-open/sec:after:mb-[2px] after:transition-transform after:duration-150 group-open/sec:mb-[6px]';
 
@@ -448,6 +593,51 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
               <span id={`${TEX_KEY}-label`} class="mr-[10px]">SVG textures</span>
             </summary>
             <ModePicker id={TEX_KEY} modes={TEX_INSTANCE_MODES} value={texMode()} onChange={applyTexMode} />
+          </details>
+
+          <details class="group/sec mt-[8px] pt-[7px] border-t border-dashed border-line">
+            <summary class={summaryCls}>
+              <span class="mr-[10px]">Input log</span>
+              <Show when={recordingInput()}>
+                <span class="px-[5px] py-[0.5px] rounded-full bg-[#e04848] text-white text-[0.64rem] font-semibold">REC</span>
+              </Show>
+            </summary>
+            <div class="flex items-center gap-[5px] mb-[6px]">
+              <button
+                type="button"
+                class={[
+                  'px-[8px] py-[3px] border rounded-full text-[inherit] cursor-pointer transition-colors duration-150',
+                  recordingInput()
+                    ? 'border-transparent bg-[#e04848] text-white'
+                    : 'border-line bg-transparent text-inherit hover:border-line-strong',
+                ].join(' ')}
+                onClick={() => setRecordingInput((v) => !v)}
+              >
+                {recordingInput() ? 'Stop' : 'Record'}
+              </button>
+              <button
+                type="button"
+                class="px-[8px] py-[3px] border border-line rounded-full bg-transparent text-inherit text-[inherit] cursor-pointer hover:border-line-strong disabled:opacity-40"
+                disabled={inputLogs().length === 0}
+                onClick={() => { setInputLogs([]); setCopiedLog(false); }}
+              >
+                Clear
+              </button>
+              <button
+                type="button"
+                class="px-[8px] py-[3px] border border-line rounded-full bg-transparent text-inherit text-[inherit] cursor-pointer hover:border-line-strong disabled:opacity-40"
+                disabled={inputLogs().length === 0}
+                onClick={() => void copyInputLogs()}
+              >
+                {copiedLog() ? 'Copied' : `Copy (${inputLogs().length})`}
+              </button>
+            </div>
+            <pre
+              ref={(el) => { logPreEl = el; }}
+              class="m-0 p-[6px] max-h-[170px] overflow-auto rounded-[6px] bg-well text-[0.66rem] leading-[1.35] font-mono whitespace-pre select-text"
+            >
+              {inputLogs().length ? inputLogs().join('\n') : 'Click Record, then perform gestures on the cube…'}
+            </pre>
           </details>
 
           <a

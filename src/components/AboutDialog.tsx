@@ -80,12 +80,12 @@ export const AboutDialog: VoidComponent<AboutDialogProps> = (props) => {
           <dt class="whitespace-nowrap">Two fingers</dt>
           <dd class="m-0 text-muted">Pinch to zoom, turn to turn the puzzle on the screen, drag to spin it</dd>
 
-          <dt class="whitespace-nowrap">Double-tap &amp; drag</dt>
-          <dd class="m-0 text-muted">On touch screens, drag down to zoom in or up to zoom out</dd>
+          <dt class="whitespace-nowrap">Double-tap / click &amp; drag</dt>
+          <dd class="m-0 text-muted">Hold the second press and drag up/down to zoom or left/right to turn on the screen</dd>
 
           <dt class="whitespace-nowrap">Trackpad</dt>
           <dd class="m-0 text-muted">
-            Drag two fingers to spin the puzzle, as dragging the background does, or with <kbd class={KBD}>Shift</kbd> held to turn it on the screen; pinch to zoom
+            Drag two fingers to spin the puzzle, as dragging the background does, or with <kbd class={KBD}>Shift</kbd> held to turn it on the screen; pinch to zoom, or two-finger tap &amp; slide up/down to zoom and left/right to turn on the screen
           </dd>
 
           <dt class="whitespace-nowrap"><kbd class={KBD}>G</kbd></dt>

@@ -4,9 +4,10 @@
 //   drag the background spin the whole puzzle (Steady turntable)
 //   wheel button        held down, drag anywhere to spin it the same way, pieces too
 //   two fingers         pinch to zoom, turn to turn the puzzle on the screen, drag to spin it
-//   double-tap & drag   on touch screens, drag down to zoom in, up to zoom out
+//   double-tap / click & drag  hold second press and drag vertically to zoom, horizontally to turn on screen
 //   trackpad            drag two fingers to orbit the puzzle (in one of ORBIT_MODES), with Shift
-//                       to turn it on the screen, pinch to zoom
+//                       to turn it on the screen; pinch to zoom, or two-finger tap & slide
+//                       vertically to zoom and horizontally to turn on the screen
 //   mouse wheel         zoom
 //   R L U D F B M E S   turn a layer clockwise, Shift for anticlockwise
 //   x y z, arrow keys   turn the whole puzzle
@@ -21,6 +22,7 @@ const DRAG_THRESHOLD = 6;        // pixels before a press becomes a drag
 const LINE = 40;                 // pixels a browser scrolls for a line of a mouse wheel
 const WHEEL_BUTTON = 1;          // the wheel pressed, as a press's `button` says it
 const WHEEL_BUTTONS = 4;         // ...and as `buttons`, the ones held down, does
+const SECONDARY_BUTTON = 2;      // right-click / two-finger tap when Smart Zoom is off
 const ORBIT_SPEED = 0.0075;      // radians per pixel
 // Two fingers dragged together on a screen never keep quite the same gap or
 // angle between them. They zoom only once the gap has changed this much,
@@ -29,12 +31,34 @@ const ORBIT_SPEED = 0.0075;      // radians per pixel
 const PINCH_AFTER = 20;          // pixels
 const TWIST_AFTER = 10;          // degrees
 const TURNTABLE_SPEED = 0.4 * Math.PI / 180;   // radians per pixel, as Blender's turntable
-// One-finger touch zoom (double-tap then hold and drag vertically, as in Google Maps).
-const TAP_SLOP = 12;             // max finger travel (px) for the first tap to count as a tap
-const TAP_MAX_MS = 280;          // max duration (ms) of the first tap
-const DOUBLE_TAP_MS = 320;       // max gap (ms) from tap 1 release to tap 2 touchstart
-const DOUBLE_TAP_DIST = 48;      // max distance (px) between tap 1 and tap 2
+// One-finger / pointer zoom (double-tap or double-click, hold, and drag vertically, as in Google Maps).
+const TAP_SLOP = 12;             // max finger travel (px) for touch tap 1 to count as a tap
+const CLICK_SLOP = 6;            // max pointer travel (px) for mouse/trackpad click 1 to count as a click
+const TAP_MAX_MS = 280;          // max duration (ms) of the first tap/click
+const DOUBLE_TAP_MS = 320;       // max gap (ms) from tap 1 release to tap 2 press
+const DOUBLE_TAP_DIST = 48;      // max distance (px) between touch tap 1 and tap 2
+const DOUBLE_CLICK_DIST = 24;    // max distance (px) between mouse/trackpad click 1 and click 2
 const ONE_FINGER_ZOOM_SPEED = 0.006;   // log-zoom per vertical pixel (down zooms in, up zooms out)
+// Continuous near-axis snap for simultaneous vertical zoom + horizontal
+// screen-roll (single-finger double-tap/click & drag, two-finger tap & slide,
+// double right-click & drag): moving within ±18° of X rolls only, within ±18°
+// of Y zooms only, and diagonal motion (> 18°, ramping smoothly to full by 28°)
+// zooms and rolls together. A travel- and time-decayed local direction vector
+// smooths 120 Hz integer trackpad steps while turning crisply mid-gesture.
+const ZOOM_ROLL_START_PX = 6;          // initial travel before direction is trusted
+const ZOOM_ROLL_DIR_PX = 12;           // travel decay length (px) for local tangent
+const ZOOM_ROLL_DIR_MS = 80;           // time decay (ms) so brief pauses reset old direction
+const AXIS_LOCK_TAN = 0.325;           // tan(18°): strictly single-axis inside ±18°
+const AXIS_FULL_TAN = 0.532;           // tan(28°): full simultaneous weight past ±28°
+// Two-finger tap & slide zoom (with OS Smart Zoom disabled, a two-finger tap
+// fires secondary button = 2): tapping with two fingers and then sliding two
+// fingers (or holding on a second right-click and dragging) zooms vertically
+// and rolls flat on screen horizontally. Plain tapping without dragging does not jump-zoom.
+const TWO_FINGER_DOUBLE_TAP_MS = 380;
+const TWO_FINGER_TAP_DRAG_MS = 450;
+const TWO_FINGER_TAP_DIST = 32;
+const WHEEL_ZOOM_IDLE_MS = 280;
+const WHEEL_ZOOM_EXIT_MOVE_PX = 6;
 
 // Telling, from a trackpad's scroll steps alone, when the fingers leave the
 // pad and when they come back. No browser says. Read off a Mac trackpad at
@@ -103,15 +127,34 @@ const ROLLS: Record<string, Vec2> = {
   ArrowLeft: [1, -1], ArrowRight: [1, 1], ArrowUp: [0, -1], ArrowDown: [0, 1],
 };
 
+interface ZoomTrack {
+  zooming: boolean;
+  rolling: boolean;
+  vx: number;
+  vy: number;
+  travel: number;
+  lastAt: number;
+}
+const newZoomTrack = (): ZoomTrack => ({ zooming: false, rolling: false, vx: 0, vy: 0, travel: 0, lastAt: 0 });
+const axisWeight = (minor: number, major: number): number => {
+  if (major <= 1e-6) return 1;
+  const ratio = minor / major;
+  if (ratio <= AXIS_LOCK_TAN) return 0;
+  if (ratio >= AXIS_FULL_TAN) return 1;
+  const t = (ratio - AXIS_LOCK_TAN) / (AXIS_FULL_TAN - AXIS_LOCK_TAN);
+  return t * t * (3 - 2 * t);
+};
+
 // What a press grabbed and what its movement means. A press that a pinch
 // takes over is 'pinched' until the pinch ends, and if its finger is still
 // down after that it spins the puzzle.
 // `background` marks a press that spins the puzzle, by dragging the
 // background, and has yet to say so when it ends (see `spun`).
-// `tap` marks a single-finger touch press that can still qualify as tap 1 of a
-// mobile double-tap-and-drag zoom when lifted cleanly.
-type Press = { start: Vec2; background?: boolean; tap?: { at: number; xy: Vec2 } } & (
-  | { mode: 'orbit' | 'twist' | 'zoom' | 'idle' | 'pinched' }
+// `tap` marks a primary single-pointer press (touch or mouse/trackpad) that can
+// still qualify as press 1 of a double-tap/click-and-drag zoom when lifted cleanly.
+type Press = { start: Vec2; background?: boolean; tap?: { at: number; xy: Vec2; touch: boolean } } & (
+  | { mode: 'orbit' | 'twist' | 'idle' | 'pinched' }
+  | { mode: 'zoom'; track: ZoomTrack }
   | { mode: 'pending'; piece: number; point: Vec3 }
 );
 
@@ -150,7 +193,7 @@ export interface ControlSettings { orbitMode: OrbitMode; pickMode: PickMode }
 
 export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode = 'reset', pickMode = 'far' }: Partial<ControlSettings> = {}): ControlSettings {
   let press: Press | null = null;
-  let lastTap: { at: number; xy: Vec2 } | null = null;
+  let lastTap: { at: number; xy: Vec2; touch: boolean } | null = null;
   let spinning = false;   // whether the wheel events coming now are a trackpad's
   const settings: ControlSettings = { orbitMode, pickMode };
   if (orbitMode === 'reset') cube.resetSpinUp();
@@ -171,7 +214,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
 
   const release = () => {
     press = null;
-    svg.classList.remove('grabbing');
+    svg.classList.remove('grabbing', 'zooming', 'rolling');
   };
 
   // Tell main.ts that a drag spinning the whole puzzle (the background with
@@ -197,7 +240,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
 
   // A trackpad step: whether it shows the fingers coming back down (a new
   // drag) or leaving the pad (the drag ends there, though the glide goes on).
-  const step = (t: number, dx: number, dy: number) => {
+  const step = (t: number, dx: number, dy: number, notify = true): 'back' | 'flick' | 'glide' | null => {
     const size = Math.hypot(dx, dy);
     if (gliding) {
       const last = trail[trail.length - 1];
@@ -209,12 +252,16 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         && (dx * last.dx + dy * last.dy) / (size * last.size) < Math.cos(LIFT.turn * Math.PI / 180);
       if (!back && !climbing && !turned) {
         trail.push({ t, dx, dy, size });
-        return;
+        return null;
       }
       gliding = false;
       trail = [];
-      latchTurntable();
-      spun('spinstart');
+      if (notify) {
+        latchTurntable();
+        spun('spinstart');
+      }
+      trail.push({ t, dx, dy, size });
+      return 'back';
     }
     trail.push({ t, dx, dy, size });
     // A flick: the jump, then about half, then steady steps.
@@ -231,8 +278,11 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       && run.every((s, i) => !i || (s.size >= LIFT.easing[0] * run[i - 1].size && s.size <= LIFT.easing[1] * run[i - 1].size));
     if (flick || glide) {
       gliding = true;
-      spun('spinend', true, flick ? 'flick' : 'glide');
+      const why = flick ? 'flick' : 'glide';
+      if (notify) spun('spinend', true, why);
+      return why;
     }
+    return null;
   };
 
   // Steady turntable, for a drag `dx` and `dy` pixels (`dy` down): across
@@ -268,6 +318,143 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     event.type.startsWith('touch')
     || ('pointerType' in event && (event as PointerEvent).pointerType === 'touch');
 
+  const syncZoomCursor = (track: ZoomTrack | null) => {
+    if (!track) {
+      svg.classList.remove('zooming', 'rolling');
+      return;
+    }
+    const showZoom = track.zooming || !track.rolling;
+    svg.classList.toggle('zooming', showZoom);
+    svg.classList.toggle('rolling', track.rolling);
+  };
+
+  const applyZoomRoll = (track: ZoomTrack, dx: number, dy: number) => {
+    const s = Math.hypot(dx, dy);
+    if (!s) return;
+    const now = performance.now();
+    const dt = track.lastAt ? Math.max(0, now - track.lastAt) : 0;
+    track.lastAt = now;
+    const decay = Math.exp(-s / ZOOM_ROLL_DIR_PX - dt / ZOOM_ROLL_DIR_MS);
+    track.vx = track.vx * decay + dx;
+    track.vy = track.vy * decay + dy;
+    track.travel += s;
+    if (track.travel < ZOOM_ROLL_START_PX) return;
+
+    const ax = Math.abs(track.vx);
+    const ay = Math.abs(track.vy);
+    const zoomW = axisWeight(ay, ax);
+    const rollW = axisWeight(ax, ay);
+    track.zooming = zoomW > 0;
+    track.rolling = rollW > 0;
+    syncZoomCursor(track);
+    if (zoomW > 0 && dy) cube.zoomBy(Math.exp(dy * zoomW * ONE_FINGER_ZOOM_SPEED));
+    if (rollW > 0 && dx) cube.turnView(dx * rollW * TURNTABLE_SPEED);
+  };
+
+  // Trackpad two-finger tap & slide zoom/roll (when OS Smart Zoom is off, a
+  // two-finger tap sends secondary button = 2). Tap followed by a two-finger
+  // slide (wheel), or double right-click & hold drag, zooms vertically and
+  // rolls flat on screen horizontally.
+  let rightPress: { id: number; at: number; start: Vec2; last: Vec2; double: boolean; dragged: boolean; track: ZoomTrack } | null = null;
+  let lastRightTap: { at: number; xy: Vec2 } | null = null;
+  let wheelZoom: 'off' | 'active' | 'tail' = 'off';
+  let wheelZoomTrack: ZoomTrack | null = null;
+  let wheelZoomIdleTimer: ReturnType<typeof setTimeout> | null = null;
+  let wheelZoomOrigin: Vec2 | null = null;
+
+  const endWheelZoom = () => {
+    if (wheelZoomIdleTimer !== null) {
+      clearTimeout(wheelZoomIdleTimer);
+      wheelZoomIdleTimer = null;
+    }
+    if (wheelZoom !== 'off') {
+      wheelZoom = 'off';
+      wheelZoomTrack = null;
+      wheelZoomOrigin = null;
+      trail = [];
+      gliding = false;
+      if (press?.mode !== 'zoom' && !rightPress?.dragged) syncZoomCursor(null);
+    }
+  };
+
+  const bumpWheelZoomIdle = () => {
+    if (wheelZoomIdleTimer !== null) clearTimeout(wheelZoomIdleTimer);
+    wheelZoomIdleTimer = setTimeout(endWheelZoom, WHEEL_ZOOM_IDLE_MS);
+  };
+
+  const clearTwoFingerZoomState = () => {
+    rightPress = null;
+    lastRightTap = null;
+    endWheelZoom();
+  };
+
+  // Suppress the native context menu on the puzzle canvas so two-finger taps
+  // (secondary click when Smart Zoom is off) drive tap & slide zoom without
+  // popping up a menu. Shift+right-click still opens the browser context menu.
+  svg.addEventListener('contextmenu', (event) => {
+    if (event.shiftKey) return;
+    event.preventDefault();
+  });
+
+  svg.addEventListener('pointerdown', (event) => {
+    if (event.button !== SECONDARY_BUTTON || event.pointerType === 'touch' || event.shiftKey) return;
+    event.preventDefault();
+    lastTap = null;
+    endWheelZoom();
+    if (spinning) {
+      if (settings.orbitMode === 'reset') cube.resetSpinUp();
+      if (!gliding) spun('spinend', true, 'stopped');
+      spinning = false;
+      gliding = false;
+      trail = [];
+    }
+    if (cube.skipOpening()) { lastRightTap = null; rightPress = null; return; }
+    if (cube.celebrating || cube.resetting) { lastRightTap = null; rightPress = null; return; }
+    const now = performance.now();
+    const xy: Vec2 = [event.clientX, event.clientY];
+    const isDouble = !!(
+      lastRightTap
+      && now - lastRightTap.at <= TWO_FINGER_DOUBLE_TAP_MS
+      && Math.hypot(xy[0] - lastRightTap.xy[0], xy[1] - lastRightTap.xy[1]) <= TWO_FINGER_TAP_DIST
+    );
+    rightPress = { id: event.pointerId, at: now, start: xy, last: xy, double: isDouble, dragged: false, track: newZoomTrack() };
+  });
+
+  window.addEventListener('pointermove', (event) => {
+    if (wheelZoom !== 'off' && wheelZoomOrigin
+      && Math.hypot(event.clientX - wheelZoomOrigin[0], event.clientY - wheelZoomOrigin[1]) > WHEEL_ZOOM_EXIT_MOVE_PX) {
+      endWheelZoom();
+    }
+    if (!rightPress || event.pointerId !== rightPress.id) return;
+    if (!rightPress.double) return;
+    const dx = event.clientX - rightPress.last[0];
+    const dy = event.clientY - rightPress.last[1];
+    rightPress.last = [event.clientX, event.clientY];
+    if (!rightPress.dragged
+      && Math.hypot(event.clientX - rightPress.start[0], event.clientY - rightPress.start[1]) > CLICK_SLOP) {
+      rightPress.dragged = true;
+      lastRightTap = null;
+    }
+    if (rightPress.dragged) applyZoomRoll(rightPress.track, dx, dy);
+  });
+
+  const finishRightPress = (event: PointerEvent) => {
+    if (!rightPress || event.pointerId !== rightPress.id) return;
+    const rp = rightPress;
+    rightPress = null;
+    if (press?.mode !== 'zoom' && wheelZoom !== 'active') syncZoomCursor(null);
+    if (event.type === 'pointercancel' || rp.dragged) { lastRightTap = null; return; }
+    const dist = Math.hypot(event.clientX - rp.start[0], event.clientY - rp.start[1]);
+    const now = performance.now();
+    if (dist <= CLICK_SLOP && now - rp.at <= TAP_MAX_MS) {
+      lastRightTap = { at: now, xy: [event.clientX, event.clientY] };
+    } else {
+      lastRightTap = null;
+    }
+  };
+  window.addEventListener('pointerup', finishRightPress);
+  window.addEventListener('pointercancel', finishRightPress);
+
   // Touches go through touch events, not pointer events: the renderer moves
   // polygons about in the drawing to keep them in painting order, and a
   // pointer captured by a polygon that moves is let go of, which would end a
@@ -278,29 +465,34 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         // A mouse press would otherwise start selecting the page's text,
         // which the drag then carries across the controls it passes over.
         if (event.type === 'pointerdown') event.preventDefault();
+        lastRightTap = null;
+        endWheelZoom();
         if (cube.skipOpening()) { lastTap = null; return; }   // a press during the opening only ends it
         if (cube.celebrating || cube.resetting) { lastTap = null; return; }   // a celebration or reset plays uninterrupted
         const at = local(xy);
         const touch = isTouch(event);
         const multiTouch = typeof TouchEvent !== 'undefined' && event instanceof TouchEvent && event.touches.length > 1;
+        const wheelButton = 'button' in event && event.button === WHEEL_BUTTON;
         const now = performance.now();
-        if (touch && !multiTouch && lastTap
+        const maxDist = touch ? DOUBLE_TAP_DIST : DOUBLE_CLICK_DIST;
+        if (!multiTouch && !wheelButton && lastTap && lastTap.touch === touch
           && now - lastTap.at <= DOUBLE_TAP_MS
-          && Math.hypot(xy[0] - lastTap.xy[0], xy[1] - lastTap.xy[1]) <= DOUBLE_TAP_DIST) {
-          // Second tap of a mobile double-tap-and-drag: hold and slide vertically to zoom.
+          && Math.hypot(xy[0] - lastTap.xy[0], xy[1] - lastTap.xy[1]) <= maxDist) {
+          // Second press of a double-tap or double-click-and-drag: hold and slide
+          // vertically to zoom, horizontally to roll flat on the screen.
           if (event.cancelable) event.preventDefault();
           lastTap = null;
-          press = { start: at, mode: 'zoom' };
-          svg.classList.add('grabbing');
+          const track = newZoomTrack();
+          press = { start: at, mode: 'zoom', track };
+          syncZoomCursor(track);
           return;
         }
-        if (!touch || multiTouch) lastTap = null;
-        const tap = touch && !multiTouch ? { at: now, xy: [xy[0], xy[1]] as Vec2 } : undefined;
+        if (multiTouch || wheelButton) lastTap = null;
+        const tap = !multiTouch && !wheelButton ? { at: now, xy: [xy[0], xy[1]] as Vec2, touch } : undefined;
         press = { start: at, mode: 'orbit', background: true, tap };
         latchTurntable();
         spun('spinstart');
         // Pressed with the wheel, a piece spins the puzzle as the background does.
-        const wheelButton = 'button' in event && event.button === WHEEL_BUTTON;
         const target = event.target instanceof Element && !wheelButton ? event.target.closest<SVGElement>('[data-p]') : null;
         if (target && !cube.busy) {
           const piece = Number(target.dataset.p);
@@ -319,9 +511,10 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
           spun('spinend', dist > DRAG_THRESHOLD);
         }
         const now = performance.now();
+        const slop = press.tap?.touch ? TAP_SLOP : CLICK_SLOP;
         if (press.tap && !canceled && press.mode !== 'twist' && press.mode !== 'pinched' && press.mode !== 'zoom'
-          && dist <= TAP_SLOP && now - press.tap.at <= TAP_MAX_MS) {
-          lastTap = { at: now, xy: [xy[0], xy[1]] };
+          && dist <= slop && now - press.tap.at <= TAP_MAX_MS) {
+          lastTap = { at: now, xy: [xy[0], xy[1]], touch: press.tap.touch };
         } else {
           lastTap = null;
         }
@@ -330,7 +523,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       }
       if (pinching || press.mode === 'pinched') return;
       if (press.mode === 'zoom') {
-        if (delta[1]) cube.zoomBy(Math.exp(delta[1] * ONE_FINGER_ZOOM_SPEED));
+        applyZoomRoll(press.track, delta[0], delta[1]);
       } else if (press.mode === 'pending') {
         if (Math.hypot(...movement) > DRAG_THRESHOLD) {
           press = { start: press.start, mode: cube.beginDrag(press.piece, press.point, movement, settings.pickMode) ? 'twist' : 'idle' };
@@ -351,6 +544,8 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       let was = memo as Pinch | undefined;
       if (first) {
         lastTap = null;
+        lastRightTap = null;
+        endWheelZoom();
         if (cube.celebrating || cube.resetting) return undefined;
         if (type !== 'wheel') {
           if (press?.mode === 'twist') cube.endDrag();
@@ -408,21 +603,64 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         }
         return;
       }
-      if (event.ctrlKey || event.metaKey) return;
+      if (event.ctrlKey || event.metaKey) {
+        lastRightTap = null;
+        endWheelZoom();
+        return;
+      }
       event.preventDefault();
-      if (cube.skipOpening()) return;
+      lastTap = null;
+      if (cube.skipOpening()) { lastRightTap = null; endWheelZoom(); return; }
+      const inverted = (event as WheelEvent & { webkitDirectionInvertedFromDevice?: boolean }).webkitDirectionInvertedFromDevice ?? true;
+      const fingers = inverted ? -1 : 1;
+      const [dx, dy] = [fingers * event.deltaX, fingers * event.deltaY];
+
+      // Two-finger tap followed immediately by a two-finger slide: zoom continuously
+      // instead of orbiting (down zooms in, up zooms out, matching mobile double-tap-drag).
+      if (wheelZoom === 'off' && !spinning && lastRightTap && fromTrackpad(event)) {
+        const now = performance.now();
+        const fresh = now - lastRightTap.at <= TWO_FINGER_TAP_DRAG_MS
+          && Math.hypot(event.clientX - lastRightTap.xy[0], event.clientY - lastRightTap.xy[1]) <= TWO_FINGER_TAP_DIST;
+        lastRightTap = null;
+        if (fresh && !cube.celebrating && !cube.resetting) {
+          wheelZoom = 'active';
+          wheelZoomTrack = newZoomTrack();
+          wheelZoomOrigin = [event.clientX, event.clientY];
+          trail = [];
+          gliding = false;
+          syncZoomCursor(wheelZoomTrack);
+        }
+      } else if (lastRightTap) {
+        lastRightTap = null;
+      }
+
+      if (wheelZoom !== 'off') {
+        bumpWheelZoomIdle();
+        const transition = step(event.timeStamp, event.deltaX, event.deltaY, false);
+        if (wheelZoom === 'active' && wheelZoomTrack) {
+          if (transition === 'flick' || transition === 'glide') {
+            wheelZoom = 'tail';
+            syncZoomCursor(null);
+            return;
+          }
+          applyZoomRoll(wheelZoomTrack, dx, dy);
+          return;
+        }
+        // In 'tail': swallow post-flick inertia so it neither overshoots zoom nor
+        // accidentally orbits. Fingers touching back down start a fresh orbit.
+        if (transition !== 'back') return;
+        endWheelZoom();
+      }
+
       if (!spinning && fromTrackpad(event)) {
         spinning = true;
         trail = [];
         gliding = false;
         latchTurntable();
-          spun('spinstart');
+        spun('spinstart');
       }
       if (spinning) {
         step(event.timeStamp, event.deltaX, event.deltaY);
-        const inverted = (event as WheelEvent & { webkitDirectionInvertedFromDevice?: boolean }).webkitDirectionInvertedFromDevice ?? true;
-        const fingers = inverted ? -1 : 1;
-        const [dx, dy] = [fingers * event.deltaX, fingers * event.deltaY];
         // With Shift held they turn it on the screen instead, as turning two
         // fingers on a phone does: right or down clockwise, left or up
         // anticlockwise. (Some browsers hand a scroll with Shift held on as
@@ -443,6 +681,8 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     if (press?.background && press.mode === 'orbit' && settings.orbitMode === 'reset') cube.resetSpinUp();
     if (press) release();
     if (spinning && settings.orbitMode === 'reset') cube.resetSpinUp();
+    clearTwoFingerZoomState();
+    lastTap = null;
     spinning = false;
     gliding = false;
     trail = [];

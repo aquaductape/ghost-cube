@@ -10,6 +10,9 @@
   cursor: grab;
 
   &.grabbing { cursor: grabbing; }
+  &.zooming { cursor: ns-resize; }
+  &.rolling { cursor: ew-resize; }
+  &.zooming.rolling { cursor: move; }
   .shadow { pointer-events: none; }
   .shadow .ambient { fill: url(#shadow-fill); opacity: 0.24; }
   .shadow .contact { fill: url(#shadow-fill); opacity: 0.19; }
