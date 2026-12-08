@@ -542,7 +542,7 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
     url.searchParams.set('color', code);
     void copyText(url.toString()).then((copied) => {
       const label = customNow.stickerCss || customNow.plasticCss ? 'pattern' : shortCode(code);
-      const prefix = cube.size !== '3x3' ? `${cube.size.replace('x', '×')} color link copied` : 'Color link copied';
+      const prefix = cube.size !== '3x3' ? `${cube.size.replaceAll('x', '×')} color link copied` : 'Color link copied';
       say(copied ? `${prefix} (${label})` : `Color code: ${shortCode(code)}`);
       if (copied) {
         setShareCopied(true);

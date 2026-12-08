@@ -83,19 +83,20 @@ let nextId = 0;
 function frontPolygons(puzzle: Puzzle): readonly FrontTileData[] {
   const cached = POLYGONS.get(puzzle);
   if (cached) return cached;
+  const norm = 1.5 / Math.max(puzzle.shellHalf[0], puzzle.shellHalf[2]);
   const polygons = puzzle.pieces.flatMap((piece) => {
     return piece.faces.filter((face) => face.shell === FRONT).flatMap((face) => {
       const outline = face.sticker?.top ?? face.bevelled.top;
       if (!outline) return [];
       const points = outline
         .map((v) => puzzle.toShellPoint(piece, v))
-        .map(([x, , z]) => `${x.toFixed(3)},${z.toFixed(3)}`);
+        .map(([x, , z]) => `${(x * norm).toFixed(3)},${(z * norm).toFixed(3)}`);
       const sharp = face.sticker?.sharp ?? outline;
       const sharp2d: Vec2[] = sharp.map((v) => {
         const [x, , z] = puzzle.toShellPoint(piece, v);
-        return [x, z];
+        return [x * norm, z * norm];
       });
-      return [{ points: points.join(' '), sharp2d, cornerRadius: face.sticker?.cornerRadius ?? 0 }];
+      return [{ points: points.join(' '), sharp2d, cornerRadius: (face.sticker?.cornerRadius ?? 0) * norm }];
     });
   });
   POLYGONS.set(puzzle, polygons);

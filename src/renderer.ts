@@ -1189,16 +1189,20 @@ export class Renderer {
           const topVerts = sourceTile.top;
           const origin = scale(topVerts.reduce(add), 1 / topVerts.length);
           const originShell = puzzle.toShellPoint(piece, origin);
-          const span = puzzle.half * 2;
-          const facePxPerCubie = STICKER_TEX_SIZE / span;
-          const makeFrame = (uv: { across: Vec3; down: Vec3 }): StickerFrame => ({
-            origin,
-            across: mat3.apply(toLocal, uv.across),
-            down: mat3.apply(toLocal, uv.down),
-            u0: (dot(originShell, uv.across) + puzzle.half) * facePxPerCubie,
-            v0: (dot(originShell, uv.down) + puzzle.half) * facePxPerCubie,
-            pxPerCubie: facePxPerCubie,
-          });
+          const makeFrame = (uv: { across: Vec3; down: Vec3 }): StickerFrame => {
+            const halfU = Math.abs(dot(uv.across, puzzle.shellHalf));
+            const halfV = Math.abs(dot(uv.down, puzzle.shellHalf));
+            const span = Math.max(halfU, halfV) * 2;
+            const facePxPerCubie = STICKER_TEX_SIZE / span;
+            return {
+              origin,
+              across: mat3.apply(toLocal, uv.across),
+              down: mat3.apply(toLocal, uv.down),
+              u0: (dot(originShell, uv.across) + span / 2) * facePxPerCubie,
+              v0: (dot(originShell, uv.down) + span / 2) * facePxPerCubie,
+              pxPerCubie: facePxPerCubie,
+            };
+          };
           frames = [makeFrame(SHELL_UV_UPRIGHT[face.shell]), makeFrame(SHELL_UV_ALIGNED[face.shell])];
           if (name === 'sticker') {
             const uv = SHELL_UV_UPRIGHT[face.shell];
@@ -3800,10 +3804,17 @@ export class Renderer {
     if (part?.world && part.shift) {
       return { world: part.world, shift: offset ? add(part.shift, offset) : part.shift };
     }
-    const layer = layerView[piece.pos[axis] + this.#puzzle.radius];
+    const { radii } = this.#puzzle;
+    const layer = layerView[piece.pos[axis] + radii[axis]];
     const spread = part ? part.spread : explode;
     let world = mat3.mul(layer, piece.rot);
-    let shift = spread && this.#puzzle.radius ? mat3.apply(layer, scale(piece.pos, spread / this.#puzzle.radius)) : NONE;
+    let shift = spread
+      ? mat3.apply(layer, [
+          radii[0] ? (piece.pos[0] * spread) / radii[0] : 0,
+          radii[1] ? (piece.pos[1] * spread) / radii[1] : 0,
+          radii[2] ? (piece.pos[2] * spread) / radii[2] : 0,
+        ])
+      : NONE;
     if (part?.tumble) {
       // Turned about its own middle: turn it about the puzzle's, then carry
       // it back to where its middle was.
@@ -4058,10 +4069,11 @@ export class Renderer {
   // Back-to-front list of piece indices for an eye at `eye` (grid coordinates).
   #paintOrder(axis: number, layerRot: readonly Mat3[], eye: Vec3, explode: number): number[] {
     const b = (axis + 1) % 3, c = (axis + 2) % 3;
-    const { cuts, layers, radius, size } = this.#puzzle;
-    const step = radius ? explode / radius : 0;
+    const { axisCuts, axisLayers, radii, dims } = this.#puzzle;
     // Far side first; if the eye is aligned with a slab, that slab goes last.
-    const walk = (e: number): number[] => {
+    const walk = (ax: number, e: number): number[] => {
+      const cuts = axisCuts[ax], layers = axisLayers[ax], radius = radii[ax], size = dims[ax];
+      const step = radius ? explode / radius : 0;
       let pivot = 0;
       while (pivot < cuts.length && e > cuts[pivot] + (pivot - radius + 0.5) * step) pivot++;
       const out: number[] = [];
@@ -4072,9 +4084,9 @@ export class Renderer {
     };
     const at = new Map(this.#puzzle.pieces.map((piece, p) => [piece.pos.join(), p]));
     const order: number[] = [];
-    for (const i of walk(eye[axis])) {
-      const local = mat3.apply(mat3.transpose(layerRot[i + radius]), eye);
-      for (const j of walk(local[b])) for (const k of walk(local[c])) {
+    for (const i of walk(axis, eye[axis])) {
+      const local = mat3.apply(mat3.transpose(layerRot[i + radii[axis]]), eye);
+      for (const j of walk(b, local[b])) for (const k of walk(c, local[c])) {
         const pos = [0, 0, 0];
         pos[axis] = i; pos[b] = j; pos[c] = k;
         const p = at.get(pos.join());

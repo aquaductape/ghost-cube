@@ -55,10 +55,15 @@ export type Decal = DecalArt & {
 };
 
 export interface GhostConfig {
-  size?: number;                      // grid order N >= 2 (default 3)
-  half: number;                       // the shell spans [-half, half]³, one unit per cubie
+  size?: number;                      // grid order N >= 1 (default 3)
+  dims?: readonly [number, number, number]; // optional cuboid grid [x, y, z] (defaults to [size, size, size])
+  half: number;                       // scalar shell half-extent (default [-half, half]³)
+  shellHalf?: readonly [number, number, number]; // optional rectangular cuboid half-extents [hx, hy, hz]
   cut: number;                        // cutting planes sit ±cut from the centre (3×3 shorthand)
   cuts?: readonly number[];           // sorted cutting planes per axis (length = size - 1; defaults to [-cut, cut])
+  axisCuts?: readonly [readonly number[], readonly number[], readonly number[]]; // optional per-axis cuts for cuboids
+  axisStep?: readonly [number, number, number]; // quarter-turn step per axis (1 = 90°, 2 = 180°; defaults to [1, 1, 1])
+  sizeKey?: string;                   // optional canonical size label (e.g. '2x2x3')
   tilt: number;
   lean: number;
   spin: number;                       // a small turn of the whole mechanism about its own Y axis
@@ -252,14 +257,19 @@ function clipSolid(facets: readonly Facet[], n: Vec3, k: number): Facet[] {
 
 // The six faces of the shell, wound counter-clockwise seen from outside.
 // Index order: +x, -x, +y, -y, +z, -z.
-function shellFacets(h: number): Facet[] {
+function shellFacets(half: Vec3): Facet[] {
   const facets: Facet[] = [];
   for (let axis = 0; axis < 3; axis++) {
     for (const sign of [1, -1]) {
-      const a = AXES[(axis + 1) % 3], b = AXES[(axis + 2) % 3];
+      const a = (axis + 1) % 3, b = (axis + 2) % 3;
       const normal = scale(AXES[axis], sign);
-      const verts = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([i, j]) =>
-        scale(add(normal, add(scale(a, i), scale(b, j))), h));
+      const verts = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([i, j]): Vec3 => {
+        const p: [number, number, number] = [0, 0, 0];
+        p[axis] = sign * half[axis];
+        p[a] = i * half[a];
+        p[b] = j * half[b];
+        return p;
+      });
       if (sign < 0) verts.reverse();
       facets.push({ verts, normal, shell: facets.length });
     }
@@ -268,13 +278,16 @@ function shellFacets(h: number): Facet[] {
 }
 
 // Which edges of a face run along an edge of the shell, rather than a cut?
-function shellEdges(facet: Facet, shellNormals: readonly Vec3[], half: number, origin: Vec3): boolean[] {
+function shellEdges(facet: Facet, shellNormals: readonly Vec3[], shellHalf: Vec3, origin: Vec3): boolean[] {
   const { verts } = facet;
   return verts.map((a, i) => {
     const b = verts[(i + 1) % verts.length];
     const ao = sub(a, origin), bo = sub(b, origin);
-    return shellNormals.some((n, s) => s !== facet.shell
-      && Math.abs(dot(n, ao) - half) < 1e-6 && Math.abs(dot(n, bo) - half) < 1e-6);
+    return shellNormals.some((n, s) => {
+      if (s === facet.shell) return false;
+      const h = shellHalf[s >> 1];
+      return Math.abs(dot(n, ao) - h) < 1e-6 && Math.abs(dot(n, bo) - h) < 1e-6;
+    });
   });
 }
 
@@ -533,30 +546,35 @@ const SHELL_DECALS_BASIS: readonly { normal: Vec3; across: Vec3; down: Vec3 }[] 
   { normal: [0, 0, -1], across: [1, 0, 0], down: [0, 1, 0] },
 ];
 
-// Build all surface pieces (26 for 3×3, 98 for 5×5). Each piece's vertices
-// are in the mechanism's own coordinates with the piece at home and aligned.
+// Build all surface pieces (26 for 3×3, 12 for 2×2×3, 56 for 4×4, 98 for 5×5).
+// Each piece's vertices are in the mechanism's own coordinates at home and aligned.
 export function buildPieces(frame: Mat3, config: GhostConfig = GHOST): PieceShape[] {
   const { half, cut, offset, raise, plate } = config;
   const size = config.size ?? 3;
-  const radius = (size - 1) / 2;
-  const cuts = config.cuts ?? [-cut, cut];
-  const ys = Array.from({ length: size }, (_, i) => radius - i);
-  const xs = Array.from({ length: size }, (_, i) => i - radius);
+  const dims: Vec3 = config.dims ? [config.dims[0], config.dims[1], config.dims[2]] : [size, size, size];
+  const shellHalf: Vec3 = config.shellHalf ? [config.shellHalf[0], config.shellHalf[1], config.shellHalf[2]] : [half, half, half];
+  const radii: Vec3 = [(dims[0] - 1) / 2, (dims[1] - 1) / 2, (dims[2] - 1) / 2];
+  const defaultCuts = config.cuts ?? [-cut, cut];
+  const axisCuts = config.axisCuts ?? [defaultCuts, defaultCuts, defaultCuts];
+  const ys = Array.from({ length: dims[1] }, (_, i) => radii[1] - i);
+  const zs = Array.from({ length: dims[2] }, (_, i) => i - radii[2]);
+  const xs = Array.from({ length: dims[0] }, (_, i) => i - radii[0]);
+  const is1x1 = dims[0] === 1 && dims[1] === 1 && dims[2] === 1;
   const pieces: PieceShape[] = [];
-  for (const y of ys) for (const z of xs) for (const x of xs) {
+  for (const y of ys) for (const z of zs) for (const x of xs) {
     const home: Vec3 = [x, y, z];
-    const order = home.filter((c) => Math.abs(c) === radius).length;
+    const order = home.filter((c, i) => Math.abs(c) === radii[i]).length;
     if (!order) continue;   // hidden interior core
 
     // Solved, this piece sits at  shell = frame · (Ry(θ) · local - shellOffset),
     // so bring the shell into the piece's coordinates with the inverse.
     const theta = config.layerOffsets
-      ? config.layerOffsets[y + radius]
-      : (Math.abs(y) === radius ? offset : 0);
+      ? config.layerOffsets[y + radii[1]]
+      : (Math.abs(y) === radii[1] ? offset : 0);
     const invY = mat3.rotation([0, 1, 0], -theta);
     const toLocal = mat3.mul(invY, mat3.transpose(frame));
     const localOrigin: Vec3 = config.shellOffset ? mat3.apply(invY, config.shellOffset) : [0, 0, 0];
-    let facets = shellFacets(half).map((f): Facet => ({
+    let facets = shellFacets(shellHalf).map((f): Facet => ({
       verts: f.verts.map((v) => add(mat3.apply(toLocal, v), localOrigin)),
       normal: mat3.apply(toLocal, f.normal),
       shell: f.shell,
@@ -566,9 +584,10 @@ export function buildPieces(frame: Mat3, config: GhostConfig = GHOST): PieceShap
     // Slice out this piece's cell of the grid.
     for (let axis = 0; axis < 3; axis++) {
       const n = AXES[axis];
-      const idx = home[axis] + radius;
+      const idx = home[axis] + radii[axis];
+      const cuts = axisCuts[axis];
       if (idx > 0) facets = clipSolid(facets, scale(n, -1), -cuts[idx - 1]);
-      if (idx < size - 1) facets = clipSolid(facets, n, cuts[idx]);
+      if (idx < dims[axis] - 1) facets = clipSolid(facets, n, cuts[idx]);
     }
 
     // Plate every face, and put a sticker on those that came from the shell
@@ -576,7 +595,7 @@ export function buildPieces(frame: Mat3, config: GhostConfig = GHOST): PieceShap
     // the piece next door.
     const faces = facets.map((facet): Face => {
       const outer = facet.shell >= 0;
-      const onShellEdge = shellEdges(facet, shellNormals, half, localOrigin);
+      const onShellEdge = shellEdges(facet, shellNormals, shellHalf, localOrigin);
       const tile = (res: TileOutlineResult | null, from: number, to: number): Tile | null => res && {
         base: res.outline.map((v) => add(v, scale(facet.normal, from))),
         top: res.outline.map((v) => add(v, scale(facet.normal, to))),
@@ -597,13 +616,13 @@ export function buildPieces(frame: Mat3, config: GhostConfig = GHOST): PieceShap
       let acrossShell: Vec3;
       let downShell: Vec3;
       if (shell === 2) {
-        spotShell = [at[0], half, -at[1]];
+        spotShell = [at[0], shellHalf[1], -at[1]];
         acrossShell = [Math.cos(angle), 0, -Math.sin(angle)];
         downShell = [Math.sin(angle), 0, Math.cos(angle)];
       } else {
         const basis = SHELL_DECALS_BASIS[shell];
         const c = Math.cos(angle), s = Math.sin(angle);
-        spotShell = add(scale(basis.normal, half), add(scale(basis.across, at[0]), scale(basis.down, at[1])));
+        spotShell = add(scale(basis.normal, shellHalf[shell >> 1]), add(scale(basis.across, at[0]), scale(basis.down, at[1])));
         acrossShell = add(scale(basis.across, c), scale(basis.down, s));
         downShell = add(scale(basis.across, -s), scale(basis.down, c));
       }
@@ -618,7 +637,7 @@ export function buildPieces(frame: Mat3, config: GhostConfig = GHOST): PieceShap
         down: mat3.apply(toLocal, downShell),
       };
     }
-    pieces.push({ home, type: size === 1 ? 'center' : TYPES[order - 1], faces });
+    pieces.push({ home, type: is1x1 ? 'center' : TYPES[order - 1], faces });
   }
   return pieces;
 }

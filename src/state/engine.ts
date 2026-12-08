@@ -7,15 +7,14 @@ import { welcome } from '../console';
 import type { ColorCommand, ColorConsoleApi } from '../color-console';
 import { ORBIT_MODES, PICK_MODES, attachControls } from '../controls';
 import type { ControlSettings, OrbitMode, PickMode } from '../controls';
-import { GhostCube, formatCubeSize, parseCubeSize } from '../cube';
+import { GhostCube, parseCubeSize } from '../cube';
 import type { CubeSize } from '../cube';
 import { Story } from '../story';
 
 const SIZE_BOOT_CAP_MS = 1500;
 
 export function requestedUrlSize(): CubeSize | null {
-  const n = parseCubeSize(new URLSearchParams(location.search).get('size'));
-  return n !== null ? formatCubeSize(n) : null;
+  return parseCubeSize(new URLSearchParams(location.search).get('size'));
 }
 
 export type ConsoleCube = GhostCube & {

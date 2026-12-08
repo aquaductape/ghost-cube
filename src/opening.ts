@@ -129,7 +129,7 @@ export function openingAt(seconds: number, puzzle: Puzzle, rest: Mat3): Moment {
   const shifted = clamp((seconds - SHIFT.at) / SHIFT.for, 0, 1);
   const sCurve = ease.smooth(shifted);
   const reached = puzzle.ghost * sCurve;
-  const uniform = puzzle.size === 3;
+  const uniform = puzzle.is3x3;
   const { frame } = puzzle;
   const owed = uniform
     ? mat3.mul(mat3.mul(frame, mat3.rotation(AXES[1], puzzle.ghost - reached)), mat3.transpose(frame))

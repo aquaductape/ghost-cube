@@ -88,7 +88,7 @@ export function createCubeStore(
 
   const copyCubeShareLink = (): void => {
     const url = cube.shareUrl();
-    const label = cube.size === '3x3' ? 'Cube' : cube.size.replace('x', '×');
+    const label = cube.size === '3x3' ? 'Cube' : cube.size.replaceAll('x', '×');
     void copyText(url).then((copied) => {
       say(copied ? `${label} link copied` : url);
       if (copied) {
@@ -147,7 +147,7 @@ export function createCubeStore(
   };
 
   const keepShuffle = (): void => {
-    if (cube.puzzle.size !== 3) return;
+    if (!cube.puzzle.is3x3) return;
     try {
       if (cube.shuffled && !cube.puzzle.isSolved()) localStorage.setItem(SAVED_KEY, JSON.stringify(cube.save()));
       else localStorage.removeItem(SAVED_KEY);
@@ -185,7 +185,7 @@ export function createCubeStore(
 
     // Restore a saved shuffle across reload (once per engine lifetime; skipped for non-3×3 ?size= links).
     const urlSize = requestedUrlSize();
-    if ((urlSize === null || urlSize === '3x3') && cube.puzzle.size === 3 && !cube.shuffled && cube.history.length === 0) {
+    if ((urlSize === null || urlSize === '3x3') && cube.puzzle.is3x3 && !cube.shuffled && cube.history.length === 0) {
       try {
         const kept = localStorage.getItem(SAVED_KEY);
         if (kept) {
@@ -247,7 +247,7 @@ export function createCubeStore(
       hold(true);
     };
     const onOpened = (event: Event): void => {
-      if (event instanceof CustomEvent && event.detail?.finished && !resumed && cube.puzzle.size === 3) void tell();
+      if (event instanceof CustomEvent && event.detail?.finished && !resumed && cube.puzzle.is3x3) void tell();
       else hold(false);
       resume();
     };

@@ -82,11 +82,12 @@ function projectPolyToFace(
   uv: { across: Vec3; down: Vec3 },
   spec: KociembaFaceSpec,
 ): string {
-  const span = puzzle.half * 2;
+  const halfU = Math.abs(dot(uv.across, puzzle.shellHalf));
+  const halfV = Math.abs(dot(uv.down, puzzle.shellHalf));
   const pts: Vec2[] = verts.map((v) => {
     const p = puzzle.toShellPoint(piece, v);
-    const u = (dot(p, uv.across) + puzzle.half) / span;
-    const w = (dot(p, uv.down) + puzzle.half) / span;
+    const u = (dot(p, uv.across) + halfU) / (halfU * 2);
+    const w = (dot(p, uv.down) + halfV) / (halfV * 2);
     return mapPoint(spec, u, w);
   });
   return formatPoints(pts);

@@ -295,8 +295,8 @@ export const ColorsMenu: VoidComponent = () => {
             id="colors-share"
             type="button"
             data-copied={theme.shareCopied() ? 'true' : undefined}
-            aria-label={cube.size() !== '3x3' ? `Share ${cube.size().replace('x', '×')} color link` : 'Share color code'}
-            title={cube.size() !== '3x3' ? `Copy ${cube.size().replace('x', '×')} color share link` : 'Copy color share link'}
+            aria-label={cube.size() !== '3x3' ? `Share ${cube.size().replaceAll('x', '×')} color link` : 'Share color code'}
+            title={cube.size() !== '3x3' ? `Copy ${cube.size().replaceAll('x', '×')} color share link` : 'Copy color share link'}
             class={[
               BTN_ICON,
               { '!text-good !border-good': theme.shareCopied() },

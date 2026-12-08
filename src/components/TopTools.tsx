@@ -15,7 +15,7 @@ export const TopTools: VoidComponent<TopToolsProps> = (props) => {
   const { scheme, cube } = useContext(AppContext);
 
   const schemeLabel = () => `Switch to ${scheme.scheme() === 'dark' ? 'light' : 'dark'} mode`;
-  const sizeLabel = () => cube.size().replace('x', '×');
+  const sizeLabel = () => cube.size().replaceAll('x', '×');
 
   return (
     <div

@@ -7,7 +7,7 @@
 // puzzle turns by viewSign · angle. A face turn moves one outer layer; a
 // middle-slice turn moves both outer layers backwards and the view forwards.
 
-import { AXES, DEG, QUARTER, add, ease, clamp, mat3, normalize, scale } from './math';
+import { AXES, DEG, QUARTER, add, cross, ease, clamp, length, mat3, normalize, scale, sub } from './math';
 import type { Easing, Mat3, Vec2, Vec3 } from './math';
 import { GHOST } from './geometry';
 import { Puzzle } from './puzzle';
@@ -21,26 +21,42 @@ import type { Facing, FacingFrame } from './console';
 import { randomStateScramble, solveGhostCube } from './solver';
 import type { BreakController, BreakSimulation } from './break-loader';
 import { getBreakPhysics, loadBreakPhysics } from './break-loader';
+import { getGhost2x2x3, loadGhost2x2x3 } from './ghost2x2x3-loader';
 import { getGhost4x4, loadGhost4x4 } from './ghost4x4-loader';
 import { getGhost5x5, loadGhost5x5 } from './ghost5x5-loader';
 
-export type CubeSize = `${number}x${number}`;
+export type CubeSize = `${number}x${number}` | `${number}x${number}x${number}`;
 
 export function formatCubeSize(n: number): CubeSize {
   return `${n}x${n}`;
 }
 
-export function parseCubeSize(target: unknown): number | null {
+export function parseCubeSize(target: unknown): CubeSize | null {
   if (typeof target === 'number') {
-    return Number.isInteger(target) && target >= 1 ? target : null;
+    return Number.isInteger(target) && target >= 1 ? formatCubeSize(target) : null;
   }
   if (typeof target === 'string') {
     const raw = target.trim().toLowerCase();
+    const tri = raw.match(/^(\d+)[x×](\d+)[x×](\d+)$/);
+    if (tri) {
+      const a = Number(tri[1]), b = Number(tri[2]), c = Number(tri[3]);
+      if (!Number.isInteger(a) || !Number.isInteger(b) || !Number.isInteger(c) || a < 1 || b < 1 || c < 1) {
+        return null;
+      }
+      if (a === b && b === c) return formatCubeSize(a);
+      // Canonical cuber order: equal cross-section pair first (e.g. 2x2x3, 3x3x2, 3x3x1);
+      // all-distinct cuboids ascending (e.g. 1x2x3, 2x3x4, 3x4x5).
+      if (a === b) return `${a}x${b}x${c}`;
+      if (a === c) return `${a}x${c}x${b}`;
+      if (b === c) return `${b}x${c}x${a}`;
+      const [lo, mid, hi] = [a, b, c].sort((x, y) => x - y);
+      return `${lo}x${mid}x${hi}`;
+    }
     const m = raw.match(/^(\d+)(?:[x×](\d+))?$/);
     if (!m) return null;
     const a = Number(m[1]);
     const b = m[2] !== undefined ? Number(m[2]) : a;
-    return Number.isInteger(a) && a === b && a >= 1 ? a : null;
+    return Number.isInteger(a) && a === b && a >= 1 ? formatCubeSize(a) : null;
   }
   return null;
 }
@@ -237,6 +253,22 @@ function upright(view: Mat3): Vec3 {
 const PERMUTATIONS = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
 const MOVE = /(\d+)?([RLUDFBMESrludfbmesXYZxyz])(w)?(2|'|’)?/g;
 
+// Area-weighted 3D centroid of a convex face polygon in piece-local coordinates.
+function faceCentroid(verts: readonly Vec3[]): Vec3 {
+  const v0 = verts[0];
+  let totalArea = 0;
+  let cx = 0, cy = 0, cz = 0;
+  for (let i = 1; i < verts.length - 1; i++) {
+    const v1 = verts[i], v2 = verts[i + 1];
+    const area = length(cross(sub(v1, v0), sub(v2, v0)));
+    totalArea += area;
+    cx += area * (v0[0] + v1[0] + v2[0]) / 3;
+    cy += area * (v0[1] + v1[1] + v2[1]) / 3;
+    cz += area * (v0[2] + v1[2] + v2[2]) / 3;
+  }
+  return totalArea > 1e-12 ? [cx / totalArea, cy / totalArea, cz / totalArea] : v0;
+}
+
 // Events: 'change' (detail: { solved }), 'solved' and 'blocked'; 'home' when
 // the view comes to or leaves where realigning takes it (detail: { home },
 // see `atHome`); 'sizechange' when switching between 3×3 and lazy-loaded 5×5;
@@ -377,25 +409,30 @@ export class GhostCube extends EventTarget {
 
   get puzzle(): Puzzle { return this.#puzzle; }
   get renderer(): Renderer { return this.#renderer; }
-  get size(): CubeSize { return formatCubeSize(this.#puzzle.size); }
+  get size(): CubeSize { return this.#puzzle.sizeKey as CubeSize; }
   get hasLogos(): boolean { return this.#puzzle.pieces.some((p) => p.faces.some((f) => f.decal !== null)); }
 
-  // Switch between the default 3×3 Ghost Cube and any lazy-loaded [even]×[even]
-  // (4×4 engine derivative) or [odd]×[odd] (5×5 engine derivative) Ghost Cube.
-  // DevTools console API: `await cube.setSize('4x4')`, `'5x5'`, `'6x6'`, `'7x7'`, `'2x2'`, `'3x3'`.
+  // Switch between the default 3×3 Ghost Cube and any lazy-loaded NxN or
+  // AxBxC cuboid Ghost puzzle.
+  // DevTools console API: `await cube.setSize('2x2x3')`, `'3x3x2'`, `'2x3x4'`, `'4x4'`, `'5x5'`, `'3x3'`.
   async setSize(target: CubeSize | number | string): Promise<CubeSize> {
     const want = parseCubeSize(target);
     if (want === null) {
-      throw new RangeError(`Unsupported Ghost Cube size "${String(target)}". Use an integer >= 1 or "NxN" (e.g. "1x1", "2x2", "3x3", "4x4", "5x5", "6x6", "7x7").`);
+      throw new RangeError(`Unsupported Ghost Cube size "${String(target)}". Use an integer >= 1, "NxN", or "AxBxC".`);
     }
-    if (this.#puzzle.size === want) return this.size;
+    if (this.size === want) return this.size;
 
     const token = ++this.#sizeToken;
-    const config = want === 3
-      ? GHOST
-      : want % 2 === 0
-        ? (await loadGhost4x4()).ghostEvenConfig(want)
-        : (await loadGhost5x5()).ghostOddConfig(want);
+    let config = GHOST;
+    const parts = want.split('x').map(Number);
+    if (parts.length === 3) {
+      config = (await loadGhost2x2x3()).ghostCuboidConfig(parts[0], parts[1], parts[2]);
+    } else if (want !== '3x3') {
+      const n = parts[0];
+      config = n % 2 === 0
+        ? (await loadGhost4x4()).ghostEvenConfig(n)
+        : (await loadGhost5x5()).ghostOddConfig(n);
+    }
     if (token !== this.#sizeToken) return this.size;
 
     if (this.#broken) {
@@ -458,7 +495,7 @@ export class GhostCube extends EventTarget {
 
     try {
       const nextUrl = new URL(location.href);
-      if (want !== 3) nextUrl.searchParams.set('size', this.size);
+      if (want !== '3x3') nextUrl.searchParams.set('size', this.size);
       else nextUrl.searchParams.delete('size');
       if (nextUrl.toString() !== location.href) {
         history.replaceState(null, '', nextUrl.toString());
@@ -469,8 +506,8 @@ export class GhostCube extends EventTarget {
     this.#emit('home', { home: this.#wasHome });
     this.#emit('change', { solved: true });
 
-    if (want !== 3) {
-      console.info(`Ghost Cube: switched to ${want}×${want} (${this.#puzzle.pieces.length} pieces). Use cube.share() for a shareable link or cube.setSize("3x3") to switch back.`);
+    if (want !== '3x3') {
+      console.info(`Ghost Cube: switched to ${want.replaceAll('x', '×')} (${this.#puzzle.pieces.length} pieces). Use cube.share() for a shareable link or cube.setSize("3x3") to switch back.`);
     } else {
       console.info('Ghost Cube: switched back to 3×3 (26 pieces).');
     }
@@ -675,12 +712,15 @@ export class GhostCube extends EventTarget {
 
   twistSlice(axis: number, layer: number, turns = 1, { fast = false } = {}): this {
     if (this.#celebrating || this.#resetting || this.#broken) return this;
-    const clamped = this.puzzle.layers.reduce((best, l) => (Math.abs(l - layer) < Math.abs(best - layer) ? l : best));
+    const layers = this.puzzle.axisLayers[axis];
+    const clamped = layers.reduce((best, l) => (Math.abs(l - layer) < Math.abs(best - layer) ? l : best));
+    const step = this.puzzle.axisStep[axis];
+    const effectiveTurns = step === 2 && Math.abs(turns) === 1 ? Math.sign(turns) * 2 : turns;
     const twist: Twist = {
       axis,
-      signs: this.puzzle.sliceSigns(clamped),
+      signs: this.puzzle.sliceSigns(clamped, axis),
       viewSign: clamped ? 0 : 1,
-      angle: turns * QUARTER,
+      angle: effectiveTurns * QUARTER,
     };
     this.#queue.push({ kind: 'twist', twist, fast, scramble: false });
     return this;
@@ -703,7 +743,7 @@ export class GhostCube extends EventTarget {
   // Slide the outer layers between aligned (everything turns) and the ghost
   // offset (the only position in which the puzzle can be a cube).
   shift(): this {
-    if (this.#celebrating || this.#resetting || this.#broken || this.puzzle.size === 1) return this;
+    if (this.#celebrating || this.#resetting || this.#broken || !this.puzzle.ghosts.some((g) => Math.abs(g) > 1e-4)) return this;
     this.#queue.push({ kind: 'shift' });
     return this;
   }
@@ -1057,13 +1097,13 @@ export class GhostCube extends EventTarget {
 
   // ───── Dragging a layer ─────
 
-  // `piece` and `point` come from the renderer's hit test; `drag` is the
+  // `piece`, `face` and `point` come from the renderer's hit test; `drag` is the
   // pointer's travel so far in pixels; `rule` is how the layer to turn is
   // chosen (see turnFor). Returns false if nothing can respond.
-  beginDrag(piece: number, point: Vec3, drag: Vec2, rule: DragRule = 'far'): boolean {
+  beginDrag(piece: number, point: Vec3, drag: Vec2, rule: DragRule = 'far', face?: number): boolean {
     if (this.busy) return false;
     this.#strain = null;
-    const turn = this.turnFor(piece, point, drag, rule);
+    const turn = this.turnFor(piece, point, drag, rule, face);
     if (!turn) return false;
 
     const { axis, speed, size } = turn;
@@ -1075,7 +1115,7 @@ export class GhostCube extends EventTarget {
     const layer = this.puzzle.pieces[piece].pos[axis];
     this.#active = {
       axis,
-      signs: this.puzzle.sliceSigns(layer),
+      signs: this.puzzle.sliceSigns(layer, axis),
       viewSign: layer ? 0 : 1,
       angle: 0,
       perPixel: [speed[0] / (size * size), speed[1] / (size * size)],
@@ -1094,19 +1134,17 @@ export class GhostCube extends EventTarget {
   //
   //   far    First the row the drag runs along, of the three through the
   //          piece (one along each axis, as the piece's layer sits). That row
-  //          is in two layers, and it is the one further from the point that
-  //          turns. Pressing a row's near half to one face turns the other
-  //          face, as on an ordinary cube the sticker pressed says which: a
-  //          drag along the front's top row turns the top, and the same drag
-  //          on that row's top stickers turns the front. The halves meet
-  //          where the point is as far from one face as the other, a line
-  //          down the middle of the row. Should the turn chosen hardly follow
-  //          the drag as the puzzle is seen now, the other one of the two is
-  //          taken, and failing that the closest match. A face the offset
-  //          layers block strains against them, rather than giving way to
-  //          the other.
+  //          is in two layers, and it is the one further from the clicked face
+  //          (evaluated at that face's area-weighted centroid when `face` is
+  //          known, so a single flat sticker never flips axis halfway across)
+  //          that turns: on an ordinary cube, dragging along the front's top
+  //          row turns the top, and dragging along that row's top stickers
+  //          turns the front. Should the turn chosen hardly follow the drag as
+  //          the puzzle is seen now, the other one of the two is taken, and
+  //          failing that the closest match. A face the offset layers block
+  //          strains against them, rather than giving way to the other.
   // `row` is the axis of the row the drag ran along, for the far side.
-  turnFor(piece: number, point: Vec3, drag: Vec2, rule: DragRule = 'far'): { axis: number; speed: Vec2; size: number; blocked: boolean; row: number | null } | null {
+  turnFor(piece: number, point: Vec3, drag: Vec2, rule: DragRule = 'far', face?: number): { axis: number; speed: Vec2; size: number; blocked: boolean; row: number | null } | null {
     const travel = Math.hypot(...drag);
     // How nearly a movement across the screen lies along the drag, either way: 1 is along it.
     const along = (v: Vec2): number => {
@@ -1117,16 +1155,21 @@ export class GhostCube extends EventTarget {
       const speed = this.renderer.screenVelocity(point, axis);
       return { axis, speed, size: Math.hypot(...speed), match: along(speed) };
     });
-    const reach = Math.max(...options.map((o) => o.size)) * 0.2;
-    const usable = options.filter((o) => o.size > reach).sort((a, b) => b.match - a.match);
+    const hasSliceable = this.puzzle.dims.some((d) => d > 1);
+    const eligible = (axis: number): boolean => !hasSliceable || this.puzzle.dims[axis] > 1;
+    const eligibleOptions = options.filter((o) => eligible(o.axis));
+    const reach = Math.max(...eligibleOptions.map((o) => o.size)) * 0.2;
+    const usable = eligibleOptions.filter((o) => o.size > reach).sort((a, b) => b.match - a.match);
     let pick = usable.at(0);
     let rowAxis: number | null = null;
     let chosen = false;   // whether Far side chose between the row's two faces
     if (rule === 'far') {
-      const { pos } = this.puzzle.pieces[piece];
+      const { pos, rot, faces } = this.puzzle.pieces[piece];
       // An outer Y layer at the ghost offset sits turned, its rows with it.
       const sits = mat3.rotation(AXES[1], this.puzzle.baseAngle(1, pos[1]));
       const cell = mat3.apply(mat3.transpose(sits), point);
+      const hitFace = face !== undefined ? faces[face] : undefined;
+      const ref = hitFace?.verts.length ? mat3.apply(rot, faceCentroid(hitFace.verts)) : cell;
       const rows = [0, 1, 2].map((axis) => {
         const run = this.renderer.screenTravel(point, mat3.apply(sits, AXES[axis]));
         return { axis, size: Math.hypot(...run), match: along(run) };
@@ -1135,12 +1178,22 @@ export class GhostCube extends EventTarget {
       const row = rows.filter((r) => r.size > seen).sort((a, b) => b.match - a.match)[0];
       rowAxis = row.axis;
       const [a, b] = [0, 1, 2].filter((axis) => axis !== row.axis);
-      // Turning about one of the two carries the point along the row as fast
-      // as the point is far along the other: so the further one first.
-      const order = Math.abs(cell[b]) >= Math.abs(cell[a]) ? [a, b] : [b, a];
-      const face = order.map((axis) => options[axis]).find((o) => o.size > reach && o.match > FAR_MATCH);
-      chosen = !!face;
-      pick = face ?? pick;
+      const pickFrom = (p: Vec3) => {
+        const order = Math.abs(p[b]) >= Math.abs(p[a]) ? [a, b] : [b, a];
+        return order.filter(eligible).map((axis) => options[axis]).find((o) => o.size > reach && o.match > FAR_MATCH);
+      };
+      // Turning about one of the two carries the face along the row as fast
+      // as the face sits far along the other: so the further one first, using
+      // the clicked face's centroid for uniform per-sticker behavior. When
+      // layers are offset and the centroid's axis is blocked, honor the actual
+      // click point if it lies on the free Y side of the row.
+      let facePick = pickFrom(ref);
+      if (facePick && !this.puzzle.canTurn(facePick.axis) && ref !== cell) {
+        const pointPick = pickFrom(cell);
+        if (pointPick && this.puzzle.canTurn(pointPick.axis)) facePick = pointPick;
+      }
+      chosen = !!facePick;
+      pick = facePick ?? pick;
     }
     if (pick && !this.puzzle.canTurn(pick.axis)) {
       // The layers are offset, so only the Y axis is free. Take it if the
@@ -1160,19 +1213,24 @@ export class GhostCube extends EventTarget {
     // Compute each piece's actual placed centre (accounting for the Y offset)
     // so tension falls on the cubies physically being pushed and those jammed
     // across the misaligned cut boundary.
-    const invRadius = this.puzzle.radius ? 1 / this.puzzle.radius : 1;
+    const { radii } = this.puzzle;
     const placed = this.puzzle.pieces.map((p) => {
       const yAngle = this.puzzle.baseAngle(1, p.pos[1]);
-      const pNorm = scale(p.pos, invRadius);
+      const pNorm: Vec3 = [
+        radii[0] ? p.pos[0] / radii[0] : 0,
+        radii[1] ? p.pos[1] / radii[1] : 0,
+        radii[2] ? p.pos[2] / radii[2] : 0,
+      ];
       return yAngle ? mat3.apply(mat3.rotation(AXES[1], yAngle), pNorm) : pNorm;
     });
     const grabSlice = placed[grabbed][axis];
     const axialSign = grabSlice > 0.35 ? 1 : grabSlice < -0.35 ? -1 : 0;
-    const band = this.puzzle.size === 3 ? 0.6 : Math.min(0.6, 1.65 / this.puzzle.size);
+    const maxDim = Math.max(...this.puzzle.dims);
+    const band = this.puzzle.is3x3 ? 0.6 : Math.min(0.6, 1.65 / maxDim);
     const weights = placed.map((pos, i) => {
       if (i === grabbed) return 1;
       const c = pos[axis];
-      if (this.puzzle.size !== 3) {
+      if (!this.puzzle.is3x3) {
         const dist = Math.abs(c - grabSlice);
         return dist <= band ? 1 : dist <= band * 2.1 ? 0.35 : 0;
       }
@@ -1207,10 +1265,12 @@ export class GhostCube extends EventTarget {
   #triggerBreak(): void {
     const strain = this.#strain;
     if (!strain || this.#broken) return;
-    const isCustomSize = this.puzzle.size !== 3;
-    const bareMod = isCustomSize
-      ? (this.puzzle.size % 2 === 0 ? getGhost4x4() : getGhost5x5())
-      : null;
+    const isCustomSize = !this.puzzle.is3x3;
+    const bareMod = !isCustomSize
+      ? null
+      : this.puzzle.isCuboid
+        ? getGhost2x2x3()
+        : (this.puzzle.size % 2 === 0 ? getGhost4x4() : getGhost5x5());
     const mod3 = isCustomSize ? null : getBreakPhysics();
     if (isCustomSize ? !bareMod : !mod3) return;
     const snapView = Math.abs(strain.angle) > 1e-5
@@ -1283,8 +1343,12 @@ export class GhostCube extends EventTarget {
     }
     if (!this.#active) return;
     const { axis, signs, angle } = this.#active;
-    const to = this.puzzle.nearestRest(axis, signs, angle);
-    const duration = clamp(Math.abs(to - angle) / QUARTER * 300, 80, 300);
+    let to = this.puzzle.nearestRest(axis, signs, angle);
+    if (to === 0 && this.puzzle.axisStep[axis] === 2 && Math.abs(angle) > QUARTER * 0.5) {
+      to = Math.sign(angle) * this.puzzle.stepAngle(axis);
+    }
+    const maxDuration = this.puzzle.axisStep[axis] > 1 ? 380 : 300;
+    const duration = clamp(Math.abs(to - angle) / QUARTER * 300, 80, maxDuration);
     const record = Math.abs(to) > 1e-6 ? this.history : null;
     this.#motion = { from: angle, to, start: performance.now(), duration, easing: ease.out, record, flair: false, source: 'player' };
   }
@@ -1324,11 +1388,16 @@ export class GhostCube extends EventTarget {
   // Turn a notation letter into a twist, using the current view.
   #resolve(letter: string, turns: number, depth = 1, wide = false): Twist {
     const facing = this.facing();
-    const angle = turns * QUARTER;
-    const radius = this.puzzle.radius;
+    const stepAngle = (axis: number): number => {
+      const step = this.puzzle.axisStep[axis];
+      const effectiveTurns = step === 2 && Math.abs(turns) === 1 ? Math.sign(turns) * 2 : turns;
+      return effectiveTurns * QUARTER;
+    };
     const outer = (face: Facing, side: number): Twist => {   // side: +1 for the named face, -1 for its opposite
       const sign = face.sign * side;
-      const n = this.puzzle.size;
+      const n = this.puzzle.dims[face.axis];
+      const radius = this.puzzle.radii[face.axis];
+      const angle = stepAngle(face.axis);
       if (n === 1) {
         return { axis: face.axis, signs: [], viewSign: 1, angle: -sign * angle };
       }
@@ -1339,39 +1408,41 @@ export class GhostCube extends EventTarget {
           for (let k = 0; k < w; k++) turned.add(sign * (radius - k));
           if (turned.has(0)) {
             // Turning layers that include the fixed centre slice 0 = rotate whole puzzle + counter-rotate the rest.
-            const signs = this.puzzle.zeroSigns();
-            for (const layer of this.puzzle.nonCenter) {
-              if (!turned.has(layer)) signs[this.puzzle.signSlot(layer)] = -1;
+            const signs = this.puzzle.zeroSigns(face.axis);
+            for (const layer of this.puzzle.axisNonCenter[face.axis]) {
+              if (!turned.has(layer)) signs[this.puzzle.signSlot(layer, face.axis)] = -1;
             }
             return { axis: face.axis, signs, viewSign: 1, angle: -sign * angle };
           }
-          const signs = this.puzzle.zeroSigns();
-          for (const layer of turned) signs[this.puzzle.signSlot(layer)] = 1;
+          const signs = this.puzzle.zeroSigns(face.axis);
+          for (const layer of turned) signs[this.puzzle.signSlot(layer, face.axis)] = 1;
           return { axis: face.axis, signs, viewSign: 0, angle: -sign * angle };
         }
         const d = clamp(depth, 1, n);
         const layer = sign * (radius - (d - 1));
         if (layer === 0) {
-          return { axis: face.axis, signs: this.puzzle.sliceSigns(0), viewSign: 1, angle: sign * angle };
+          return { axis: face.axis, signs: this.puzzle.sliceSigns(0, face.axis), viewSign: 1, angle: sign * angle };
         }
-        return { axis: face.axis, signs: this.puzzle.sliceSigns(layer), viewSign: 0, angle: -sign * angle };
+        return { axis: face.axis, signs: this.puzzle.sliceSigns(layer, face.axis), viewSign: 0, angle: -sign * angle };
       }
-      return { axis: face.axis, signs: this.puzzle.sliceSigns(sign * radius), viewSign: 0, angle: -sign * angle };
+      return { axis: face.axis, signs: this.puzzle.sliceSigns(sign * radius, face.axis), viewSign: 0, angle: -sign * angle };
     };
     const slice = (face: Facing, direction: number): Twist => {
-      if (this.puzzle.size <= 2) {
-        return { axis: face.axis, signs: this.puzzle.zeroSigns(), viewSign: 1, angle: direction * face.sign * angle };
+      const n = this.puzzle.dims[face.axis];
+      const angle = stepAngle(face.axis);
+      if (n <= 2) {
+        return { axis: face.axis, signs: this.puzzle.zeroSigns(face.axis), viewSign: 1, angle: direction * face.sign * angle };
       }
-      if (this.puzzle.size % 2 === 0) {
-        const signs = this.puzzle.zeroSigns();
-        signs[this.puzzle.signSlot(-0.5)] = 1;
-        signs[this.puzzle.signSlot(0.5)] = 1;
+      if (n % 2 === 0) {
+        const signs = this.puzzle.zeroSigns(face.axis);
+        signs[this.puzzle.signSlot(-0.5, face.axis)] = 1;
+        signs[this.puzzle.signSlot(0.5, face.axis)] = 1;
         return { axis: face.axis, signs, viewSign: 0, angle: direction * face.sign * angle };
       }
-      return { axis: face.axis, signs: this.puzzle.sliceSigns(0), viewSign: 1, angle: direction * face.sign * angle };
+      return { axis: face.axis, signs: this.puzzle.sliceSigns(0, face.axis), viewSign: 1, angle: direction * face.sign * angle };
     };
     const whole = (face: Facing): Twist =>
-      ({ axis: face.axis, signs: this.puzzle.zeroSigns(), viewSign: 1, angle: -face.sign * angle });
+      ({ axis: face.axis, signs: this.puzzle.zeroSigns(face.axis), viewSign: 1, angle: -face.sign * turns * QUARTER });
     switch (letter) {
       case 'R': return outer(facing.R, 1);
       case 'L': return outer(facing.R, -1);
@@ -1394,7 +1465,7 @@ export class GhostCube extends EventTarget {
   // the middle turns; on 5×5, all four staggered Y layers glide simultaneously.
   #shiftTwist(): Twist {
     const { offset, ghosts, aligned } = this.puzzle;
-    if (this.puzzle.size === 3) {
+    if (this.puzzle.is3x3) {
       const [bottom, top] = offset;
       const g = this.puzzle.ghost;
       if (bottom === top) return { axis: 1, signs: this.puzzle.outerSigns(-1, -1), viewSign: 1, angle: bottom ? g : -g };
@@ -1458,8 +1529,11 @@ export class GhostCube extends EventTarget {
     this.#earlier.push(...this.history.splice(0));
     const moves: Twist[] = [];
     if (!this.puzzle.aligned) moves.push(this.#shiftTwist());
-    if (this.puzzle.size === 3) {
+    if (this.puzzle.is3x3) {
       moves.push(...randomStateScramble(this.puzzle));
+    } else if (this.puzzle.isCuboid) {
+      const modCuboid = getGhost2x2x3();
+      if (modCuboid) moves.push(...modCuboid.scrambleCuboid(this.puzzle));
     } else if (this.puzzle.size % 2 === 0) {
       const modEven = getGhost4x4();
       if (modEven) moves.push(...modEven.scrambleEven(this.puzzle));
@@ -1484,7 +1558,7 @@ export class GhostCube extends EventTarget {
     }
     const turnCount = all.filter(isLayerTurn).length;
     let moves: Twist[];
-    if (this.puzzle.size === 3 && (turnCount > REWIND_SOLVE_AFTER || !all.length)) {
+    if (this.puzzle.is3x3 && (turnCount > REWIND_SOLVE_AFTER || !all.length)) {
       // Past REWIND_SOLVE_AFTER turns on 3×3: compute a Ghost Cube super-cube
       // solution instead of rewinding every move in history.
       moves = [];
@@ -1607,12 +1681,13 @@ export class GhostCube extends EventTarget {
   #changed(source: MoveSource): void {
     this.#dirty = true;
     const solved = this.puzzle.isSolved();
+    const turnableAxes = Math.max(1, this.puzzle.dims.filter((d) => d > 1).length);
     if (source === 'scramble' && !solved) {
       this.#shuffled = true;
-    } else if (source === 'player' && !solved && !this.#shuffled && this.#manualTurns >= 8 && this.#manualAxes.size === 3) {
+    } else if (source === 'player' && !solved && !this.#shuffled && this.#manualTurns >= 8 && this.#manualAxes.size >= turnableAxes) {
       // Treat a sufficiently thorough manual scramble as shuffled.
       const moved = this.puzzle.pieces.filter((p) => !p.pos.every((v, i) => v === p.home[i])).length;
-      const threshold = this.puzzle.size === 3 ? 16 : Math.max(5, Math.round(this.puzzle.pieces.length * 0.38));
+      const threshold = this.puzzle.is3x3 ? 16 : Math.max(5, Math.round(this.puzzle.pieces.length * 0.38));
       if (moved >= threshold) this.#shuffled = true;
     }
     if (!this.#queue.length) {
@@ -1808,10 +1883,10 @@ export class GhostCube extends EventTarget {
       }
       if (strain.stress >= 0.15 && !strain.preloadRequested) {
         strain.preloadRequested = true;
-        if (this.puzzle.size === 3) void loadBreakPhysics();
+        if (this.puzzle.is3x3) void loadBreakPhysics();
       }
       if (strain.stress >= 1) {
-        if (this.puzzle.size !== 3) {
+        if (!this.puzzle.is3x3) {
           this.#triggerBreak();
           return;
         }
@@ -1920,9 +1995,9 @@ export class GhostCube extends EventTarget {
     }
     this.renderer.render({
       axis,
-      angles: this.puzzle.layers.map((layer) =>
+      angles: this.puzzle.axisLayers[axis].map((layer) =>
         this.puzzle.baseAngle(axis, layer)
-        + (turning && layer ? turning.signs[this.puzzle.signSlot(layer)] * turning.angle : 0)),
+        + (turning && layer ? turning.signs[this.puzzle.signSlot(layer, axis)] * turning.angle : 0)),
       view: turned ? mat3.mul(turned, view) : view,
       explode: this.explode,
       staged: staged ?? undefined,

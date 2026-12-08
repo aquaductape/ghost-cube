@@ -7,7 +7,7 @@ import { Portal } from '@solidjs/web';
 import { ORBIT_MODES, PICK_MODES } from '../controls';
 import type { ControlSettings } from '../controls';
 import type { GhostCube } from '../cube';
-import { add, mat3, scale, sub } from '../math';
+import { cross, length, mat3, scale, sub } from '../math';
 import type { Vec3 } from '../math';
 import { TEX_INSTANCE_MODES } from '../renderer';
 import { ariaBool } from '../ui/styles';
@@ -284,27 +284,24 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
       window.addEventListener('pointerup', onUp);
       window.addEventListener('pointercancel', onUp);
 
-      const clipPoly = (poly: readonly Vec3[], f: (v: Vec3) => number): Vec3[] => {
-        const out: Vec3[] = [];
-        poly.forEach((a, i) => {
-          const b = poly[(i + 1) % poly.length];
-          const fa = f(a), fb = f(b);
-          if (fa >= 0) out.push(a);
-          if ((fa >= 0) !== (fb >= 0)) out.push(add(a, scale(sub(b, a), fa / (fa - fb))));
-        });
-        return out.length >= 3 ? out : [];
+      const faceCentroid = (verts: readonly Vec3[]): Vec3 => {
+        const v0 = verts[0];
+        let totalArea = 0, cx = 0, cy = 0, cz = 0;
+        for (let i = 1; i < verts.length - 1; i++) {
+          const v1 = verts[i], v2 = verts[i + 1];
+          const area = length(cross(sub(v1, v0), sub(v2, v0)));
+          totalArea += area;
+          cx += area * (v0[0] + v1[0] + v2[0]) / 3;
+          cy += area * (v0[1] + v1[1] + v2[1]) / 3;
+          cz += area * (v0[2] + v1[2] + v2[2]) / 3;
+        }
+        return totalArea > 1e-12 ? [cx / totalArea, cy / totalArea, cz / totalArea] : v0;
       };
 
       const further = (p: number, poly: readonly Vec3[], o: number, t: number): Vec3[][] => {
-        const { rot } = pieces[p];
-        const at = (axis: number) => (v: Vec3) => mat3.apply(rot, v)[axis];
-        const along = at(o), across = at(t);
-        const parts: Vec3[][] = [];
-        for (const so of [1, -1]) for (const st of [1, -1]) {
-          const part = clipPoly(clipPoly(clipPoly(poly, (v) => so * along(v)), (v) => st * across(v)), (v) => so * along(v) - st * across(v));
-          if (part.length) parts.push(part);
-        }
-        return parts;
+        if (poly.length < 3) return [];
+        const c = mat3.apply(props.cube.puzzle.pieces[p].rot, faceCentroid(poly));
+        return Math.abs(c[o]) >= Math.abs(c[t]) ? [[...poly]] : [];
       };
 
       const textPts = (points: readonly (readonly number[])[]) => points.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');

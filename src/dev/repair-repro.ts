@@ -14,7 +14,7 @@ export async function replayRepairJam(cube: GhostCube, report: (status: string) 
   if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
     throw new Error('Turn off Reduce Motion to replay the repair animation.');
   }
-  if (cube.puzzle.size !== 3) throw new Error('Switch to 3×3 to replay this repair case.');
+  if (!cube.puzzle.is3x3) throw new Error('Switch to 3×3 to replay this repair case.');
   if (!cube.puzzle.isSolved()) throw new Error('Start with a solved cube to replay this case.');
   cube.skipOpening();
   report('Loading break physics…');

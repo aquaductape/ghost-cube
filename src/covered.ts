@@ -124,14 +124,15 @@ function shared(subject: Shape, cover: Shape, cos: number, sin: number): number 
 
 export class Covered {
   readonly #puzzle: Puzzle;
-  readonly #coreHalf: number;
+  readonly #hasCore: boolean;
   // The inner faces of each piece, by their place in its list of faces.
   readonly #inner: number[][];
   // How the pieces were turned when the cuts were last worked out.
   readonly #turned: (Mat3 | null)[];
   #cuts: Cut[] = [];
-  // An end of the hollow core, which is a cube [-coreHalf, +coreHalf]³...
-  readonly #end: Shape;
+  // Per-axis rectangular end of the hollow core, and its area...
+  readonly #ends: readonly Shape[];
+  readonly #endAreas: readonly number[];
   // ...the faces that can lie over each end of it: by axis, then below and above...
   #caps: Cut[][][] = [];
   // ...and whether the pieces round its four sides, about each axis, wall it in.
@@ -143,27 +144,44 @@ export class Covered {
   #level = -1;
 
   constructor(puzzle: Puzzle) {
-    const coreHalf = puzzle.cuts[puzzle.cuts.length - 1] ?? 0;
+    const hasCore = puzzle.dims[0] > 2 && puzzle.dims[1] > 2 && puzzle.dims[2] > 2;
     this.#puzzle = puzzle;
-    this.#coreHalf = coreHalf;
+    this.#hasCore = hasCore;
     this.#inner = puzzle.pieces.map((piece) => piece.faces.flatMap((face, f) => (face.shell < 0 ? [f] : [])));
     this.#turned = puzzle.pieces.map(() => null);
-    this.#end = shape([-coreHalf, -coreHalf, coreHalf, -coreHalf, coreHalf, coreHalf, -coreHalf, coreHalf]);
+    const bounds = [0, 1, 2].map((a): [number, number] => {
+      if (!hasCore) return [0, 0];
+      const cuts = puzzle.axisCuts[a];
+      return [cuts[0] ?? 0, cuts[cuts.length - 1] ?? 0];
+    });
+    this.#ends = [0, 1, 2].map((axis) => {
+      const [u0, u1] = bounds[(axis + 1) % 3];
+      const [v0, v1] = bounds[(axis + 2) % 3];
+      return shape([u0, v0, u1, v0, u1, v1, u0, v1]);
+    });
+    this.#endAreas = [0, 1, 2].map((axis) => {
+      const [u0, u1] = bounds[(axis + 1) % 3];
+      const [v0, v1] = bounds[(axis + 2) % 3];
+      return (u1 - u0) * (v1 - v0);
+    });
     this.#hidden = new Int32Array(puzzle.pieces.length);
-    this.#angles = puzzle.layers.map(() => NaN);
+    this.#angles = [];
   }
 
   // For each piece, which of its faces are covered: bit f is set for face f.
-  // The layers of `axis` are turned by `angles` (length = puzzle.size), and
+  // The layers of `axis` are turned by `angles` (length = puzzle.dims[axis]), and
   // `eye` is where it is all seen from, in the mechanism's own coordinates.
   find(axis: number, angles: readonly number[], eye: Vec3): Int32Array {
-    const { pieces, cuts, radius, size } = this.#puzzle;
+    const { pieces, axisCuts, radii, dims } = this.#puzzle;
+    const cuts = axisCuts[axis];
+    const radius = radii[axis];
+    const size = dims[axis];
     if (pieces.some((piece, p) => piece.rot !== this.#turned[p])) this.#survey();
     // Which slab of `cuts` `eye[axis]` sits in (0 .. size - 1), which decides
     // which faces on those cuts can be seen at all.
     let level = 0;
     while (level < cuts.length && eye[axis] > cuts[level]) level++;
-    if (axis === this.#axis && level === this.#level && angles.every((angle, i) => angle === this.#angles[i])) {
+    if (axis === this.#axis && level === this.#level && angles.length === this.#angles.length && angles.every((angle, i) => angle === this.#angles[i])) {
       return this.#hidden;
     }
     this.#axis = axis;
@@ -173,9 +191,10 @@ export class Covered {
     // The hollow core is not drawn, but it hides what lies behind it whenever
     // its four side walls are intact (every inner slice of `axis` turns
     // together) and any end facing the eye is covered by that outer layer.
-    const coreHalf = this.#coreHalf;
+    const axisEnd = this.#ends[axis];
+    const axisEndArea = this.#endAreas[axis];
     const innerAngle = angles[1] ?? 0;
-    let sealed = size > 2 && this.#walled[axis];
+    let sealed = this.#hasCore && this.#walled[axis];
     if (sealed && size > 3) {
       for (let i = 2; i < size - 1; i++) {
         if (Math.abs(angles[i] - innerAngle) > 1e-7) { sealed = false; break; }
@@ -186,8 +205,8 @@ export class Covered {
       const outerIdx = endSide < 0 ? 0 : size - 1;
       const turn = angles[outerIdx] - innerAngle, cos = Math.cos(turn), sin = Math.sin(turn);
       let found = 0;
-      for (const cover of this.#caps[axis][endSide < 0 ? 0 : 1]) found += shared(this.#end, cover, cos, sin);
-      sealed = found >= 4 * coreHalf * coreHalf - TOLERANCE;
+      for (const cover of this.#caps[axis][endSide < 0 ? 0 : 1]) found += shared(axisEnd, cover, cos, sin);
+      sealed = found >= axisEndArea - TOLERANCE;
     }
 
     const lastPlane = size - 2;
@@ -206,7 +225,7 @@ export class Covered {
         const cored = (face.planeIdx === 0 || face.planeIdx === lastPlane) && Math.abs(to) < radius && sealed;
         if (turn !== face.turn || cored !== face.cored) {
           const cos = Math.cos(turn), sin = Math.sin(turn);
-          let found = cored ? shared(face, this.#end, cos, sin) : 0;
+          let found = cored ? shared(face, axisEnd, cos, sin) : 0;
           for (const cover of face.over) found += shared(face, cover, cos, sin);
           face.fits = found >= face.area - TOLERANCE;
           face.turn = turn;
@@ -221,9 +240,7 @@ export class Covered {
 
   // Work out where every inner face lies, the pieces having moved.
   #survey(): void {
-    const { pieces, cuts, radius, size } = this.#puzzle;
-    const coreHalf = this.#coreHalf;
-    const coreArea = 4 * coreHalf * coreHalf;
+    const { pieces, axisCuts, radii, dims } = this.#puzzle;
     const at = new Map<string, Cut>();
     this.#cuts = pieces.flatMap((piece, p) => {
       this.#turned[p] = piece.rot;
@@ -240,8 +257,8 @@ export class Covered {
           }
         }
         const layer = piece.pos[axis];
-        const planeIdx = Math.min(layer, layer + out) + radius;
-        const planeCoord = cuts[planeIdx];
+        const planeIdx = Math.min(layer, layer + out) + radii[axis];
+        const planeCoord = axisCuts[axis][planeIdx];
         const made: Cut = {
           ...shape(outline), piece: p, face: f, axis, planeIdx, planeCoord, out, area: areaOf(outline),
           layer, core: false, flush: false, over: [], fits: false, turn: NaN, cored: false,
@@ -253,30 +270,35 @@ export class Covered {
     for (const face of this.#cuts) {
       const cell = pieces[face.piece].pos.map((c, i) => (i === face.axis ? c + face.out : c));
       const beside = at.get(`${cell} ${face.axis} ${-face.out}`);
-      face.core = cell.every((c) => Math.abs(c) < radius);
+      face.core = this.#hasCore && cell.every((c, i) => Math.abs(c) < radii[i]);
       face.flush = !!beside && shared(face, beside, 1, 0) >= face.area - TOLERANCE;
       face.over = this.#cuts.filter((other) =>
         other.axis === face.axis && other.planeIdx === face.planeIdx && other.out === -face.out);
     }
-    const lastPlane = size - 2;
-    this.#caps = [0, 1, 2].map((axis) => [0, lastPlane].map((planeIdx, sideIdx) => {
-      const end = sideIdx === 0 ? -1 : 1;
-      return this.#cuts.filter((face) => face.axis === axis && face.planeIdx === planeIdx && face.out === -end);
-    }));
+    this.#caps = [0, 1, 2].map((axis) => {
+      const lastPlane = dims[axis] - 2;
+      return [0, lastPlane].map((planeIdx, sideIdx) => {
+        const end = sideIdx === 0 ? -1 : 1;
+        return this.#cuts.filter((face) => face.axis === axis && face.planeIdx === planeIdx && face.out === -end);
+      });
+    });
     // Each of the 4 side walls around `axis` must be fully covered by the faces
     // looking inward onto that wall (1 center on 3×3, 9 inner centers on 5×5).
     this.#walled = [0, 1, 2].map((axis) => {
-      if (size <= 2) return false;
+      if (!this.#hasCore) return false;
       for (const wallAxis of [0, 1, 2]) {
         if (wallAxis === axis) continue;
+        const lastPlane = dims[wallAxis] - 2;
+        const wallEnd = this.#ends[wallAxis];
+        const wallArea = this.#endAreas[wallAxis];
         for (const planeIdx of [0, lastPlane]) {
           let covered = 0;
           for (const face of this.#cuts) {
             if (face.core && face.axis === wallAxis && face.planeIdx === planeIdx) {
-              covered += shared(this.#end, face, 1, 0);
+              covered += shared(wallEnd, face, 1, 0);
             }
           }
-          if (covered < coreArea - TOLERANCE) return false;
+          if (covered < wallArea - TOLERANCE) return false;
         }
       }
       return true;

@@ -84,8 +84,12 @@ class BareMinimumBreak implements BreakController {
       const layerRot = mat3.rotation(AXES[1], init.puzzle.baseAngle(1, piece.pos[1]));
       const layerView = mat3.mul(toView, layerRot);
       let world = mat3.mul(layerView, piece.rot);
-      let shift: Vec3 = init.explode && init.puzzle.radius
-        ? mat3.apply(layerView, scale(piece.pos, init.explode / init.puzzle.radius))
+      let shift: Vec3 = init.explode
+        ? mat3.apply(layerView, [
+            init.puzzle.radii[0] ? (piece.pos[0] * init.explode) / init.puzzle.radii[0] : 0,
+            init.puzzle.radii[1] ? (piece.pos[1] * init.explode) / init.puzzle.radii[1] : 0,
+            init.puzzle.radii[2] ? (piece.pos[2] * init.explode) / init.puzzle.radii[2] : 0,
+          ])
         : [0, 0, 0];
 
       const w = init.strainWeights[p] ?? 0;
@@ -330,8 +334,12 @@ class BareMinimumBreak implements BreakController {
       const layerRot = mat3.rotation(AXES[1], this.#puzzle.baseAngle(1, puz.pos[1]));
       const layerView = mat3.mul(toView, layerRot);
       const targetWorldView = mat3.mul(layerView, puz.rot);
-      const targetShiftView: Vec3 = this.#explode && this.#puzzle.radius
-        ? mat3.apply(layerView, scale(puz.pos, this.#explode / this.#puzzle.radius))
+      const targetShiftView: Vec3 = this.#explode
+        ? mat3.apply(layerView, [
+            this.#puzzle.radii[0] ? (puz.pos[0] * this.#explode) / this.#puzzle.radii[0] : 0,
+            this.#puzzle.radii[1] ? (puz.pos[1] * this.#explode) / this.#puzzle.radii[1] : 0,
+            this.#puzzle.radii[2] ? (puz.pos[2] * this.#explode) / this.#puzzle.radii[2] : 0,
+          ])
         : [0, 0, 0];
       const targetCenterView = add(mat3.apply(targetWorldView, this.#middles[p]), targetShiftView);
       const homePos = mat3.apply(invTotal, targetCenterView);

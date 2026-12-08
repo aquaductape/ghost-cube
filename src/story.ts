@@ -56,7 +56,7 @@ export class Story {
 
   // Tell the story from the start. Resolves true if it was told to the end.
   async play(): Promise<boolean> {
-    if (this.#cube.puzzle.size !== 3) return false;
+    if (!this.#cube.puzzle.is3x3) return false;
     this.stop();
     this.#pace = this.#cube.speed;
     this.#zoom = this.#cube.renderer.zoom;

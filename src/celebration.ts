@@ -106,7 +106,7 @@ export function celebrateAt(
     if (layer === -puzzle.radius) return base + botTurn;
     if (layer === puzzle.radius) return base + topTurn;
     if (layer === 0) return midTurn;
-    if (puzzle.size <= 4) return base + midTurn;
+    if (!puzzle.isCuboid && puzzle.size <= 4) return base + midTurn;
     return base + (idx % 2 === 1 ? innerTurnA : innerTurnB);
   });
 

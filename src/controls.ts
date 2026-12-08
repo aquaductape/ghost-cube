@@ -155,7 +155,7 @@ const axisWeight = (minor: number, major: number): number => {
 type Press = { start: Vec2; background?: boolean; tap?: { at: number; xy: Vec2; touch: boolean } } & (
   | { mode: 'orbit' | 'twist' | 'idle' | 'pinched' }
   | { mode: 'zoom'; track: ZoomTrack }
-  | { mode: 'pending'; piece: number; point: Vec3 }
+  | { mode: 'pending'; piece: number; face: number; point: Vec3 }
   | { mode: 'brokenGrab'; piece: number; moved: boolean }
 );
 
@@ -516,8 +516,9 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         spun('spinstart');
         if (target && !cube.busy) {
           const piece = Number(target.dataset.p);
-          const point = cube.renderer.hitPoint(piece, Number(target.dataset.f), at[0], at[1]);
-          press = { ...press, mode: 'pending', piece, point };
+          const face = Number(target.dataset.f);
+          const point = cube.renderer.hitPoint(piece, face, at[0], at[1]);
+          press = { ...press, mode: 'pending', piece, face, point };
         }
         svg.classList.add('grabbing');
         return;
@@ -556,7 +557,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         }
       } else if (press.mode === 'pending') {
         if (Math.hypot(...movement) > DRAG_THRESHOLD) {
-          press = { start: press.start, mode: cube.beginDrag(press.piece, press.point, movement, settings.pickMode) ? 'twist' : 'idle' };
+          press = { start: press.start, mode: cube.beginDrag(press.piece, press.point, movement, settings.pickMode, press.face) ? 'twist' : 'idle' };
         }
       } else if (press.mode === 'twist') {
         if (cube.broken) press = { start: press.start, mode: 'idle' };

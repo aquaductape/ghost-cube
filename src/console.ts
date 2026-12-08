@@ -111,11 +111,19 @@ function canonicalCoords([x, y, z]: Vec3): Vec3 {
 //   3×3: 00..26 (13 = core)
 //   4×4: 00..63
 //   5×5: 00..124 (62 = core)
-export function cellId(pos: Vec3, size = 3): number {
+//   2×2×3: 00..11
+export function cellId(pos: Vec3, sizeOrDims: number | readonly [number, number, number] = 3): number {
   const [rx, ry, rz] = canonicalCoords(pos);
-  const r = (size - 1) / 2;
-  return Math.round((r - rz) * size * size + (r - ry) * size + (rx + r));
+  const [dx, dFront, dUp] = typeof sizeOrDims === 'number'
+    ? [sizeOrDims, sizeOrDims, sizeOrDims]
+    : sizeOrDims;
+  const rX = (dx - 1) / 2;
+  const rY = (dUp - 1) / 2;
+  const rZ = (dFront - 1) / 2;
+  return Math.round((rZ - rz) * dx * dUp + (rY - ry) * dx + (rx + rX));
 }
+
+const axisOf = (v: Vec3): number => (v[0] ? 0 : v[1] ? 1 : 2);
 
 const axisVec = ({ axis, sign }: Facing): Vec3 => scale(AXES[axis], sign);
 const negFacing = ({ axis, sign }: Facing): Facing => ({ axis, sign: -sign });
@@ -375,7 +383,7 @@ function drawPieces(
           if (hit?.piece === piece && (hit.sticker || !wanted)) { count++; column += c; row += r; }
         }));
         if (!count) continue;
-        const label = ` ${pad2(cellId(piece.home, cube.puzzle.size))} `;
+        const label = ` ${pad2(cellId(piece.home, cube.puzzle.dims))} `;
         const start = Math.round(column / count - label.length / 2), at = Math.round(row / count);
         [...label].forEach((char, i) => {
           if (text[at]?.[start + i] === undefined) return;
@@ -479,21 +487,23 @@ function lettering(theme: ThemeName, from: number, width: number): string {
     + `padding:0 ${EDGE}ch;border-radius:.3em;background:${hexGrey(onLight ? 0.2 : 0.93)};color:${hexGrey(onLight ? 0.98 : 0.13)};`;
 }
 
-// A face drawn small: the places of a slice (3×3 or 5×5), in reading order from the
-// north-west, each with its ID and the outlines of the stickers that show
+// A face drawn small: the places of a slice (3×3, 5×5, or rectangular cuboid), in reading
+// order from the north-west, each with its ID and the outlines of the stickers that show
 // there, which are in the puzzle's own units with y up.
 function drawnFace(
   theme: ThemeName,
   places: readonly { id: string; stickers: readonly (readonly Vec2[])[] }[],
-  gridSize = 3,
+  cols = 3,
+  rows = cols,
 ): Line[] {
-  const r = (gridSize - 1) / 2;
-  const cellSpan = 3 / gridSize;
+  const rCol = (cols - 1) / 2;
+  const rRow = (rows - 1) / 2;
+  const cellSpan = 3 / Math.max(cols, rows);
   const step = STEP * cellSpan;
   const scale = SCALE;
   // Into spaces across and lines down, about the middle of the face.
   const spread = places.map(({ id, stickers }, i) => {
-    const column = (i % gridSize) - r, row = r - Math.floor(i / gridSize);
+    const column = (i % cols) - rCol, row = rRow - Math.floor(i / cols);
     return {
       id,
       middle: [column * (cellSpan + APART) * scale * SQUARE, -row * step] as Vec2,
@@ -545,7 +555,7 @@ export function welcome(): void {
     plain('  cube.rewind()   cube.toggleLogo()'),
     plain('  cube.color(...) cube.colors.inspect()'),
     plain('  cube.celebrate()  cube.playOpening()'),
-    plain("  cube.setSize('1x1' | '2x2' | '4x4' | '5x5' | '6x6' | ...)  cube.share()"),
+    plain("  cube.setSize('2x2x3' | '3x3x2' | '4x4' | '5x5' | ...)  cube.share()"),
     plain(''),
     plain('────────────────────────────────────────', 'opacity:0.35;'),
     plain('Inspired by Cuber · https://iamthecu.be/', 'opacity:0.8;'),
@@ -564,9 +574,9 @@ export class CubeletView {
     this.piece = piece;
   }
 
-  get id(): number { return cellId(this.piece.home, this.#cube.puzzle.size); }
+  get id(): number { return cellId(this.piece.home, this.#cube.puzzle.dims); }
   get type(): string { return this.piece.type; }
-  get address(): number { return cellId(this.piece.pos, this.#cube.puzzle.size); }
+  get address(): number { return cellId(this.piece.pos, this.#cube.puzzle.dims); }
   get addressX(): number { return canonicalCoords(this.piece.pos)[0]; }
   get addressY(): number { return canonicalCoords(this.piece.pos)[1]; }
   get addressZ(): number { return canonicalCoords(this.piece.pos)[2]; }
@@ -693,13 +703,22 @@ export class SliceView {
     return sliceBasis(CANONICAL_FRAME, this.name);
   }
 
+  #gridShape(): { cols: number; rows: number } {
+    const { right, up } = this.#basis();
+    const { dims } = this.#cube.puzzle;
+    return { cols: dims[axisOf(right)], rows: dims[axisOf(up)] };
+  }
+
   #slots(): (Piece | null)[] {
     const { right, up, out, layer } = this.#basis();
-    const r = this.#cube.puzzle.radius;
+    const { radii } = this.#cube.puzzle;
+    const rCol = radii[axisOf(right)];
+    const rRow = radii[axisOf(up)];
+    const rOut = radii[axisOf(out)];
     const snap = (v: number) => Math.round(v * 2) / 2;
     const byPos = new Map(this.#cube.puzzle.pieces.map((p) => [p.pos.join(), p]));
     return COMPASS_SLOTS.map(({ col, row }) => {
-      const c = col * r, rw = row * r, l = layer * r;
+      const c = col * rCol, rw = row * rRow, l = layer * rOut;
       const pos: Vec3 = [
         snap(c * right[0] + rw * up[0] + l * out[0]),
         snap(c * right[1] + rw * up[1] + l * out[1]),
@@ -711,13 +730,16 @@ export class SliceView {
 
   #gridSlots(): (Piece | null)[] {
     const { right, up, out, layer } = this.#basis();
-    const { radius: r } = this.#cube.puzzle;
+    const { radii } = this.#cube.puzzle;
+    const rCol = radii[axisOf(right)];
+    const rRow = radii[axisOf(up)];
+    const rOut = radii[axisOf(out)];
     const snap = (v: number) => Math.round(v * 2) / 2;
-    const l = layer * r;
+    const l = layer * rOut;
     const byPos = new Map(this.#cube.puzzle.pieces.map((p) => [p.pos.join(), p]));
     const slots: (Piece | null)[] = [];
-    for (let row = r; row >= -r; row--) {
-      for (let col = -r; col <= r; col++) {
+    for (let row = rRow; row >= -rRow; row--) {
+      for (let col = -rCol; col <= rCol; col++) {
         const pos: Vec3 = [
           snap(col * right[0] + row * up[0] + l * out[0]),
           snap(col * right[1] + row * up[1] + l * out[1]),
@@ -756,7 +778,7 @@ export class SliceView {
     const basis = this.#basis();
     const turns = suffix === '2' ? 2 : suffix === "'" || suffix === '’' ? -1 : 1;
     if (this.#cube.twistSlice) {
-      const layer = basis.layer * basis.sign * this.#cube.puzzle.radius;
+      const layer = basis.layer * basis.sign * this.#cube.puzzle.radii[basis.axis];
       const dir = basis.layer ? -basis.sign : basis.name === 'standing' ? -basis.sign : basis.sign;
       this.#cube.twistSlice(basis.axis, layer, dir * turns);
     } else {
@@ -774,6 +796,10 @@ export class SliceView {
     return this.#gridSlots().map((piece) => ({ piece, stickers: piece ? stickersShowing(this.#cube, piece, toView) : [] }));
   }
 
+  get gridShape(): { cols: number; rows: number } {
+    return this.#gridShape();
+  }
+
   // The slice in characters, seen square-on from outside, at `scale` rows per cubie.
   picture(scale: number, labelled = false): Line[] {
     const { right, up, out } = this.#basis();
@@ -785,16 +811,17 @@ export class SliceView {
     // A grid of what sits where, each place on its piece's shade,
     // then the slice itself.
     const { title, notation } = this.#basis();
-    const { size } = this.#cube.puzzle;
-    const coreId = pad2(cellId([0, 0, 0], size));
+    const { dims } = this.#cube.puzzle;
+    const { cols, rows: rowCount } = this.#gridShape();
+    const coreId = pad2(cellId([0, 0, 0], dims));
     const slots = this.#gridSlots();
-    const rows = Array.from({ length: size }, (_, r) =>
-      Array.from({ length: size }, (_, c) => {
-        const piece = slots[r * size + c];
-        const label = size === 3 ? COMPASS_SLOTS[r * 3 + c].name : `${r},${c}`;
+    const rows = Array.from({ length: rowCount }, (_, r) =>
+      Array.from({ length: cols }, (_, c) => {
+        const piece = slots[r * cols + c];
+        const label = cols === 3 && rowCount === 3 ? COMPASS_SLOTS[r * 3 + c].name : `${r},${c}`;
         if (!piece) return [label, coreId, 'CORE'].map((text) => plain(text));
         const style = tint(this.#cube.renderer.theme, piece, 'sticker', true);
-        return [label, pad2(cellId(piece.home, size)), piece.type.toUpperCase()].map((text) => plain(centred(text, 11), style));
+        return [label, pad2(cellId(piece.home, dims)), piece.type.toUpperCase()].map((text) => plain(centred(text, 11), style));
       }));
     const grid = ruled(rows, 11);
     print([
@@ -813,16 +840,20 @@ export function inspectCube(cube: InspectableCube): void {
   // compare from face to face.
   const { puzzle } = cube;
   const { theme } = cube.renderer;
-  const coreId = pad2(cellId([0, 0, 0], puzzle.size));
-  const blocks = faces.flatMap((name) => [
-    `  ${name[0].toUpperCase()}${name.slice(1)}`,
-    ...indented(drawnFace(theme, new SliceView(cube, name).showing().map(({ piece, stickers }) =>
-      ({ id: piece ? pad2(cellId(piece.home, puzzle.size)) : coreId, stickers })), puzzle.size)),
-    '',
-  ]);
+  const coreId = pad2(cellId([0, 0, 0], puzzle.dims));
+  const blocks = faces.flatMap((name) => {
+    const view = new SliceView(cube, name);
+    const { cols, rows } = view.gridShape;
+    return [
+      `  ${name[0].toUpperCase()}${name.slice(1)}`,
+      ...indented(drawnFace(theme, view.showing().map(({ piece, stickers }) =>
+        ({ id: piece ? pad2(cellId(piece.home, puzzle.dims)) : coreId, stickers })), cols, rows)),
+      '',
+    ];
+  });
   // Aligning the layers takes the puzzle out of its cube without moving a piece from its place.
   const home = puzzle.pieces.every((piece) => new CubeletView(cube, piece).solved);
-  const label = puzzle.size !== 3 ? `Ghost Cube ${puzzle.size}×${puzzle.size}` : 'Ghost Cube';
+  const label = !puzzle.is3x3 ? `Ghost Cube ${puzzle.sizeKey.replaceAll('x', '×')}` : 'Ghost Cube';
   print([
     `  ${label}   ${puzzle.isSolved() ? 'solved' : home ? 'every piece home' : 'scrambled'}, layers ${puzzle.aligned ? 'aligned' : 'offset'}`,
     '', ...blocks,
