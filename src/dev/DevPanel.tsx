@@ -11,6 +11,7 @@ import { add, mat3, scale, sub } from '../math';
 import type { Vec3 } from '../math';
 import { TEX_INSTANCE_MODES } from '../renderer';
 import { ariaBool } from '../ui/styles';
+import { replayRepairJam } from './repair-repro';
 
 const ORBIT_KEY = 'ghost-cube-dev-orbit';
 const PICK_KEY = 'ghost-cube-dev-pick';
@@ -106,6 +107,22 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
   const [recordingInput, setRecordingInput] = createSignal(false);
   const [inputLogs, setInputLogs] = createSignal<string[]>([]);
   const [copiedLog, setCopiedLog] = createSignal(false);
+  const [replayingRepair, setReplayingRepair] = createSignal(false);
+  const [repairReplayStatus, setRepairReplayStatus] = createSignal('');
+
+  const runRepairReplay = async (): Promise<void> => {
+    if (replayingRepair()) return;
+    setReplayingRepair(true);
+    setRepairReplayStatus('');
+    try {
+      await replayRepairJam(props.cube, setRepairReplayStatus);
+      setRepairReplayStatus('Repair completed.');
+    } catch (error) {
+      setRepairReplayStatus(error instanceof Error ? error.message : String(error));
+    } finally {
+      setReplayingRepair(false);
+    }
+  };
 
   const applyOrbitMode = (mode: typeof initOrbit): void => {
     props.settings.orbitMode = mode;
@@ -593,6 +610,22 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
               <span id={`${TEX_KEY}-label`} class="mr-[10px]">SVG textures</span>
             </summary>
             <ModePicker id={TEX_KEY} modes={TEX_INSTANCE_MODES} value={texMode()} onChange={applyTexMode} />
+          </details>
+
+          <details class="group/sec mt-[8px] pt-[7px] border-t border-dashed border-line">
+            <summary class={summaryCls}>Repair replay</summary>
+            <p class="mt-[6px] mb-0 text-muted leading-[1.35]">
+              Replays the repair that used to leave fallen cubies stuck.
+            </p>
+            <button
+              type="button"
+              class="mt-[6px] px-[8px] py-[3px] border border-line rounded-full bg-transparent text-inherit text-[inherit] cursor-pointer hover:border-line-strong disabled:opacity-40"
+              disabled={replayingRepair()}
+              onClick={() => void runRepairReplay()}
+            >
+              Replay repair jam
+            </button>
+            <p role="status" class="mt-[6px] mb-0 text-muted leading-[1.35]">{repairReplayStatus()}</p>
           </details>
 
           <details class="group/sec mt-[8px] pt-[7px] border-t border-dashed border-line">

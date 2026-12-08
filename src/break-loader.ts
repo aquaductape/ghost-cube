@@ -1,6 +1,6 @@
 // On-demand async loader for the Rapier3D break/gravity/platform physics
-// simulation (`./break-physics`). Initializes Rapier WASM lazily only once the
-// user intentionally strains a misaligned layer — zero bytes on initial load.
+// simulation (`./break-physics`). Its module import waits for Rapier WASM to
+// initialize when the user strains a misaligned layer.
 
 import type { Mat3, Vec2, Vec3 } from './math';
 import type { Staged } from './renderer';
@@ -38,8 +38,7 @@ export function loadBreakPhysics(): Promise<BreakPhysicsModule> {
   if (cached) return Promise.resolve(cached);
   if (!loading) {
     loading = import('./break-physics')
-      .then(async (mod) => {
-        await mod.initBreakPhysics();
+      .then((mod) => {
         cached = mod;
         return mod;
       })

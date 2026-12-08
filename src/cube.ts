@@ -19,7 +19,7 @@ import { CELEBRATE_ECHOES, CELEBRATE_SECONDS, celebrateAt } from './celebration'
 import { CubeletView, SliceView, inspectCube } from './console';
 import type { Facing, FacingFrame } from './console';
 import { randomStateScramble, solveGhostCube } from './solver';
-import type { BreakController } from './break-loader';
+import type { BreakController, BreakSimulation } from './break-loader';
 import { getBreakPhysics, loadBreakPhysics } from './break-loader';
 import { getGhost4x4, loadGhost4x4 } from './ghost4x4-loader';
 import { getGhost5x5, loadGhost5x5 } from './ghost5x5-loader';
@@ -330,6 +330,8 @@ export class GhostCube extends EventTarget {
   #frameTargetScale = 1;
   readonly #reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
+  declare readonly devReplayRepair?: (simulation: BreakSimulation, view: Mat3) => boolean;
+
   // `opening` plays the puzzle's entrance before anything else. It is left
   // out for anyone who has asked their system for less motion.
   constructor(svg: SVGSVGElement, { opening = !window.matchMedia('(prefers-reduced-motion: reduce)').matches } = {}) {
@@ -348,6 +350,21 @@ export class GhostCube extends EventTarget {
     this.view = this.#homeView = this.views.cube;
     this.homeUp = upright(this.view);
     this.spinUp = this.homeUp;
+
+    if (import.meta.env.DEV) {
+      this.devReplayRepair = (simulation, view) => {
+        if (this.busy || this.#dragging || this.#bootHolds.size > 0 || !this.puzzle.isSolved()) return false;
+        this.#strain = null;
+        this.#looks = null;
+        this.#bursting = null;
+        this.view = view;
+        this.setExplode(0);
+        this.#broken = simulation;
+        this.#emit('broken');
+        this.repair();
+        return true;
+      };
+    }
 
     new ResizeObserver(() => {
       this.#renderer.resize();
