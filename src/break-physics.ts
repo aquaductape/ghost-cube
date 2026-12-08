@@ -12,10 +12,12 @@
 //     scene including fallen cubies; vertical pitch and flat-on-screen Z-roll
 //     only tilt/roll the main cube and platform, leaving fallen cubies untouched.
 
-import RAPIER from '@dimforge/rapier3d-compat';
+import { ColliderDesc, CoefficientCombineRule, RigidBodyDesc, World } from '@dimforge/rapier3d';
+import type { Collider, RigidBody } from '@dimforge/rapier3d';
 import { AXES, DEG, add, clamp, dot, ease, length, mat3, normalize, scale, sub } from './math';
 import type { Mat3, Vec2, Vec3 } from './math';
 import type { Puzzle } from './puzzle';
+import { appendClearanceRecovery } from './repair-clearance';
 import { CAMERA } from './renderer';
 import type { Staged } from './renderer';
 
@@ -38,6 +40,8 @@ const PLATFORM_UP_CUTOFF = 0.08;   // cos(~85°): inverted/vertical platform rel
 const REPAIR_DOCK_OFFSET = 0.24;    // tight approach standoff right outside each slot (no exploded cloud)
 const REPAIR_FPS = 60;              // 60Hz exact-SAT sequential rollout & space-time scheduling grid
 const REPAIR_DOCK_FRAMES = 5;       // smooth 83ms final seat-in glide from tight dock offset into slot
+const REPAIR_STILL_FRAMES = 24;     // let short pauses resolve before recovering a blocked assembly
+const REPAIR_CLEARANCE_MAX_SEC = 5.5;
 const REPAIR_COMPACT_MS = 380;      // quick settle when 0 pieces fell off the platform
 const SHADOW_MORPH_BREAK_SEC = 0.45;
 
@@ -173,8 +177,8 @@ function hash(i: number, salt: number): number {
 }
 
 interface PieceBody {
-  rb: RAPIER.RigidBody;
-  collider: RAPIER.Collider;
+  rb: RigidBody;
+  collider: Collider;
   middle: Vec3;
   localVerts: readonly Vec3[];
   localNormals: readonly Vec3[];
@@ -332,12 +336,6 @@ export interface BreakStepResult {
   restingCount: number;
 }
 
-let rapierReady: Promise<void> | null = null;
-export function initBreakPhysics(): Promise<void> {
-  if (!rapierReady) rapierReady = RAPIER.init();
-  return rapierReady;
-}
-
 export class BreakSimulation {
   readonly #puzzle: Puzzle;
   readonly #explode: number;
@@ -347,8 +345,8 @@ export class BreakSimulation {
   readonly #viewToStudio: Mat3;
   readonly #studioUpView: Vec3;
   readonly #floorY: number;
-  readonly #world: RAPIER.World;
-  readonly #platform: RAPIER.RigidBody;
+  readonly #world: World;
+  readonly #platform: RigidBody;
   readonly #platformY: number;
   readonly #platformHull: Vec2[];
   readonly #pieces: PieceBody[];
@@ -361,6 +359,8 @@ export class BreakSimulation {
   #repairing = false;
   #repairReduced = false;
   #repairPlanned = false;
+  #repairPrecise = false;
+  #repairClearance: { startSec: number; speed: number } | null = null;
   #repairLastNow = 0;
   #repairElapsedSec = 0;
   #repairTotalSec = 0;
@@ -387,7 +387,7 @@ export class BreakSimulation {
     this.#viewToStudio = viewToStudio;
     this.#studioUpView = [0, Math.cos(studioPitch), Math.sin(studioPitch)];
 
-    const world = new RAPIER.World({ x: 0, y: -GRAVITY, z: 0 });
+    const world = new World({ x: 0, y: -GRAVITY, z: 0 });
     world.timestep = FIXED_DT;
     world.numSolverIterations = 8;
     world.numInternalPgsIterations = 2;
@@ -438,7 +438,7 @@ export class BreakSimulation {
         if (vs[1] < minStudioY) minStudioY = vs[1];
       }
 
-      const rbDesc = RAPIER.RigidBodyDesc.dynamic()
+      const rbDesc = RigidBodyDesc.dynamic()
         .setTranslation(startPos[0], startPos[1], startPos[2])
         .setRotation(mat3ToQuat(rotS))
         .setLinearDamping(0.14)
@@ -463,12 +463,12 @@ export class BreakSimulation {
         }, true);
       }
 
-      const hullDesc = RAPIER.ColliderDesc.convexHull(hullVerts) ?? RAPIER.ColliderDesc.cuboid(0.4, 0.4, 0.4);
+      const hullDesc = ColliderDesc.convexHull(hullVerts) ?? ColliderDesc.cuboid(0.4, 0.4, 0.4);
       hullDesc
         .setFriction(clamp(0.92 + hash(p, 1) * 0.05, 0.85, 1.0))
-        .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Average)
+        .setFrictionCombineRule(CoefficientCombineRule.Average)
         .setRestitution(0.10)
-        .setRestitutionCombineRule(RAPIER.CoefficientCombineRule.Min)
+        .setRestitutionCombineRule(CoefficientCombineRule.Min)
         .setDensity(1.0)
         .setCollisionGroups(MASK_HELD);
       const collider = world.createCollider(hullDesc, rb);
@@ -541,14 +541,14 @@ export class BreakSimulation {
     }
 
     const platformRb = world.createRigidBody(
-      RAPIER.RigidBodyDesc.kinematicPositionBased()
+      RigidBodyDesc.kinematicPositionBased()
         .setTranslation(0, 0, 0)
         .setRotation({ x: 0, y: 0, z: 0, w: 1 }),
     );
-    const platCol = RAPIER.ColliderDesc.convexHull(platVerts) ?? RAPIER.ColliderDesc.cuboid(1.2, 0.08, 1.2);
+    const platCol = ColliderDesc.convexHull(platVerts) ?? ColliderDesc.cuboid(1.2, 0.08, 1.2);
     platCol
       .setFriction(1.05)
-      .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Average)
+      .setFrictionCombineRule(CoefficientCombineRule.Average)
       .setRestitution(0.04)
       .setCollisionGroups(MASK_PLATFORM);
     world.createCollider(platCol, platformRb);
@@ -570,11 +570,11 @@ export class BreakSimulation {
       const mx = (ax + bx) * 0.5 + nx * (PLATFORM_RIM_T * 0.5 + 0.008);
       const mz = (az + bz) * 0.5 + nz * (PLATFORM_RIM_T * 0.5 + 0.008);
       const yaw = Math.atan2(-dz, dx);
-      const rimCol = RAPIER.ColliderDesc.cuboid(edgeLen * 0.5 + 0.04, rimHalfY, PLATFORM_RIM_T * 0.5)
+      const rimCol = ColliderDesc.cuboid(edgeLen * 0.5 + 0.04, rimHalfY, PLATFORM_RIM_T * 0.5)
         .setTranslation(mx, rimCenterY, mz)
         .setRotation({ x: 0, y: Math.sin(yaw * 0.5), z: 0, w: Math.cos(yaw * 0.5) })
         .setFriction(0.90)
-        .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Average)
+        .setFrictionCombineRule(CoefficientCombineRule.Average)
         .setRestitution(0.04)
         .setCollisionGroups(MASK_PLATFORM);
       world.createCollider(rimCol, platformRb);
@@ -583,11 +583,11 @@ export class BreakSimulation {
 
     // 3. Wide open Studio Shadow Floor (`y_studio = floorY`) with ZERO side walls
     //    so fallen cubies tumble, slide, and rest naturally on the floor.
-    const floorRb = world.createRigidBody(RAPIER.RigidBodyDesc.fixed());
-    const floorCol = RAPIER.ColliderDesc.cuboid(100, 0.5, 100)
+    const floorRb = world.createRigidBody(RigidBodyDesc.fixed());
+    const floorCol = ColliderDesc.cuboid(100, 0.5, 100)
       .setTranslation(0, floorY - 0.5, 0)
       .setFriction(0.94)
-      .setFrictionCombineRule(RAPIER.CoefficientCombineRule.Average)
+      .setFrictionCombineRule(CoefficientCombineRule.Average)
       .setRestitution(0.10)
       .setCollisionGroups(MASK_FLOOR);
     world.createCollider(floorCol, floorRb);
@@ -846,6 +846,8 @@ export class BreakSimulation {
     this.#repairing = true;
     this.#repairReduced = reducedMotion;
     this.#repairPlanned = false;
+    this.#repairPrecise = false;
+    this.#repairClearance = null;
     this.#repairLastNow = now;
     this.#repairElapsedSec = 0;
     this.#repairTotalSec = 0;
@@ -920,6 +922,9 @@ export class BreakSimulation {
     const tNormals: Vec3[][] = new Array(n);
     const tEdges: Vec3[][] = new Array(n);
     const tMinLocY = new Float64Array(n);
+    // Rolling an exploded cube can put its destination below the break-time
+    // floor. Give the repair paths room to reach the new pose.
+    let repairFloorY = this.#floorY;
     for (let i = 0; i < n; i++) {
       const p = this.#pieces[i];
       const r = targetRotsS[i];
@@ -930,6 +935,7 @@ export class BreakSimulation {
       let my = Infinity;
       for (let k = 0; k < lv.length; k++) if (lv[k][1] < my) my = lv[k][1];
       tMinLocY[i] = my;
+      repairFloorY = Math.min(repairFloorY, targetCentersS[i][1] + my - 0.015);
     }
 
     // Exact SAT adjacency table (only real touching neighbors in the assembled cube).
@@ -1042,8 +1048,8 @@ export class BreakSimulation {
         const minVertY = c[1] + tMinLocY[i];
         for (const dir of pieceCandidates[i]) {
           // Ensure the entry direction stays cleanly above the studio floor.
-          if (minVertY + dir[1] * REPAIR_DOCK_OFFSET < this.#floorY + 0.01) continue;
-          if (!(hasNearCore && !nearCand[i]) && minVertY + dir[1] * 0.74 < this.#floorY - 0.02) continue;
+          if (minVertY + dir[1] * REPAIR_DOCK_OFFSET < repairFloorY + 0.01) continue;
+          if (!(hasNearCore && !nearCand[i]) && minVertY + dir[1] * 0.74 < repairFloorY - 0.02) continue;
 
           let maxPen = 0;
           for (const dist of testDist) {
@@ -1065,7 +1071,7 @@ export class BreakSimulation {
           let clearDist = Infinity;
           if (maxPen <= 0.006) {
             for (const cd of [0.24, 0.36, 0.56, 0.84, 1.15]) {
-              if (minVertY + dir[1] * cd < this.#floorY + 0.005) continue;
+              if (minVertY + dir[1] * cd < repairFloorY + 0.005) continue;
               const scd: Vec3 = [c[0] + dir[0] * cd, c[1] + dir[1] * cd, c[2] + dir[2] * cd];
               let ok = true;
               for (const j of nearRem) {
@@ -1136,7 +1142,7 @@ export class BreakSimulation {
       let chosenD = REPAIR_DOCK_OFFSET;
       for (const d of dockCandDists) {
         const dc: Vec3 = [ci[0] + dir[0] * d, ci[1] + dir[1] * d, ci[2] + dir[2] * d];
-        if (dc[1] + tMinLocY[i] < this.#floorY + 0.005) continue;
+        if (dc[1] + tMinLocY[i] < repairFloorY + 0.005) continue;
         let clear = true;
         for (let r = 0; r < rank; r++) {
           const j = forwardOrder[r];
@@ -1248,6 +1254,7 @@ export class BreakSimulation {
     //     it enters its tight pocket-mouth dock.
     const DT = 1 / REPAIR_FPS;
     const MAX_SIM_FRAMES = 320;
+    const MAX_RECOVERY_FRAMES = 420;
 
     // Partition pieces into 3 physical bottom-to-top support layers by target Y.
     let minTY = Infinity, maxTY = -Infinity;
@@ -1288,7 +1295,7 @@ export class BreakSimulation {
 
     const clampToFloor = (pt: Vec3, minLocY: number): Vec3 => {
       const minY = pt[1] + minLocY;
-      return minY < this.#floorY ? [pt[0], this.#floorY - minLocY, pt[2]] : pt;
+      return minY < repairFloorY ? [pt[0], repairFloorY - minLocY, pt[2]] : pt;
     };
 
     // Live simulation state per piece (`0=rubble, 1=climbing, 2=docking, 3=seated`).
@@ -1315,6 +1322,8 @@ export class BreakSimulation {
     const replanCount = new Int32Array(n);
     const lastReplanFrame = new Int32Array(n).fill(-99);
     const lastReplanSeated = new Int32Array(n).fill(-1);
+    const lastReplanPos: (Vec3 | undefined)[] = new Array(n);
+    const preciseReplan = new Uint8Array(n);
 
     const dockFromPos: Vec3[] = new Array(n);
     const dockFromRotU = new Float64Array(n);
@@ -1404,7 +1413,7 @@ export class BreakSimulation {
       const rMinY = tMinLocY[i];
 
       const isFree = (pt: Vec3, margin: number): boolean => {
-        if (pt[1] + rMinY < this.#floorY - 0.015) return false;
+        if (pt[1] + rMinY < repairFloorY - 0.015) return false;
         for (let o = 0; o < obs.length; o++) {
           const ob = obs[o];
           const lim = p.radius + ob.r + margin + 0.02;
@@ -1449,6 +1458,7 @@ export class BreakSimulation {
       }
 
       // Fast 18-direction 3D A* around the compact `SEATED` cube with skin-tight bias.
+      const precise = !!preciseReplan[i];
       const STEP = 0.36;
       const dirs: Vec3[] = [
         [0, 1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, -1, 0],
@@ -1469,7 +1479,7 @@ export class BreakSimulation {
       const maxZ = Math.max(7.2, Math.abs(fromPos[2]) + 1.8);
       const maxY = Math.max(4.4, fromPos[1] + 1.6);
 
-      for (let exp = 0; exp < 220 && open.length > 0; exp++) {
+      for (let exp = 0; exp < (precise ? 1500 : 220) && open.length > 0; exp++) {
         let minK = 0;
         for (let k = 1; k < open.length; k++) {
           if (nodes[open[k]].f < nodes[open[minK]].f) minK = k;
@@ -1494,10 +1504,11 @@ export class BreakSimulation {
               ? `${Math.round((np[0] - startPos[0]) / STEP)},${Math.round((np[1] - startPos[1]) / STEP)},${Math.round((np[2] - startPos[2]) / STEP)}`
               : `f:${Math.round(np[0] * 8)},${Math.round(np[1] * 8)},${Math.round(np[2] * 8)}`;
             if (vis.has(key)) continue;
-            vis.add(key);
+            if (!precise) vis.add(key);
             const h = length(sub(goalPos, np));
             const mrg = h < 0.45 ? 0.005 : 0.015;
-            if (!isFree(np, mrg)) continue;
+            if (!isFree(np, mrg) || (precise && !isSegFree(cur.pos, np, mrg))) continue;
+            if (precise) vis.add(key);
             const tightBias = Math.max(0, length(np) - 2.15) * 0.10;
             const g = cur.g + ss + tightBias;
             nodes.push({ pos: np, g, f: g + h * 1.45, parent: ci });
@@ -1516,7 +1527,7 @@ export class BreakSimulation {
       if (startPos !== fromPos) raw.unshift(fromPos);
       if (raw.length <= 1) return [fromPos, goalPos];
       if (goalIdx >= 0) raw.push(goalPos);
-      else if (length(sub(raw[raw.length - 1], goalPos)) > 0.10) raw.push(goalPos);
+      else if (!precise && length(sub(raw[raw.length - 1], goalPos)) > 0.10) raw.push(goalPos);
 
       // String-pull waypoints tightly over the seated cube's shoulders.
       const pulled: Vec3[] = [raw[0]];
@@ -1546,8 +1557,10 @@ export class BreakSimulation {
 
     const layerWaveStart = [1, -1, -1];
     let totalFrames = 1;
+    let stillFrames = 0;
+    let frameLimit = MAX_SIM_FRAMES;
 
-    for (let f = 1; f <= MAX_SIM_FRAMES; f++) {
+    for (let f = 1; f <= frameLimit; f++) {
       // 1. Check layer wave gates so each layer launches as a cohesive wave
       //    once the supporting layer beneath it is mostly seated (no floating!).
       const layerSeated = [0, 0, 0];
@@ -1662,7 +1675,7 @@ export class BreakSimulation {
           vel[i][0] *= 0.78;
           vel[i][2] *= 0.78;
           const mY = pos[i][1] + sMinLocY[i];
-          if (mY > this.#floorY + 0.02) {
+          if (mY > repairFloorY + 0.02) {
             vel[i][1] = clamp(vel[i][1] - 16.0 * DT, -6.5, 4.0);
           } else {
             vel[i][1] = Math.max(0, vel[i][1] * 0.45);
@@ -1680,8 +1693,10 @@ export class BreakSimulation {
         const dockD = length(sub(dock, pos[i]));
         const prereqsSeated = prereqs[i].every((j) => state[j] === ST_SEATED);
 
-        // Transition smoothly into straight-in pocket dock once aligned & supported!
-        if (dockD < 0.05 && rotU[i] >= 0.995 && prereqsSeated) {
+        // After repeated stalls at the mouth, check the chute from the current
+        // pose even if the piece could not reach its exact dock.
+        const stalledNearDock = dockD < 0.14 && replanCount[i] >= 2 && stallFrames[i] >= 8;
+        if ((dockD < 0.05 || stalledNearDock) && rotU[i] >= 0.995 && prereqsSeated) {
           let chuteClear = true;
           const tc = targetCentersS[i];
           for (const frac of [0.30, 0.62]) {
@@ -1717,7 +1732,7 @@ export class BreakSimulation {
 
         // Advance active waypoint along tight contour path.
         const pts = waypoints[i];
-        while (wpIdx[i] < pts.length - 1 && length(sub(pts[wpIdx[i]], pos[i])) < 0.40) {
+        while (wpIdx[i] < pts.length - 1 && length(sub(pts[wpIdx[i]], pos[i])) < (preciseReplan[i] ? 0.12 : 0.40)) {
           wpIdx[i]++;
         }
 
@@ -1738,6 +1753,14 @@ export class BreakSimulation {
           (f - lastReplanFrame[i] >= 12 || totalSeated > lastReplanSeated[i])
         ) {
           replanCount[i]++;
+          const lastPos = lastReplanPos[i];
+          // A ready cubie can be pinned in its current orientation even
+          // when the same route looks clear with the target orientation.
+          if (prereqsSeated && replanCount[i] >= 3 && lastPos && distSq3(lastPos, pos[i]) < 0.12 ** 2) {
+            preciseReplan[i] = 1;
+            frameLimit = MAX_RECOVERY_FRAMES;
+          }
+          lastReplanPos[i] = pos[i];
           lastReplanFrame[i] = f;
           lastReplanSeated[i] = totalSeated;
           stallFrames[i] = 0;
@@ -1821,7 +1844,7 @@ export class BreakSimulation {
         const rotDriver = Math.max(spatialFrac, nearDock, stallAssist);
         const desiredRotU = ease.inOut(clamp((rotDriver - 0.12) / 0.80, 0, 1));
         const maxRotStep = dockD < 0.16 ? 0.12 : dockD < 0.32 ? 0.075 : 0.032;
-        const targetU = dockD < 0.15 ? 1 : desiredRotU;
+        const targetU = dockD < 0.15 || preciseReplan[i] ? 1 : desiredRotU;
         if (targetU > rotU[i]) {
           rotU[i] = Math.min(1, rotU[i] + Math.min(targetU - rotU[i], maxRotStep));
         }
@@ -1909,7 +1932,7 @@ export class BreakSimulation {
                 nextDirty[idx] = 1;
                 let px = pushVec[0], py = pushVec[1], pz = pushVec[2];
                 const pLen = Math.hypot(px, py, pz);
-                const onFloor = pos[idx][1] + curMinLocY[idx] <= this.#floorY + 0.045;
+                const onFloor = pos[idx][1] + curMinLocY[idx] <= repairFloorY + 0.045;
                 if (onFloor && py < -0.35 * pLen) {
                   const hLen = Math.hypot(px, pz);
                   if (hLen > 0.20 * pLen) {
@@ -1958,7 +1981,7 @@ export class BreakSimulation {
               } else if (stB === ST_DOCKING && stA !== ST_DOCKING) {
                 pushFloorSafe(a, b, mtv, stA === ST_RUBBLE);
               } else if (stA === ST_CLIMBING && stB === ST_RUBBLE) {
-                const onFloorB = pos[b][1] + curMinLocY[b] <= this.#floorY + 0.045;
+                const onFloorB = pos[b][1] + curMinLocY[b] <= repairFloorY + 0.045;
                 const downIntoFloor = onFloorB && -mtv[1] < -0.35 * ml;
                 pushFloorSafe(b, a, scale(mtv, -0.92), true);
                 const climbNudge: Vec3 = downIntoFloor
@@ -1967,7 +1990,7 @@ export class BreakSimulation {
                 pos[a] = clampToFloor(add(pos[a], climbNudge), curMinLocY[a]);
                 nextDirty[a] = 1;
               } else if (stB === ST_CLIMBING && stA === ST_RUBBLE) {
-                const onFloorA = pos[a][1] + curMinLocY[a] <= this.#floorY + 0.045;
+                const onFloorA = pos[a][1] + curMinLocY[a] <= repairFloorY + 0.045;
                 const downIntoFloor = onFloorA && mtv[1] < -0.35 * ml;
                 pushFloorSafe(a, b, scale(mtv, 0.92), true);
                 const climbNudge: Vec3 = downIntoFloor
@@ -2042,6 +2065,7 @@ export class BreakSimulation {
 
       // 5. Keep climber velocities aligned with resolved displacement (smoothness)
       //    and record exact 60Hz pose for every piece!
+      let moving = false;
       for (let i = 0; i < n; i++) {
         if (state[i] === ST_CLIMBING) {
           const moved = sub(pos[i], prevPos[i]);
@@ -2051,42 +2075,48 @@ export class BreakSimulation {
             clamp(moved[2] / DT, -18, 18),
           ];
         }
-        void prevRotU;
+        if (
+          endFrame[i] === f ||
+          distSq3(pos[i], prevPos[i]) > 0.005 ** 2 ||
+          Math.abs(rotU[i] - prevRotU[i]) * this.#pieces[i].repairRotAngle > 0.005
+        ) moving = true;
         framesPos[i].push(pos[i]);
         framesRotU[i].push(rotU[i]);
       }
       totalFrames = f;
+      stillFrames = moving ? 0 : stillFrames + 1;
+      if (stillFrames >= REPAIR_STILL_FRAMES) break;
     }
 
-    // Guarantee clean final lock-in frame if any piece didn't finish within MAX_SIM_FRAMES.
+    if (endFrame.some((frame) => frame < 0)) {
+      // The rollout could not clear the pile. Give the cubies room to pass
+      // each other before returning them to the assembly.
+      const recoveryFrame = totalFrames - stillFrames;
+      for (let i = 0; i < n; i++) {
+        framesPos[i].length = recoveryFrame + 1;
+        framesRotU[i].length = recoveryFrame + 1;
+        if (launchFrame[i] < 0 || launchFrame[i] > recoveryFrame) launchFrame[i] = recoveryFrame;
+      }
+      appendClearanceRecovery(framesPos, framesRotU, targetCentersS, this.#pieces.map((p) => p.radius), repairFloorY);
+      totalFrames = framesPos[0].length - 1;
+      endFrame.fill(totalFrames);
+      this.#repairClearance = {
+        startSec: recoveryFrame / REPAIR_FPS,
+        speed: Math.max(1, (totalFrames - recoveryFrame) / REPAIR_FPS / REPAIR_CLEARANCE_MAX_SEC),
+      };
+    }
+    this.#repairPrecise = preciseReplan.some((value) => value !== 0);
     for (let i = 0; i < n; i++) {
       const p = this.#pieces[i];
-      if (state[i] !== ST_SEATED) {
-        const lastP = framesPos[i][framesPos[i].length - 1];
-        const lastU = framesRotU[i][framesRotU[i].length - 1];
-        for (let k = 1; k <= 6; k++) {
-          const u = ease.smooth(k / 6);
-          framesPos[i].push(add(lastP, scale(sub(targetCentersS[i], lastP), u)));
-          framesRotU[i].push(lastU + (1 - lastU) * u);
-        }
-        endFrame[i] = framesPos[i].length - 1;
-        if (endFrame[i] > totalFrames) totalFrames = endFrame[i];
-      }
       p.repairFramesPos = framesPos[i];
       p.repairFramesRotU = framesRotU[i];
       p.repairLaunchFrame = Math.max(0, launchFrame[i]);
       p.repairEndFrame = endFrame[i] >= 0 ? endFrame[i] : totalFrames;
     }
-    // Pad shorter arrays if a fallback glide extended `totalFrames`.
-    for (let i = 0; i < n; i++) {
-      const p = this.#pieces[i];
-      while (p.repairFramesPos.length <= totalFrames) {
-        p.repairFramesPos.push(targetCentersS[i]);
-        p.repairFramesRotU.push(1);
-      }
-    }
 
-    this.#repairTotalSec = totalFrames / REPAIR_FPS;
+    this.#repairTotalSec = this.#repairClearance
+      ? this.#repairClearance.startSec + (totalFrames / REPAIR_FPS - this.#repairClearance.startSec) / this.#repairClearance.speed
+      : totalFrames / REPAIR_FPS;
   }
 
   stepRepair(now: number, currentView: Mat3): { staged: Staged[]; done: boolean } {
@@ -2149,7 +2179,9 @@ export class BreakSimulation {
       this.#repairLastNow = now;
       this.#repairElapsedSec = 0;
     } else {
-      const maxDt = this.#repairElapsedSec === 0 ? 1 / 60 : 1 / 45;
+      // Limit the first advance after planning and large gaps when a tab sleeps.
+      // Regular playback should still run at full speed on low-refresh displays.
+      const maxDt = this.#repairElapsedSec === 0 ? 1 / 60 : 0.1;
       const dtSec = clamp((now - this.#repairLastNow) / 1000, 0, maxDt);
       this.#repairLastNow = now;
       this.#repairElapsedSec += dtSec;
@@ -2181,6 +2213,16 @@ export class BreakSimulation {
     }
 
     const done = elapsedSec >= this.#repairTotalSec;
+    // Contact corrections at the solver ticks need not be collision-free
+    // along the straight line between them. Use the resolved poses on detours.
+    let sampleSec = elapsedSec;
+    if (this.#repairClearance && elapsedSec >= this.#repairClearance.startSec) {
+      const { startSec, speed } = this.#repairClearance;
+      sampleSec = startSec + (elapsedSec - startSec) * speed;
+    } else if (this.#repairPrecise) {
+      const tick = elapsedSec * REPAIR_FPS;
+      if (Math.abs(tick - Math.round(tick)) > 1e-7) sampleSec = Math.floor(tick) / REPAIR_FPS;
+    }
 
     // Evaluate every piece along its smooth pre-relaxed elastic-band trajectory.
     let progressSum = 0;
@@ -2196,7 +2238,7 @@ export class BreakSimulation {
           noninteractive: true,
         };
       }
-      const { pos, rot, progress } = this.#evalPiecePose(p, elapsedSec);
+      const { pos, rot, progress } = this.#evalPiecePose(p, sampleSec);
       progressSum += progress;
       const world = mat3.mul(camFromStudio, rot);
       const centerView = mat3.apply(camFromStudio, pos);

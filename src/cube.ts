@@ -303,6 +303,8 @@ export class GhostCube extends EventTarget {
   #frameTargetScale = 1;
   readonly #reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 
+  declare readonly devReplayRepair?: (simulation: BreakSimulation, view: Mat3) => boolean;
+
   // `opening` plays the puzzle's entrance before anything else. It is left
   // out for anyone who has asked their system for less motion.
   constructor(svg: SVGSVGElement, { opening = !window.matchMedia('(prefers-reduced-motion: reduce)').matches } = {}) {
@@ -320,6 +322,21 @@ export class GhostCube extends EventTarget {
     this.view = this.#homeView = this.views.cube;
     this.homeUp = upright(this.view);
     this.spinUp = this.homeUp;
+
+    if (import.meta.env.DEV) {
+      this.devReplayRepair = (simulation, view) => {
+        if (this.busy || this.#dragging || this.#bootHold || !this.puzzle.isSolved()) return false;
+        this.#strain = null;
+        this.#looks = null;
+        this.#bursting = null;
+        this.view = view;
+        this.setExplode(0);
+        this.#broken = simulation;
+        this.#emit('broken');
+        this.repair();
+        return true;
+      };
+    }
 
     new ResizeObserver(() => {
       this.renderer.resize();
