@@ -18,6 +18,8 @@ export interface CubeStore {
   readonly solved: () => boolean;
   readonly canUndo: () => boolean;
   readonly atHome: () => boolean;
+  readonly broken: () => boolean;
+  readonly repairing: () => boolean;
   readonly engaged: () => boolean;
   readonly shiftHighlight: () => boolean;
   readonly activeCubelet: () => PieceKind | null;
@@ -30,6 +32,7 @@ export interface CubeStore {
   undo(): void;
   reset(): void;
   realign(): void;
+  repair(): void;
   toggleCubelet(type: PieceKind): void;
   playOpening(): void;
 }
@@ -45,6 +48,8 @@ export function createCubeStore(
   const [solved, setSolved] = createSignal(cube.puzzle.isSolved());
   const [canUndo, setCanUndo] = createSignal(!cube.puzzle.isSolved() && cube.history.length > 0);
   const [atHome, setAtHome] = createSignal(cube.atHome);
+  const [broken, setBroken] = createSignal(cube.broken);
+  const [repairing, setRepairing] = createSignal(cube.repairing);
   const [engaged, setEngagedSignal] = createSignal(false);
   const [shiftHighlight, setShiftHighlight] = createSignal(false);
   const [activeCubelet, setActiveCubeletSignal] = createSignal<PieceKind | null>(null);
@@ -184,6 +189,22 @@ export function createCubeStore(
       const active = event instanceof CustomEvent && Boolean(event.detail?.active);
       highlightShift(active ? 'on' : 'linger');
     };
+    const onBroken = (): void => {
+      setBroken(true);
+      setRepairing(false);
+      highlightShift('off');
+      if (activeCubeletNow) setCubelet(null, false);
+      clearTimeout(toastTimer);
+      setToastVisible(false);
+    };
+    const onRepairing = (): void => {
+      setRepairing(true);
+    };
+    const onRepaired = (): void => {
+      setBroken(false);
+      setRepairing(false);
+      refresh();
+    };
     const onOpening = (): void => {
       latestStory++;
       resumed = false;
@@ -245,6 +266,9 @@ export function createCubeStore(
     cube.addEventListener('solved', onSolved);
     cube.addEventListener('blocked', onBlocked);
     cube.addEventListener('strain', onStrain);
+    cube.addEventListener('broken', onBroken);
+    cube.addEventListener('repairing', onRepairing);
+    cube.addEventListener('repaired', onRepaired);
     cube.addEventListener('opening', onOpening);
     cube.addEventListener('opened', onOpened);
 
@@ -268,6 +292,9 @@ export function createCubeStore(
       cube.removeEventListener('solved', onSolved);
       cube.removeEventListener('blocked', onBlocked);
       cube.removeEventListener('strain', onStrain);
+      cube.removeEventListener('broken', onBroken);
+      cube.removeEventListener('repairing', onRepairing);
+      cube.removeEventListener('repaired', onRepaired);
       cube.removeEventListener('opening', onOpening);
       cube.removeEventListener('opened', onOpened);
 
@@ -299,15 +326,17 @@ export function createCubeStore(
 
   const undo = (): void => { cube.undo(); };
   const realign = (): void => { cube.realign(); };
+  const repair = (): void => { cube.repair(); };
 
   const reset = (): void => {
-    if (cube.celebrating || cube.resetting) return;
+    if (cube.celebrating || cube.resetting || cube.broken) return;
     if (activeCubeletNow) setCubelet(null);
     highlightShift('off');
     cube.rewind({ resetView: true, interrupt: true });
   };
 
   const toggleCubelet = (type: PieceKind): void => {
+    if (cube.broken) return;
     setCubelet(activeCubeletNow === type ? null : type);
   };
 
@@ -318,6 +347,8 @@ export function createCubeStore(
     solved,
     canUndo,
     atHome,
+    broken,
+    repairing,
     engaged,
     shiftHighlight,
     activeCubelet,
@@ -330,6 +361,7 @@ export function createCubeStore(
     undo,
     reset,
     realign,
+    repair,
     toggleCubelet,
     playOpening,
   };

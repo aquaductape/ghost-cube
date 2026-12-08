@@ -18,6 +18,8 @@ import { CELEBRATE_ECHOES, CELEBRATE_SECONDS, celebrateAt } from './celebration'
 import { CubeletView, SliceView, inspectCube } from './console';
 import type { Facing, FacingFrame } from './console';
 import { randomStateScramble, solveGhostCube } from './solver';
+import type { BreakSimulation } from './break-loader';
+import { getBreakPhysics, loadBreakPhysics } from './break-loader';
 
 export interface Twist {
   axis: number;       // the mechanism axis the layers turn about: 0, 1 or 2
@@ -118,17 +120,27 @@ interface ViewMotion {
   // Where the way up a turntable spins about (`spinUp`) is to stay pointing
   // on the screen throughout, if it is not to turn with the puzzle.
   spinOnScreen?: Vec3;
+  // When broken, horizontal turntable spins (`ArrowLeft`/`ArrowRight`) also
+  // animate the floor turntable yaw in lockstep with `this.view`.
+  yaw?: { from: number; delta: number };
 }
 
 // Tension when dragging a misaligned (blocked) layer: pieces in the pushed
 // slice and jammed boundary yield a few degrees with nonlinear resistance and
-// spring back once released.
+// spring back once released. Sustained, slow deliberate force builds `stress`
+// (0..1) until the cube breaks; fast accidental swipes never accumulate stress.
 interface Strain {
   axis: number;
   perPixel: Vec2;
   weights: number[];
   dirs: Vec3[];
   angle: number;
+  raw: number;
+  lastDrag: Vec2;
+  lastMoveAt: number;
+  speedPx: number;
+  stress: number;
+  preloadRequested: boolean;
   dragging: boolean;
   releaseAt: number;
   releaseAngle: number;
@@ -136,6 +148,13 @@ interface Strain {
 
 const STRAIN_MAX = 5.5 * DEG;
 const STRAIN_SHIFT = 0.055;
+const BREAK_MIN_RAW = 0.24;        // rad along blocked axis (~50-75px) before breaking stress starts
+const BREAK_HOLD_MIN_RAW = 0.42;   // rad required for steady heavy-hold breaking stress
+const BREAK_SLOW_SPEED = 190;      // px/s: full deliberate-force accumulation below this
+const BREAK_FAST_SPEED = 420;      // px/s: quick swipes above this accumulate zero stress
+const BREAK_DRAG_RATE = 0.85;      // /s when slowly creeping further into resistance
+const BREAK_HOLD_RATE = 0.52;      // /s when leaning heavily into resistance without moving
+const BREAK_DECAY_RATE = 1.6;      // /s decay when force relaxes
 
 // How a drag on a piece chooses the layer it turns (see turnFor).
 export type DragRule = 'match' | 'far';
@@ -270,6 +289,8 @@ export class GhostCube extends EventTarget {
   #looks: { spread: Tween; opacity: Tween }[] | null = null;
   #bursting: { start: number; strength: number; ghosted: boolean } | null = null;
   #strain: Strain | null = null;
+  #broken: BreakSimulation | null = null;
+  #breakLoading = false;
   #zooming: Tween | null = null;
   // Smooth envelope and oscillator phase for `lively`, so swaying and breathing
   // wake up and settle to rest with zero frame-to-frame jump.
@@ -313,10 +334,12 @@ export class GhostCube extends EventTarget {
   get grab(): { readonly piece: number; readonly axis: number; readonly row: number | null; readonly blocked: boolean } | null {
     return this.#dragging ? this.#grab : null;
   }
-  get busy(): boolean { return !!(this.#opening || this.#celebrating || this.#resetting || this.#batch || this.#active || this.#queue.length); }
+  get busy(): boolean { return !!(this.#opening || this.#celebrating || this.#resetting || this.#broken || this.#batch || this.#active || this.#queue.length); }
   get opening(): boolean { return !!this.#opening; }
   get celebrating(): boolean { return !!this.#celebrating; }
   get resetting(): boolean { return this.#resetting; }
+  get broken(): boolean { return !!this.#broken; }
+  get repairing(): boolean { return !!this.#broken?.repairing; }
   // Whether the view is where realigning would take it, at the size it starts at.
   get atHome(): boolean {
     return Math.abs(this.renderer.zoom - 1) < 1e-6 && this.view.every((v, i) => Math.abs(v - this.#homeView[i]) < 1e-6);
@@ -467,12 +490,12 @@ export class GhostCube extends EventTarget {
   // Letters are relative to how the puzzle is facing you when each move starts;
   // x y z turn the whole thing.
   twist(notation: string, { fast = false } = {}): this {
-    if (this.#celebrating || this.#resetting) return this;
+    if (this.#celebrating || this.#resetting || this.#broken) return this;
     return this.#enqueue(notation, fast, false);
   }
 
   twistSlice(axis: number, layer: -1 | 0 | 1, turns = 1, { fast = false } = {}): this {
-    if (this.#celebrating || this.#resetting) return this;
+    if (this.#celebrating || this.#resetting || this.#broken) return this;
     const twist: Twist = {
       axis,
       signs: layer ? [layer < 0 ? 1 : 0, layer > 0 ? 1 : 0] : [-1, -1],
@@ -498,7 +521,7 @@ export class GhostCube extends EventTarget {
   // Slide the outer layers between aligned (everything turns) and the ghost
   // offset (the only position in which the puzzle can be a cube).
   shift(): this {
-    if (this.#celebrating || this.#resetting) return this;
+    if (this.#celebrating || this.#resetting || this.#broken) return this;
     this.#queue.push({ kind: 'shift' });
     return this;
   }
@@ -507,7 +530,7 @@ export class GhostCube extends EventTarget {
   // starts a fresh attempt: the move count restarts at zero and undo cannot
   // reach back into the shuffle.
   shuffle(): this {
-    if (this.#celebrating || this.#resetting) return this;
+    if (this.#celebrating || this.#resetting || this.#broken) return this;
     this.#queue.push({ kind: 'shuffle' });
     return this;
   }
@@ -515,7 +538,7 @@ export class GhostCube extends EventTarget {
   // Undo waits its turn in the queue like any other move, so it reverses
   // whichever of your moves was played last by the time it runs.
   undo(): this {
-    if (this.#celebrating || this.#resetting) return this;
+    if (this.#celebrating || this.#resetting || this.#broken) return this;
     this.#queue.push({ kind: 'undo' });
     return this;
   }
@@ -528,7 +551,7 @@ export class GhostCube extends EventTarget {
   // home, and nothing interrupts it. With `interrupt`, cancels
   // queued/in-flight moves first.
   rewind({ resetView = false, interrupt = false } = {}): this {
-    if (this.#celebrating || this.#resetting) return this;
+    if (this.#celebrating || this.#resetting || this.#broken) return this;
     // Back to the view as well: that is a reset, and plays through.
     if (resetView) this.#resetting = true;
     if (interrupt) {
@@ -574,6 +597,11 @@ export class GhostCube extends EventTarget {
   // Play the opening again, whatever is going on now (except an active celebration).
   playOpening(): this {
     if (this.#celebrating || this.#resetting) return this;
+    if (this.#broken) {
+      this.#broken.dispose();
+      this.#broken = null;
+      this.#emit('repaired');
+    }
     // An opening already under way is simply replaced: it does not end, so
     // nothing is told that it has.
     this.#opening = null;
@@ -634,7 +662,7 @@ export class GhostCube extends EventTarget {
   // Turn the whole view about one of the screen's axes, by any angle,
   // starting smoothly from wherever the puzzle currently sits.
   spin(axis: Vec3, angle: number, duration: number, easing: Easing = ease.smooth): void {
-    if (this.#celebrating || this.#resetting) return;
+    if (this.#celebrating || this.#resetting || this.repairing) return;
     this.#viewMotion = { from: this.view, axis, angle, start: performance.now(), duration, easing };
   }
 
@@ -685,14 +713,27 @@ export class GhostCube extends EventTarget {
   }
 
   setView(name: ViewName, duration = 700): void {
-    if (this.#celebrating || this.#resetting) return;
+    if (this.#celebrating || this.#resetting || this.repairing) return;
     this.#glideTo(this.views[name], duration);
+  }
+
+  // Reassemble a broken cube smoothly back into its pre-break state.
+  repair(): void {
+    if (!this.#broken || this.#broken.repairing) return;
+    // Stop any in-flight roll/pitch motion so repair starts from the exact current pose.
+    this.#viewMotion = null;
+    this.#broken.startRepair(
+      performance.now(),
+      this.#reducedMotion.matches,
+    );
+    this.#emit('repairing');
+    this.#dirty = true;
   }
 
   // Back to the view it starts in, as far as the layers turned since allow
   // (see #homeView): the angle, the size, and the way up it spins about.
   realign(): void {
-    if (this.#celebrating || this.#resetting) return;
+    if (this.#celebrating || this.#resetting || this.#broken) return;
     this.#glideTo(this.#homeView);
     this.zoomTo(1);
   }
@@ -719,15 +760,35 @@ export class GhostCube extends EventTarget {
 
   orbit(dx: number, dy: number): void {
     if (this.#celebrating || this.#resetting) return;
+    if (this.repairing) {
+      if (dx) this.spinTurntable(dx);
+      return;
+    }
     this.#viewMotion = null;
     this.view = mat3.orthonormalize(mat3.mul(mat3.mul(rotX(dy), rotY(dx)), this.view));
+    this.#dirty = true;
+  }
+
+  // Horizontal turntable spin while broken or repairing: rotates both the main
+  // cube view and the floor turntable about the studio vertical axis so fallen
+  // and climbing cubies spin cleanly with the scene without tilting or rolling.
+  spinTurntable(deltaYaw: number): void {
+    if (this.#celebrating || this.#resetting) return;
+    this.#viewMotion = null;
+    if (this.#broken) {
+      this.view = mat3.orthonormalize(mat3.mul(mat3.rotation(this.#broken.studioUpView, deltaYaw), this.view));
+      this.#broken.addTurntableYaw(deltaYaw);
+      this.#dirty = true;
+      return;
+    }
+    this.view = mat3.orthonormalize(mat3.mul(rotY(deltaYaw), this.view));
     this.#dirty = true;
   }
 
   // Turn the whole puzzle about `axis`, one of its own, wherever that points
   // on the screen now.
   turnAbout(axis: Vec3, angle: number): void {
-    if (this.#celebrating || this.#resetting) return;
+    if (this.#celebrating || this.#resetting || this.repairing) return;
     this.#viewMotion = null;
     this.view = mat3.orthonormalize(mat3.mul(this.view, mat3.rotation(axis, angle)));
     this.#dirty = true;
@@ -741,7 +802,7 @@ export class GhostCube extends EventTarget {
 
   // Turn the whole puzzle about the line of sight, by `angle` clockwise on the screen.
   turnView(angle: number): void {
-    if (this.#celebrating || this.#resetting) return;
+    if (this.#celebrating || this.#resetting || this.repairing) return;
     this.#viewMotion = null;
     const onScreen = mat3.apply(this.view, this.spinUp);
     this.view = mat3.orthonormalize(mat3.mul(mat3.rotation(AXES[2], -angle), this.view));
@@ -752,8 +813,26 @@ export class GhostCube extends EventTarget {
   // up it spins about staying where it points.
   roll(axis: number, quarters: number): void {
     if (this.#celebrating || this.#resetting) return;
+    if (this.repairing && axis !== 1) return;
     const from = this.#viewMotion ? this.#viewAt(this.#viewMotion, 1) : this.view;
     const spinOnScreen = this.#viewMotion?.spinOnScreen ?? mat3.apply(from, this.spinUp);
+    if (this.#broken && axis === 1) {
+      const yawFrom = this.#viewMotion?.yaw
+        ? this.#viewMotion.yaw.from + this.#viewMotion.yaw.delta
+        : this.#broken.turntableYaw;
+      const delta = quarters * QUARTER;
+      this.#viewMotion = {
+        from,
+        axis: this.#broken.studioUpView,
+        angle: delta,
+        start: performance.now(),
+        duration: 350,
+        easing: ease.inOut,
+        spinOnScreen,
+        yaw: { from: yawFrom, delta },
+      };
+      return;
+    }
     this.#viewMotion = { from, axis: AXES[axis], angle: quarters * QUARTER, start: performance.now(), duration: 350, easing: ease.inOut, spinOnScreen };
   }
 
@@ -920,6 +999,12 @@ export class GhostCube extends EventTarget {
       weights,
       dirs,
       angle: 0,
+      raw: 0,
+      lastDrag: [drag[0], drag[1]],
+      lastMoveAt: performance.now(),
+      speedPx: 0,
+      stress: 0,
+      preloadRequested: false,
       dragging: true,
       releaseAt: 0,
       releaseAngle: 0,
@@ -930,12 +1015,55 @@ export class GhostCube extends EventTarget {
     this.moveDrag(drag);
   }
 
+  #triggerBreak(): void {
+    const strain = this.#strain;
+    const mod = getBreakPhysics();
+    if (!strain || !mod || this.#broken) return;
+    const snapView = Math.abs(strain.angle) > 1e-5
+      ? this.#turned(this.view, strain.axis, strain.angle * 0.18)
+      : this.view;
+    this.view = snapView;
+    this.#strain = null;
+    this.#dragging = false;
+    this.#looks = null;
+    this.#bursting = null;
+    this.#active = null;
+    this.#motion = null;
+    this.#batch = null;
+    this.#queue = [];
+    this.#broken = mod.createBreakSimulation({
+      puzzle: this.puzzle,
+      view: snapView,
+      explode: this.explode,
+      strainAxis: strain.axis,
+      strainAngle: strain.angle,
+      strainWeights: strain.weights,
+      strainDirs: strain.dirs,
+      middles: this.renderer.middles,
+      corners: this.renderer.corners,
+    });
+    this.#emit('strain', { active: false });
+    this.#emit('broken');
+    this.#dirty = true;
+  }
+
   moveDrag(drag: Vec2): void {
     if (this.#strain?.dragging) {
-      const { perPixel } = this.#strain;
+      const strain = this.#strain;
+      const now = performance.now();
+      const dtMs = Math.max(8, now - strain.lastMoveAt);
+      const stepPx = Math.hypot(drag[0] - strain.lastDrag[0], drag[1] - strain.lastDrag[1]);
+      const instSpeed = (stepPx / dtMs) * 1000;
+      strain.speedPx = strain.speedPx * 0.55 + instSpeed * 0.45;
+      strain.lastDrag = [drag[0], drag[1]];
+      strain.lastMoveAt = now;
+      const { perPixel } = strain;
       const raw = drag[0] * perPixel[0] + drag[1] * perPixel[1];
-      // Rubbery physical resistance: yields smoothly at first, then hits a firm stop.
-      this.#strain.angle = STRAIN_MAX * Math.tanh(raw / (STRAIN_MAX * 2.2));
+      strain.raw = raw;
+      // Rubbery physical resistance: yields smoothly at first, then hits a firm stop;
+      // extra yield builds as deliberate breaking stress rises.
+      const yieldCap = STRAIN_MAX * (1 + 0.45 * strain.stress * strain.stress);
+      strain.angle = yieldCap * Math.tanh(raw / (STRAIN_MAX * 2.2));
       this.#dirty = true;
       return;
     }
@@ -962,6 +1090,23 @@ export class GhostCube extends EventTarget {
     const duration = clamp(Math.abs(to - angle) / QUARTER * 300, 80, 300);
     const record = Math.abs(to) > 1e-6 ? this.history : null;
     this.#motion = { from: angle, to, start: performance.now(), duration, easing: ease.out, record, flair: false, source: 'player' };
+  }
+
+  // Grab and physically move any cubie during the broken phase (disabled during repair).
+  beginBrokenGrab(piece: number, screenXY: Vec2): boolean {
+    if (!this.#broken || this.#broken.repairing || !this.renderer.focal) return false;
+    return this.#broken.beginGrab(piece, screenXY, this.renderer.focal);
+  }
+
+  moveBrokenGrab(screenXY: Vec2): void {
+    if (!this.#broken || this.#broken.repairing || !this.renderer.focal) return;
+    this.#broken.moveGrab(screenXY, this.renderer.focal);
+    this.#dirty = true;
+  }
+
+  endBrokenGrab(): void {
+    if (!this.#broken) return;
+    this.#broken.endGrab();
   }
 
   // ───── Internals ─────
@@ -1309,10 +1454,32 @@ export class GhostCube extends EventTarget {
     if (this.#viewMotion) {
       const t = clamp((now - this.#viewMotion.start) / this.#viewMotion.duration, 0, 1);
       this.view = mat3.orthonormalize(this.#viewAt(this.#viewMotion, t));
-      const { spinOnScreen } = this.#viewMotion;
+      const { spinOnScreen, yaw } = this.#viewMotion;
       if (spinOnScreen) this.spinUp = normalize(mat3.apply(mat3.transpose(this.view), spinOnScreen));
+      if (yaw && this.#broken) {
+        this.#broken.setTurntableYaw(yaw.from + yaw.delta * this.#viewMotion.easing(t));
+      }
       if (t >= 1) this.#viewMotion = null;
       this.#dirty = true;
+    }
+    if (this.#broken) {
+      if (!this.renderer.focal) return;
+      this.renderer.tickAnimated(now);
+      const angles = [-1, 0, 1].map((layer) => this.puzzle.baseAngle(1, layer));
+      if (this.#broken.repairing) {
+        const { staged: repStaged, done } = this.#broken.stepRepair(now, this.view);
+        const floor = done ? undefined : this.#broken.floor;
+        this.renderer.render({ axis: 1, angles, view: this.view, explode: this.explode, staged: repStaged, floor });
+        if (done) {
+          this.#broken = null;
+          this.#dirty = true;
+          this.#emit('repaired');
+        }
+        return;
+      }
+      const { staged: brokenStaged } = this.#broken.step(dt, this.view);
+      this.renderer.render({ axis: 1, angles, view: this.view, explode: this.explode, staged: brokenStaged, floor: this.#broken.floor });
+      return;
     }
     if (!this.#active && !this.#batch && this.#queue.length) {
       this.#strain = null;
@@ -1361,7 +1528,45 @@ export class GhostCube extends EventTarget {
       if (settled && this.#looks.every(({ spread, opacity }) => spread.to === this.explode && opacity.to === 1)) this.#looks = null;
     }
     let strain = this.#strain;
-    if (strain && !strain.dragging) {
+    if (strain && strain.dragging) {
+      // Decay smoothed drag speed once pointer pauses between events.
+      const sinceMove = now - strain.lastMoveAt;
+      if (sinceMove > 50) strain.speedPx *= Math.exp(-dt * 12);
+      const load = Math.abs(strain.raw);
+      const creeping = sinceMove <= 140 && strain.speedPx >= 5;
+      if (creeping && load >= BREAK_MIN_RAW && strain.speedPx < BREAK_FAST_SPEED) {
+        const slowFactor = clamp((BREAK_FAST_SPEED - strain.speedPx) / (BREAK_FAST_SPEED - BREAK_SLOW_SPEED), 0, 1);
+        const loadFactor = clamp((load - BREAK_MIN_RAW) / 0.35 + 0.55, 0.55, 1.35);
+        strain.stress = Math.min(1, strain.stress + dt * BREAK_DRAG_RATE * slowFactor * loadFactor);
+      } else if (!creeping && load >= BREAK_HOLD_MIN_RAW) {
+        strain.stress = Math.min(1, strain.stress + dt * BREAK_HOLD_RATE);
+      } else if (load < BREAK_MIN_RAW * 0.8) {
+        strain.stress = Math.max(0, strain.stress - dt * BREAK_DECAY_RATE);
+      }
+      if (strain.stress >= 0.15 && !strain.preloadRequested) {
+        strain.preloadRequested = true;
+        void loadBreakPhysics();
+      }
+      if (strain.stress >= 1) {
+        if (getBreakPhysics()) {
+          this.#triggerBreak();
+          return;
+        }
+        if (!this.#breakLoading) {
+          this.#breakLoading = true;
+          void loadBreakPhysics().then(() => {
+            this.#breakLoading = false;
+            if (this.#strain?.dragging && this.#strain.stress >= 1) this.#triggerBreak();
+          });
+        }
+      }
+      if (strain.stress > 0.15) {
+        const yieldCap = STRAIN_MAX * (1 + 0.45 * strain.stress * strain.stress);
+        const shudder = Math.sin(now * 0.085) * 0.022 * strain.stress * strain.stress;
+        strain.angle = yieldCap * Math.tanh(strain.raw / (STRAIN_MAX * 2.2)) + shudder;
+        this.#dirty = true;
+      }
+    } else if (strain && !strain.dragging) {
       const s = (now - strain.releaseAt) / 1000;
       if (s >= 0.32 || Math.abs(strain.releaseAngle) < 1e-4) {
         this.#strain = strain = null;
@@ -1396,7 +1601,8 @@ export class GhostCube extends EventTarget {
     if (burst || parted || breath || strain) {
       // All of these are added to wherever the pieces are, staged or not.
       const from = staged;
-      const strainLevel = strain ? clamp(Math.abs(strain.angle) / STRAIN_MAX, 0, 1) : 0;
+      const strainLevel = strain ? clamp(Math.abs(strain.angle) / STRAIN_MAX, 0, 1.45) : 0;
+      const crackBoost = strain?.dragging ? 1 + 0.9 * strain.stress * strain.stress : 1;
       staged = this.puzzle.pieces.map((piece, p): Staged => {
         const w = strain ? strain.weights[p] : 0;
         return {
@@ -1404,7 +1610,7 @@ export class GhostCube extends EventTarget {
           tumble: null,
           opacity: from?.[p].opacity ?? 1,
           turn: strain && w > 0 ? mat3.rotation(AXES[strain.axis], strain.angle * w) : null,
-          nudge: strain && w > 0 ? scale(strain.dirs[p], STRAIN_SHIFT * strainLevel * w) : null,
+          nudge: strain && w > 0 ? scale(strain.dirs[p], STRAIN_SHIFT * strainLevel * crackBoost * w) : null,
         };
       });
       this.#dirty = true;

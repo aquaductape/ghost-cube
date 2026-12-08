@@ -14,6 +14,7 @@ import {
   CornersIcon,
   EdgesIcon,
   RealignIcon,
+  RepairIcon,
   ResetIcon,
   ShuffleIcon,
   UndoIcon,
@@ -63,74 +64,93 @@ export const MainMenu: VoidComponent = () => {
       <div
         class="group actions flex flex-nowrap items-center justify-center gap-[6px] w-[194px]"
         data-engaged={cube.engaged() ? 'true' : undefined}
+        data-broken={cube.broken() ? 'true' : undefined}
       >
-        <button
-          id="shift"
-          type="button"
-          class="icon"
-          aria-label={shiftLabel()}
-          title={`${shiftLabel()} (G)`}
-          data-aligned={String(cube.aligned())}
-          data-highlight={cube.shiftHighlight() ? 'true' : undefined}
-          onClick={() => cube.shift()}
+        <Show
+          when={!cube.broken()}
+          fallback={
+            <button
+              id="repair"
+              type="button"
+              class="icon repair"
+              aria-label="Repair"
+              title="Repair cube"
+              disabled={cube.repairing()}
+              onClick={() => cube.repair()}
+            >
+              <RepairIcon />
+              <span class="btn-text">Repair</span>
+            </button>
+          }
         >
-          <AlignLayersIcon />
-          <span class="btn-text">Align</span>
-        </button>
+          <button
+            id="shift"
+            type="button"
+            class="icon"
+            aria-label={shiftLabel()}
+            title={`${shiftLabel()} (G)`}
+            data-aligned={String(cube.aligned())}
+            data-highlight={cube.shiftHighlight() ? 'true' : undefined}
+            onClick={() => cube.shift()}
+          >
+            <AlignLayersIcon />
+            <span class="btn-text">Align</span>
+          </button>
 
-        <button
-          id="shuffle"
-          type="button"
-          class="icon"
-          aria-label="Shuffle"
-          title="Shuffle"
-          onClick={() => cube.shuffle()}
-        >
-          <ShuffleIcon />
-          <span class="btn-text">Shuffle</span>
-        </button>
+          <button
+            id="shuffle"
+            type="button"
+            class="icon"
+            aria-label="Shuffle"
+            title="Shuffle"
+            onClick={() => cube.shuffle()}
+          >
+            <ShuffleIcon />
+            <span class="btn-text">Shuffle</span>
+          </button>
 
-        <button
-          id="undo"
-          type="button"
-          class="icon secondary"
-          aria-label="Undo"
-          title="Undo (⌘Z or Ctrl+Z)"
-          disabled={!cube.canUndo()}
-          inert={!cube.engaged() || undefined}
-          aria-hidden={ariaBool(!cube.engaged())}
-          onClick={() => cube.undo()}
-        >
-          <UndoIcon />
-        </button>
+          <button
+            id="undo"
+            type="button"
+            class="icon secondary"
+            aria-label="Undo"
+            title="Undo (⌘Z or Ctrl+Z)"
+            disabled={!cube.canUndo()}
+            inert={!cube.engaged() || undefined}
+            aria-hidden={ariaBool(!cube.engaged())}
+            onClick={() => cube.undo()}
+          >
+            <UndoIcon />
+          </button>
 
-        <button
-          id="reset"
-          type="button"
-          class="icon secondary"
-          aria-label="Reset"
-          title="Reset"
-          disabled={cube.solved()}
-          inert={!cube.engaged() || undefined}
-          aria-hidden={ariaBool(!cube.engaged())}
-          onClick={() => cube.reset()}
-        >
-          <ResetIcon />
-        </button>
+          <button
+            id="reset"
+            type="button"
+            class="icon secondary"
+            aria-label="Reset"
+            title="Reset"
+            disabled={cube.solved()}
+            inert={!cube.engaged() || undefined}
+            aria-hidden={ariaBool(!cube.engaged())}
+            onClick={() => cube.reset()}
+          >
+            <ResetIcon />
+          </button>
 
-        <button
-          id="realign"
-          type="button"
-          class="icon secondary"
-          aria-label="Realign view"
-          title="Realign view"
-          disabled={cube.atHome()}
-          inert={!cube.engaged() || undefined}
-          aria-hidden={ariaBool(!cube.engaged())}
-          onClick={() => cube.realign()}
-        >
-          <RealignIcon />
-        </button>
+          <button
+            id="realign"
+            type="button"
+            class="icon secondary"
+            aria-label="Realign view"
+            title="Realign view"
+            disabled={cube.atHome()}
+            inert={!cube.engaged() || undefined}
+            aria-hidden={ariaBool(!cube.engaged())}
+            onClick={() => cube.realign()}
+          >
+            <RealignIcon />
+          </button>
+        </Show>
       </div>
 
       <div class="flex flex-wrap items-center justify-center gap-[8px]" data-choice="theme" role="group" aria-label="Colors">
@@ -191,6 +211,7 @@ export const MainMenu: VoidComponent = () => {
               aria-pressed={ariaBool(cube.activeCubelet() === item.kind)}
               aria-label={item.label}
               title={item.label}
+              disabled={cube.broken()}
               onClick={() => cube.toggleCubelet(item.kind)}
             >
               <item.Icon />

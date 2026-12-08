@@ -16,6 +16,7 @@
   .shadow { pointer-events: none; }
   .shadow .ambient { fill: url(#shadow-fill); opacity: 0.24; }
   .shadow .contact { fill: url(#shadow-fill); opacity: 0.19; }
+  .shadow .piece-shadow { fill: url(#shadow-fill); }
   /* The pulse: a subtle outer-silhouette echo emanating from behind the puzzle
      and dissolving softly into the stage. (The middle of the puzzle is the
      origin of the drawing.) */

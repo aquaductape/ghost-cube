@@ -156,6 +156,7 @@ type Press = { start: Vec2; background?: boolean; tap?: { at: number; xy: Vec2; 
   | { mode: 'orbit' | 'twist' | 'idle' | 'pinched' }
   | { mode: 'zoom'; track: ZoomTrack }
   | { mode: 'pending'; piece: number; point: Vec3 }
+  | { mode: 'brokenGrab'; piece: number; moved: boolean }
 );
 
 // Whether a wheel event looks like a trackpad's (or a mouse that scrolls as
@@ -291,12 +292,23 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
   // tips it over. One finger or the mouse on the background and two fingers
   // on a screen always spin it so, and two fingers on a trackpad do by default.
   const steady = (dx: number, dy: number) => {
+    if (cube.broken) {
+      if (dx) cube.spinTurntable(dx * TURNTABLE_SPEED);
+      if (dy && !cube.repairing) cube.orbit(0, dy * TURNTABLE_SPEED);
+      return;
+    }
     cube.turnAbout(cube.spinUp, latchedSign * dx * TURNTABLE_SPEED);
     cube.orbit(0, dy * TURNTABLE_SPEED);
   };
 
   // Two fingers moved by `dx` and `dy` pixels on a trackpad (`dy` down).
   const orbit = (dx: number, dy: number) => {
+    if (cube.broken) {
+      const speed = settings.orbitMode === 'screen' ? ORBIT_SPEED : TURNTABLE_SPEED;
+      if (dx) cube.spinTurntable(dx * speed);
+      if (dy && !cube.repairing) cube.orbit(0, dy * speed);
+      return;
+    }
     switch (settings.orbitMode) {
       case 'turntable': {
         const axis = cube.spinUp, upsideDown = mat3.apply(cube.view, axis)[1] < 0;
@@ -342,8 +354,8 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
 
     const ax = Math.abs(track.vx);
     const ay = Math.abs(track.vy);
-    const zoomW = axisWeight(ay, ax);
-    const rollW = axisWeight(ax, ay);
+    const zoomW = cube.repairing ? (dy ? 1 : 0) : axisWeight(ay, ax);
+    const rollW = cube.repairing ? 0 : axisWeight(ax, ay);
     track.zooming = zoomW > 0;
     track.rolling = rollW > 0;
     syncZoomCursor(track);
@@ -489,11 +501,19 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         }
         if (multiTouch || wheelButton) lastTap = null;
         const tap = !multiTouch && !wheelButton ? { at: now, xy: [xy[0], xy[1]] as Vec2, touch } : undefined;
+        // Pressed with the wheel, a piece spins the puzzle as the background does.
+        const target = event.target instanceof Element && !wheelButton ? event.target.closest<SVGElement>('[data-p]') : null;
+        if (target && cube.broken && !cube.repairing) {
+          const piece = Number(target.dataset.p);
+          if (cube.beginBrokenGrab(piece, at)) {
+            press = { start: at, mode: 'brokenGrab', piece, moved: false, tap };
+            svg.classList.add('grabbing');
+            return;
+          }
+        }
         press = { start: at, mode: 'orbit', background: true, tap };
         latchTurntable();
         spun('spinstart');
-        // Pressed with the wheel, a piece spins the puzzle as the background does.
-        const target = event.target instanceof Element && !wheelButton ? event.target.closest<SVGElement>('[data-p]') : null;
         if (target && !cube.busy) {
           const piece = Number(target.dataset.p);
           const point = cube.renderer.hitPoint(piece, Number(target.dataset.f), at[0], at[1]);
@@ -506,6 +526,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       if (last) {
         const dist = Math.hypot(...movement);
         if (press.mode === 'twist') cube.endDrag();
+        else if (press.mode === 'brokenGrab') cube.endBrokenGrab();
         if (press.background && press.mode === 'orbit') {
           if (settings.orbitMode === 'reset') cube.resetSpinUp();
           spun('spinend', dist > DRAG_THRESHOLD);
@@ -513,6 +534,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         const now = performance.now();
         const slop = press.tap?.touch ? TAP_SLOP : CLICK_SLOP;
         if (press.tap && !canceled && press.mode !== 'twist' && press.mode !== 'pinched' && press.mode !== 'zoom'
+          && !(press.mode === 'brokenGrab' && press.moved)
           && dist <= slop && now - press.tap.at <= TAP_MAX_MS) {
           lastTap = { at: now, xy: [xy[0], xy[1]], touch: press.tap.touch };
         } else {
@@ -524,12 +546,21 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       if (pinching || press.mode === 'pinched') return;
       if (press.mode === 'zoom') {
         applyZoomRoll(press.track, delta[0], delta[1]);
+      } else if (press.mode === 'brokenGrab') {
+        if (!cube.broken || cube.repairing) {
+          cube.endBrokenGrab();
+          press = { start: press.start, mode: 'idle' };
+        } else if (press.moved || Math.hypot(...movement) > 4) {
+          press.moved = true;
+          cube.moveBrokenGrab(local(xy));
+        }
       } else if (press.mode === 'pending') {
         if (Math.hypot(...movement) > DRAG_THRESHOLD) {
           press = { start: press.start, mode: cube.beginDrag(press.piece, press.point, movement, settings.pickMode) ? 'twist' : 'idle' };
         }
       } else if (press.mode === 'twist') {
-        cube.moveDrag(movement);
+        if (cube.broken) press = { start: press.start, mode: 'idle' };
+        else cube.moveDrag(movement);
       } else if (press.mode === 'orbit') {
         orbit(delta[0], delta[1]);
       }
@@ -549,6 +580,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         if (cube.celebrating || cube.resetting) return undefined;
         if (type !== 'wheel') {
           if (press?.mode === 'twist') cube.endDrag();
+          else if (press?.mode === 'brokenGrab') cube.endBrokenGrab();
           if (press) press = { start: press.start, mode: 'pinched' };
           else spun('spinstart');
           latchTurntable();
@@ -678,6 +710,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
   // Clear transient gesture state if the tab loses focus mid-drag or mid-glide.
   const clearTransient = () => {
     if (press?.mode === 'twist') cube.endDrag();
+    else if (press?.mode === 'brokenGrab') cube.endBrokenGrab();
     if (press?.background && press.mode === 'orbit' && settings.orbitMode === 'reset') cube.resetSpinUp();
     if (press) release();
     if (spinning && settings.orbitMode === 'reset') cube.resetSpinUp();
@@ -702,7 +735,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     const { key } = event;
     if ((event.metaKey || event.ctrlKey) && key.toLowerCase() === 'z') {
       event.preventDefault();
-      if (cube.busy || !cube.puzzle.isSolved()) cube.undo();
+      if (!cube.broken && (cube.busy || !cube.puzzle.isSolved())) cube.undo();
       return;
     }
     if (event.metaKey || event.ctrlKey || event.altKey) return;
@@ -713,15 +746,18 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       return;
     }
     if (cube.celebrating || cube.resetting) return;
+    if (key in ROLLS) {
+      event.preventDefault();
+      cube.roll(...ROLLS[key]);
+      return;
+    }
+    if (cube.broken) return;
     if (/^[rludfbmes]$/i.test(key)) {
       cube.twist(key.toUpperCase() + (event.shiftKey ? "'" : ''));
     } else if (/^[xyz]$/i.test(key)) {
       cube.twist(key.toLowerCase() + (event.shiftKey ? "'" : ''));
     } else if (key.toLowerCase() === 'g') {
       cube.shift();
-    } else if (key in ROLLS) {
-      event.preventDefault();
-      cube.roll(...ROLLS[key]);
     }
   });
 

@@ -32,10 +32,10 @@ export { hexToOklch, isDarkHex, oklchCss, parseHex };
 export type { Oklch };
 
 const SVG = 'http://www.w3.org/2000/svg';
-const CAMERA = 13;                          // eye distance from the centre, in cubies
+export const CAMERA = 13;                   // eye distance from the centre, in cubies
 const EYE: Vec3 = [0, 0, CAMERA];
 const LIGHT = normalize([-0.45, 0.8, 0.55]);
-const FLOOR_Y = -2.85;                      // horizontal shadow plane under the puzzle, in cubies
+export const FLOOR_Y = -2.85;               // horizontal shadow plane under the puzzle, in cubies
 const SHADOW_SLANT_X = (-LIGHT[0] / LIGHT[1]) * 0.05;
 const SHADOW_SLANT_Z = (-LIGHT[2] / LIGHT[1]) * 0.05;
 const NONE: Vec3 = [0, 0, 0];
@@ -564,6 +564,12 @@ export interface Staged {
   opacity: number;
   turn?: Mat3 | null;
   nudge?: Vec3 | null;
+  // Optional explicit view-space override (used by lazy-loaded break physics
+  // so held pieces ride the broken platform and fallen pieces tumble freely
+  // in view space, decoupled from cube.view).
+  world?: Mat3 | null;
+  shift?: Vec3 | null;
+  noninteractive?: boolean;
 }
 
 // What to draw: the view, the axis whose layers are (or may be) turned, how
@@ -581,6 +587,11 @@ export interface Scene {
   staged?: readonly Staged[];
   offset?: Vec3;
   shadow?: number;
+  // Optional pitched studio floor plane (used by lazy-loaded break physics so
+  // landed cubies cast flush h = 0 shadows without importing break-physics.ts).
+  // `morph` (0..1) blends smoothly between the unified circular cube shadow and
+  // 26 independent per-cubie floor shadows during break and repair.
+  floor?: { pitch: number; y: number; morph?: number };
 }
 
 type Projector = (v: Vec3) => Vec2;
@@ -1020,6 +1031,10 @@ export class Renderer {
   readonly #shadow = el('g', { class: 'shadow' });
   readonly #ambient = el('ellipse', { class: 'ambient' });
   readonly #contact = el('ellipse', { class: 'contact' });
+  #pieceShadowsGroup: SVGGElement | null = null;
+  #pieceShadows: SVGEllipseElement[] | null = null;
+  #pieceShadowsShown = false;
+  #ambientOpacity = '';
   readonly #gradients = el('defs');
   readonly #root = el('g', { class: 'pieces' });
   readonly #nodes: PieceNode[];
@@ -1055,6 +1070,7 @@ export class Renderer {
   readonly #middles: Vec3[];
   // How solid each piece and the shadow were drawn last, so as to write only what changes.
   readonly #solid: number[];
+  readonly #noninteractive: boolean[];
   // Where each piece was when it was last drawn, and the finish, size and
   // marks it was drawn with. A piece that has not moved since is not drawn
   // again: while a layer turns, that is every piece outside it.
@@ -1121,6 +1137,7 @@ export class Renderer {
       ...this.#corners.flatMap((cs) => cs.map((v) => Math.hypot(v[0], v[1], v[2]))),
     );
     this.#solid = puzzle.pieces.map(() => 1);
+    this.#noninteractive = puzzle.pieces.map(() => false);
     this.#drawn = puzzle.pieces.map(() => null);
     this.#covered = new Covered(puzzle);
     this.#left = new Int32Array(puzzle.pieces.length);
@@ -2284,6 +2301,8 @@ export class Renderer {
   }
 
   get viewHeight(): number { return this.#viewH; }
+  get middles(): readonly Vec3[] { return this.#middles; }
+  get corners(): readonly (readonly Vec3[])[] { return this.#corners; }
 
   resize(): void {
     const { width, height } = this.#svg.getBoundingClientRect();
@@ -2341,7 +2360,7 @@ export class Renderer {
     return [p[0] * s, -p[1] * s];
   }
 
-  render({ view, axis, angles, explode, staged = undefined, offset = undefined, shadow = 1 }: Scene): void {
+  render({ view, axis, angles, explode, staged = undefined, offset = undefined, shadow = 1, floor = undefined }: Scene): void {
     const pieces = this.#puzzle.pieces;
     const toView = mat3.mul(view, this.#puzzle.frame);
     const layerRot = angles.map((a) => mat3.rotation(AXES[axis], a));
@@ -2351,14 +2370,28 @@ export class Renderer {
     // Staged pieces are each spread their own distance; order them as for the average of it.
     const apart = staged ? staged.reduce((sum, part) => sum + part.spread, 0) / staged.length : explode;
     const eye = mat3.apply(mat3.transpose(toView), EYE);
-    this.#reorder(this.#paintOrder(axis, layerRot, eye, apart));
+    const freeform = !!staged?.some((part) => part.world && part.shift);
+    if (freeform) {
+      this.#reorder(this.#freeformPaintOrder(pieces));
+    } else {
+      this.#reorder(this.#paintOrder(axis, layerRot, eye, apart));
+    }
 
     // Project visible piece corners onto a horizontal floor plane so two clean
     // radial-gradient ellipses (wide ambient + proximity-weighted contact core)
     // track the puzzle's true footprint, tilt, and lowest mass with zero blur cost.
     const floorY = FLOOR_Y - apart * 0.7;
+    const floorCos = floor ? Math.cos(floor.pitch) : 1;
+    const floorSin = floor ? Math.sin(floor.pitch) : 0;
+    const lightFloorY = floor ? (LIGHT[1] * floorCos + LIGHT[2] * floorSin) : LIGHT[1];
+    const lightFloorZ = floor ? (-LIGHT[1] * floorSin + LIGHT[2] * floorCos) : LIGHT[2];
+    const floorSlantX = (-LIGHT[0] / (lightFloorY || 1)) * 0.05;
+    const floorSlantZ = (-lightFloorZ / (lightFloorY || 1)) * 0.05;
     const cx = offset?.[0] ?? 0, cz = offset?.[2] ?? 0;
     const shadowSamples: { x: number; y: number; h: number; w: number }[] = [];
+    const shadowMorph = floor ? clamp(floor.morph ?? 0, 0, 1) : 0;
+    const perPieceSamples: ({ pts: { x: number; y: number }[]; minH: number; solid: number } | null)[] | null =
+      shadowMorph > 1e-3 ? new Array(pieces.length).fill(null) : null;
     let solidSum = 0;
     let minH = Infinity;
 
@@ -2380,20 +2413,55 @@ export class Renderer {
       // it comes so near the eye that it would be drawn inside out.
       const near = add(mat3.apply(world, this.#middles[p]), shift)[2] > CAMERA - 3;
       const solid = near ? 0 : staged?.[p]?.opacity ?? 1;
+      const noninteractive = Boolean(staged?.[p]?.noninteractive);
+      if (noninteractive !== this.#noninteractive[p]) {
+        this.#noninteractive[p] = noninteractive;
+        this.#nodes[p].group.style.pointerEvents = noninteractive ? 'none' : '';
+      }
       if (solid !== this.#solid[p]) {
         this.#solid[p] = solid;
         this.#nodes[p].group.style.opacity = solid === 1 ? '' : solid.toFixed(3);
+        this.#nodes[p].group.style.display = solid === 0 ? 'none' : '';
+      }
+      if (solid === 0) {
+        this.#drawn[p] = null;
+        return;
       }
       if (solid > 0 && shadow > 1e-3) {
         solidSum += solid;
+        const pPts = floor && perPieceSamples ? [] as { x: number; y: number }[] : null;
+        const fy = floor ? floor.y : floorY;
+        let pMinH = Infinity;
         for (const v of this.#corners[p]) {
           const q = add(mat3.apply(world, v), shift);
+          // 1. Unified shadow always projects onto the default horizontal floor
+          //    (`FLOOR_Y - apart * 0.7`, pitch = 0) so fading out on break and
+          //    fading back in on repair has zero jump-cut when `floor` detaches.
           const h = Math.max(0, q[1] - floorY);
           if (h < minH) minH = h;
           const sx = cx + (q[0] + SHADOW_SLANT_X * h - cx) * solid;
           const sz = Math.min(cz + (q[2] + SHADOW_SLANT_Z * h - cz) * solid, CAMERA - 3);
           const [px, py] = this.project([sx, floorY, sz]);
           shadowSamples.push({ x: px, y: py, h, w: solid });
+
+          // 2. Per-cubie shadows project onto the pitched studio floor so landed
+          //    cubies cast flush h = 0 shadows right under their resting faces,
+          //    then glide smoothly into the unified default shadow as `morph → 0`.
+          if (pPts) {
+            const qsy = q[1] * floorCos + q[2] * floorSin;
+            const qsz = -q[1] * floorSin + q[2] * floorCos;
+            const ph = Math.max(0, qsy - fy);
+            if (ph < pMinH) pMinH = ph;
+            const fsx = q[0] + floorSlantX * ph;
+            const fsz = qsz + floorSlantZ * ph;
+            const vy = fy * floorCos - fsz * floorSin;
+            const vz = Math.min(fy * floorSin + fsz * floorCos, CAMERA - 3);
+            const [ppx, ppy] = this.project([fsx, vy, vz]);
+            pPts.push({ x: ppx, y: ppy });
+          }
+        }
+        if (perPieceSamples && pPts && pPts.length >= 3) {
+          perPieceSamples[p] = { pts: pPts, minH: pMinH, solid };
         }
       }
       // Nothing to draw if it is where it was, with the same faces out of sight.
@@ -2439,8 +2507,22 @@ export class Renderer {
     const visible = shade > 1e-3 && shadowSamples.length >= 3;
     show(this.#shadow, visible);
     if (visible) {
-      this.#updateShadow(shadowSamples, minH, apart, shade);
+      this.#updateShadow(shadowSamples, minH, apart, shade, shadowMorph, perPieceSamples);
     }
+  }
+
+  #ensurePieceShadows(): SVGEllipseElement[] {
+    if (this.#pieceShadows) return this.#pieceShadows;
+    const group = el('g', { class: 'piece-shadows' });
+    const list = this.#puzzle.pieces.map(() => {
+      const node = el('ellipse', { class: 'piece-shadow' });
+      group.append(node);
+      return node;
+    });
+    this.#shadow.append(group);
+    this.#pieceShadowsGroup = group;
+    this.#pieceShadows = list;
+    return list;
   }
 
   #updateShadow(
@@ -2448,6 +2530,8 @@ export class Renderer {
     minH: number,
     apart: number,
     shade: number,
+    morph: number,
+    perPiece: readonly ({ pts: readonly { x: number; y: number }[]; minH: number; solid: number } | null)[] | null,
   ): void {
     // 1. Ambient ellipse: oriented along the footprint's principal axes, sized
     //    to the true projected span so it stretches, shifts, and tilts cleanly.
@@ -2502,22 +2586,103 @@ export class Renderer {
     const ary = Math.max(unit * 0.2, (maxV - minV) * 0.58);
     const deg = (angle / DEG).toFixed(2);
 
-    this.#ambient.setAttribute('transform', `translate(${acx.toFixed(1)} ${acy.toFixed(1)}) rotate(${deg})`);
-    this.#ambient.setAttribute('rx', arx.toFixed(1));
-    this.#ambient.setAttribute('ry', ary.toFixed(1));
+    const unifiedWeight = 1 - morph;
+    const showUnified = unifiedWeight > 1e-3;
+    show(this.#ambient, showUnified);
+    show(this.#contact, showUnified);
+    if (showUnified) {
+      this.#ambient.setAttribute('transform', `translate(${acx.toFixed(1)} ${acy.toFixed(1)}) rotate(${deg})`);
+      this.#ambient.setAttribute('rx', arx.toFixed(1));
+      this.#ambient.setAttribute('ry', ary.toFixed(1));
+      const nextAmbientOp = morph <= 1e-3 ? '' : (0.24 * unifiedWeight).toFixed(3);
+      if (nextAmbientOp !== this.#ambientOpacity) {
+        this.#ambientOpacity = nextAmbientOp;
+        this.#ambient.style.opacity = nextAmbientOp;
+      }
 
-    const nrx = clamp(Math.sqrt(nVarU / nwSum) * 2.2, unit * 0.9, arx * 0.85);
-    const nry = clamp(Math.sqrt(nVarV / nwSum) * 2.0, unit * 0.24, ary * 0.82);
-    this.#contact.setAttribute('transform', `translate(${nx.toFixed(1)} ${ny.toFixed(1)}) rotate(${deg})`);
-    this.#contact.setAttribute('rx', nrx.toFixed(1));
-    this.#contact.setAttribute('ry', nry.toFixed(1));
+      const nrx = clamp(Math.sqrt(nVarU / nwSum) * 2.2, unit * 0.9, arx * 0.85);
+      const nry = clamp(Math.sqrt(nVarV / nwSum) * 2.0, unit * 0.24, ary * 0.82);
+      this.#contact.setAttribute('transform', `translate(${nx.toFixed(1)} ${ny.toFixed(1)}) rotate(${deg})`);
+      this.#contact.setAttribute('rx', nrx.toFixed(1));
+      this.#contact.setAttribute('ry', nry.toFixed(1));
 
-    // Closer mass deepens the contact core subtly; exploding softens it away.
-    const nearFactor = clamp(Math.exp(-0.45 * minH) / (1 + apart * 1.4), 0, 1);
-    if (Math.abs(nearFactor - this.#contactShade) > 1e-3) {
-      this.#contactShade = nearFactor;
-      this.#contact.style.opacity = (0.22 * nearFactor).toFixed(3);
+      // Closer mass deepens the contact core subtly; exploding softens it away.
+      const nearFactor = clamp(Math.exp(-0.45 * minH) / (1 + apart * 1.4), 0, 1) * unifiedWeight;
+      if (Math.abs(nearFactor - this.#contactShade) > 1e-3) {
+        this.#contactShade = nearFactor;
+        this.#contact.style.opacity = (0.22 * nearFactor).toFixed(3);
+      }
     }
+
+    // 3. Independent per-cubie shadows during break/repair: smoothly morph out
+    //    of the unified circular cube shadow and back into it as pieces reassemble.
+    const showPerPiece = morph > 1e-3 && perPiece !== null;
+    if (showPerPiece) {
+      const nodes = this.#ensurePieceShadows();
+      if (!this.#pieceShadowsShown && this.#pieceShadowsGroup) {
+        this.#pieceShadowsShown = true;
+        show(this.#pieceShadowsGroup, true);
+      }
+      const posBlend = 1 - (1 - morph) ** 3;
+      const seedRx = arx * 0.52;
+      const seedRy = ary * 0.52;
+      for (let p = 0; p < nodes.length; p++) {
+        const node = nodes[p];
+        const data = perPiece[p];
+        if (!data) {
+          show(node, false);
+          continue;
+        }
+        show(node, true);
+        const pts = data.pts;
+        const count = pts.length;
+        let pmx = 0, pmy = 0;
+        for (let i = 0; i < count; i++) { pmx += pts[i].x; pmy += pts[i].y; }
+        pmx /= count; pmy /= count;
+        let pcxx = 0, pcyy = 0, pcxy = 0;
+        for (let i = 0; i < count; i++) {
+          const dx = pts[i].x - pmx, dy = pts[i].y - pmy;
+          pcxx += dx * dx; pcyy += dy * dy; pcxy += dx * dy;
+        }
+        const pAng = 0.5 * Math.atan2(2 * pcxy, pcxx - pcyy);
+        const pCos = Math.cos(pAng), pSin = Math.sin(pAng);
+        let pMinU = Infinity, pMaxU = -Infinity, pMinV = Infinity, pMaxV = -Infinity;
+        for (let i = 0; i < count; i++) {
+          const dx = pts[i].x - pmx, dy = pts[i].y - pmy;
+          const u = dx * pCos + dy * pSin;
+          const v = -dx * pSin + dy * pCos;
+          if (u < pMinU) pMinU = u;
+          if (u > pMaxU) pMaxU = u;
+          if (v < pMinV) pMinV = v;
+          if (v > pMaxV) pMaxV = v;
+        }
+        const pMidU = (pMinU + pMaxU) * 0.5;
+        const pMidV = (pMinV + pMaxV) * 0.5;
+        const pcx = pmx + pMidU * pCos - pMidV * pSin;
+        const pcy = pmy + pMidU * pSin + pMidV * pCos;
+        // Closer to the floor = tighter, darker contact shadow; higher = softer penumbra.
+        const h = data.minH;
+        const penumbra = 1 + 0.16 * Math.min(h, 3.5);
+        const prx = Math.max(unit * 0.24, (pMaxU - pMinU) * 0.62) * penumbra;
+        const pry = Math.max(unit * 0.14, (pMaxV - pMinV) * 0.58) * penumbra;
+
+        const cx = acx + (pcx - acx) * posBlend;
+        const cy = acy + (pcy - acy) * posBlend;
+        const rx = seedRx + (prx - seedRx) * posBlend;
+        const ry = seedRy + (pry - seedRy) * posBlend;
+        const pDeg = (pAng / DEG).toFixed(1);
+        const pOp = (0.045 + 0.235 * Math.exp(-0.78 * h)) * morph * data.solid;
+
+        node.setAttribute('transform', `translate(${cx.toFixed(1)} ${cy.toFixed(1)}) rotate(${pDeg})`);
+        node.setAttribute('rx', rx.toFixed(1));
+        node.setAttribute('ry', ry.toFixed(1));
+        node.style.opacity = pOp.toFixed(3);
+      }
+    } else if (this.#pieceShadowsShown && this.#pieceShadowsGroup) {
+      this.#pieceShadowsShown = false;
+      show(this.#pieceShadowsGroup, false);
+    }
+
     if (Math.abs(shade - this.#shade) > 1e-3) {
       this.#shade = shade;
       this.#shadow.style.opacity = shade >= 0.999 ? '' : shade.toFixed(3);
@@ -3614,8 +3779,11 @@ export class Renderer {
   // Rotation and translation taking a piece's own coordinates to view space.
   #placement(piece: Piece, p: number): { world: Mat3; shift: Vec3 } {
     const { toView, layerView, axis, explode, staged, offset } = this.#last;
-    const layer = layerView[piece.pos[axis] + 1];
     const part = staged?.[p];
+    if (part?.world && part.shift) {
+      return { world: part.world, shift: offset ? add(part.shift, offset) : part.shift };
+    }
+    const layer = layerView[piece.pos[axis] + 1];
     const spread = part ? part.spread : explode;
     let world = mat3.mul(layer, piece.rot);
     let shift = spread ? mat3.apply(layer, scale(piece.pos, spread)) : NONE;
@@ -3636,6 +3804,219 @@ export class Renderer {
       shift = add(shift, mat3.apply(toView, part.nudge));
     }
     return { world, shift: offset ? add(shift, offset) : shift };
+  }
+
+  // Exact back-to-front painter's order for arbitrary free-flying/resting convex
+  // pieces (broken cube / repair). Uses 2D AABB overlap filtering, exact convex
+  // separating-plane tests across face planes, a ray-polyhedron tiebreaker for
+  // skew-edge crossings, and Kahn's topological sort — eliminating SVG z-clipping
+  // between stacked or neighboring wedges of uneven size.
+  #freeformPaintOrder(pieces: readonly Piece[]): number[] {
+    const n = pieces.length;
+    const focal = this.focal || 1;
+    const verts: Vec3[][] = new Array(n);
+    const planes: { nx: number; ny: number; nz: number; d: number; eyeSide: number }[][] = new Array(n);
+    const minX = new Float64Array(n);
+    const maxX = new Float64Array(n);
+    const minY = new Float64Array(n);
+    const maxY = new Float64Array(n);
+    const d2 = new Float64Array(n);
+
+    for (let p = 0; p < n; p++) {
+      const piece = pieces[p];
+      const { world, shift } = this.#placement(piece, p);
+      const m0 = world[0], m1 = world[1], m2 = world[2];
+      const m3 = world[3], m4 = world[4], m5 = world[5];
+      const m6 = world[6], m7 = world[7], m8 = world[8];
+      const sx = shift[0], sy = shift[1], sz = shift[2];
+
+      const mid = this.#middles[p];
+      const cx = m0 * mid[0] + m1 * mid[1] + m2 * mid[2] + sx;
+      const cy = m3 * mid[0] + m4 * mid[1] + m5 * mid[2] + sy;
+      const cz = m6 * mid[0] + m7 * mid[1] + m8 * mid[2] + sz;
+      const dz = cz - CAMERA;
+      d2[p] = cx * cx + cy * cy + dz * dz;
+
+      const corners = this.#corners[p];
+      const pv: Vec3[] = new Array(corners.length);
+      let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+      for (let i = 0; i < corners.length; i++) {
+        const v = corners[i];
+        const vx = m0 * v[0] + m1 * v[1] + m2 * v[2] + sx;
+        const vy = m3 * v[0] + m4 * v[1] + m5 * v[2] + sy;
+        const vz = m6 * v[0] + m7 * v[1] + m8 * v[2] + sz;
+        pv[i] = [vx, vy, vz];
+        const s = focal / Math.max(0.5, CAMERA - vz);
+        const px = vx * s;
+        const py = -vy * s;
+        if (px < x0) x0 = px;
+        if (px > x1) x1 = px;
+        if (py < y0) y0 = py;
+        if (py > y1) y1 = py;
+      }
+      verts[p] = pv;
+      // Pad 2D AABB slightly for raised plastic plates & stickers.
+      minX[p] = x0 - 3;
+      maxX[p] = x1 + 3;
+      minY[p] = y0 - 3;
+      maxY[p] = y1 + 3;
+
+      const pPlanes: { nx: number; ny: number; nz: number; d: number; eyeSide: number }[] = new Array(piece.faces.length);
+      for (let f = 0; f < piece.faces.length; f++) {
+        const face = piece.faces[f];
+        const fn = face.normal;
+        const nx = m0 * fn[0] + m1 * fn[1] + m2 * fn[2];
+        const ny = m3 * fn[0] + m4 * fn[1] + m5 * fn[2];
+        const nz = m6 * fn[0] + m7 * fn[1] + m8 * fn[2];
+        const fv = face.verts[0];
+        const px = m0 * fv[0] + m1 * fv[1] + m2 * fv[2] + sx;
+        const py = m3 * fv[0] + m4 * fv[1] + m5 * fv[2] + sy;
+        const pz = m6 * fv[0] + m7 * fv[1] + m8 * fv[2] + sz;
+        const d = nx * px + ny * py + nz * pz;
+        pPlanes[f] = { nx, ny, nz, d, eyeSide: nz * CAMERA - d };
+      }
+      planes[p] = pPlanes;
+    }
+
+    const rayDepth = (p: number, rx: number, ry: number): number => {
+      let tEnter = 0;
+      let tExit = Infinity;
+      const pp = planes[p];
+      for (let f = 0; f < pp.length; f++) {
+        const pl = pp[f];
+        const den = pl.nx * rx + pl.ny * ry - pl.nz; // ray = [rx, ry, -1]
+        if (Math.abs(den) < 1e-8) {
+          if (pl.eyeSide > 1e-4) return Infinity;
+        } else {
+          const t = -pl.eyeSide / den;
+          if (den < 0) {
+            if (t > tEnter) tEnter = t;
+          } else {
+            if (t < tExit) tExit = t;
+          }
+          if (tEnter > tExit + 1e-4) return Infinity;
+        }
+      }
+      return tExit > 0 ? tEnter : Infinity;
+    };
+
+    // Adjacency bitmasks: bit `v` in `after[u]` means `u` is behind `v` (draw `u` first).
+    const after = new Int32Array(n);
+    const inDeg = new Int32Array(n);
+    const addEdge = (behind: number, front: number) => {
+      const bit = 1 << front;
+      if ((after[behind] & bit) === 0) {
+        after[behind] |= bit;
+        inDeg[front]++;
+      }
+    };
+
+    for (let a = 0; a < n; a++) {
+      const va = verts[a], pa = planes[a];
+      for (let b = a + 1; b < n; b++) {
+        if (maxX[a] < minX[b] || maxX[b] < minX[a] || maxY[a] < minY[b] || maxY[b] < minY[a]) continue;
+
+        const vb = verts[b], pb = planes[b];
+        let bestMargin = -Infinity;
+        let aBehindB = false;
+
+        // Test all face planes of A against vertices of B.
+        for (let f = 0; f < pa.length; f++) {
+          const pl = pa[f];
+          if (Math.abs(pl.eyeSide) < 1e-3) continue;
+          let margin = Infinity;
+          for (let i = 0; i < vb.length; i++) {
+            const v = vb[i];
+            const dist = pl.nx * v[0] + pl.ny * v[1] + pl.nz * v[2] - pl.d;
+            if (dist < margin) margin = dist;
+          }
+          if (margin > bestMargin) {
+            bestMargin = margin;
+            aBehindB = pl.eyeSide > 0;
+          }
+        }
+
+        // Test all face planes of B against vertices of A.
+        for (let f = 0; f < pb.length; f++) {
+          const pl = pb[f];
+          if (Math.abs(pl.eyeSide) < 1e-3) continue;
+          let margin = Infinity;
+          for (let i = 0; i < va.length; i++) {
+            const v = va[i];
+            const dist = pl.nx * v[0] + pl.ny * v[1] + pl.nz * v[2] - pl.d;
+            if (dist < margin) margin = dist;
+          }
+          if (margin > bestMargin) {
+            bestMargin = margin;
+            aBehindB = pl.eyeSide < 0;
+          }
+        }
+
+        if (bestMargin >= -0.025) {
+          addEdge(aBehindB ? a : b, aBehindB ? b : a);
+          continue;
+        }
+
+        // Rare skew-edge visual crossing: sample rays through the 2D overlap box
+        // to compare exact polyhedron front depths at shared screen pixels.
+        const ox0 = Math.max(minX[a], minX[b]);
+        const ox1 = Math.min(maxX[a], maxX[b]);
+        const oy0 = Math.max(minY[a], minY[b]);
+        const oy1 = Math.min(maxY[a], maxY[b]);
+        const mx = (ox0 + ox1) * 0.5;
+        const my = (oy0 + oy1) * 0.5;
+        const dx = (ox1 - ox0) * 0.25;
+        const dy = (oy1 - oy0) * 0.25;
+        let resolved = false;
+        const probes = [
+          [mx, my],
+          [mx - dx, my],
+          [mx + dx, my],
+          [mx, my - dy],
+          [mx, my + dy],
+        ];
+        for (let k = 0; k < probes.length; k++) {
+          const rx = probes[k][0] / focal;
+          const ry = -probes[k][1] / focal;
+          const ta = rayDepth(a, rx, ry);
+          const tb = rayDepth(b, rx, ry);
+          if (ta < Infinity && tb < Infinity && Math.abs(ta - tb) > 1e-4) {
+            addEdge(ta > tb ? a : b, ta > tb ? b : a);
+            resolved = true;
+            break;
+          }
+        }
+        if (!resolved) {
+          addEdge(d2[a] >= d2[b] ? a : b, d2[a] >= d2[b] ? b : a);
+        }
+      }
+    }
+
+    // Kahn's topological sort: farthest ready piece first; break any rare cycle by
+    // lowest remaining in-degree then farthest centroid.
+    const placed = new Uint8Array(n);
+    const order: number[] = new Array(n);
+    for (let k = 0; k < n; k++) {
+      let pick = -1;
+      let bestDeg = Infinity;
+      let bestD2 = -1;
+      for (let i = 0; i < n; i++) {
+        if (placed[i]) continue;
+        const deg = inDeg[i];
+        if (deg < bestDeg || (deg === bestDeg && d2[i] > bestD2)) {
+          bestDeg = deg;
+          bestD2 = d2[i];
+          pick = i;
+        }
+      }
+      placed[pick] = 1;
+      order[k] = pick;
+      let mask = after[pick];
+      for (let v = 0; mask; v++, mask >>>= 1) {
+        if (mask & 1) inDeg[v]--;
+      }
+    }
+    return order;
   }
 
   // Back-to-front list of piece indices for an eye at `eye` (grid coordinates).

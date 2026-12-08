@@ -60,6 +60,16 @@ export const RealignIcon: VoidComponent<IconProps> = (props) => (
   </svg>
 );
 
+const DOUBLE_WRENCH_PATH =
+  'M8.3 10.2H15.7C16.4 8.2 18.2 7.5 20.1 8L22.4 9.3V10.5H19.1L18.2 12L19.1 13.5H22.4V14.7L20.1 16C18.2 16.5 16.4 15.8 15.7 13.8H8.3C7.6 15.8 5.8 16.5 3.9 16L1.6 14.7V13.5H4.9L5.8 12L4.9 10.5H1.6V9.3L3.9 8C5.8 7.5 7.6 8.2 8.3 10.2Z';
+
+export const RepairIcon: VoidComponent<IconProps> = (props) => (
+  <svg class={props.class ?? 'w-[18px] h-[18px] flex-none'} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+    <path d={DOUBLE_WRENCH_PATH} transform="rotate(45 12 12)" />
+    <path d={DOUBLE_WRENCH_PATH} transform="rotate(-45 12 12)" />
+  </svg>
+);
+
 export const CentersIcon: VoidComponent<IconProps> = (props) => (
   <svg class={props.class ?? 'w-[17px] h-[17px]'} viewBox="0 0 18 18" fill="currentColor" aria-hidden="true">
     <rect class="opacity-[0.24]" x="1.5" y="1.5" width="4.2" height="4.2" rx="1" />
