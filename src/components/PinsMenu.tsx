@@ -26,6 +26,8 @@ const LOUPE_SIZE = 34;
 const LOUPE_GAP = 10;
 const LOUPE_PITCH = LOUPE_SIZE + LOUPE_GAP;       // 44px
 const LOUPE_TRACK_W = LOUPE_SIZE * 3 + LOUPE_GAP * 2; // 122px
+const LOUPE_MARGIN = 8;
+const LOUPE_EST_HALF_W = 108;
 const TOUCH_GHOST_LIFT = 40;
 
 interface DragState {
@@ -39,6 +41,8 @@ interface DragState {
   dropTarget: number | null;
   // Continuous normalized progress (0..2) along the 3-slot track for live slot glide.
   trackProgress: number;
+  // Viewport center X (px) anchored to `.pin-mirror` and clamped inside viewport margins.
+  loupeX: number;
   // Bottom offset (px from viewport bottom) to float the touch loupe cleanly above <nav>.
   loupeBottom: number;
 }
@@ -46,7 +50,9 @@ interface DragState {
 export const PinsMenu: VoidComponent = () => {
   const { engine, theme } = useContext(AppContext);
   let mainRowEl: HTMLDivElement | undefined;
+  let mirrorEl: HTMLDivElement | undefined;
   let slotsEl: HTMLDivElement | undefined;
+  let loupeEl: HTMLDivElement | undefined;
   let loupeSlotsEl: HTMLDivElement | undefined;
   let hintEl: HTMLSpanElement | undefined;
 
@@ -175,6 +181,17 @@ export const PinsMenu: VoidComponent = () => {
     return Math.max(84, Math.round(window.innerHeight - r.top + 18));
   };
 
+  const computeLoupeX = (): number => {
+    const halfW = loupeEl && loupeEl.offsetWidth > 0 ? loupeEl.offsetWidth / 2 : LOUPE_EST_HALF_W;
+    const rect = mirrorEl?.getBoundingClientRect();
+    const rawCenter = rect && rect.width > 0
+      ? rect.left + rect.width / 2
+      : window.innerWidth / 2;
+    const minX = halfW + LOUPE_MARGIN;
+    const maxX = Math.max(minX, window.innerWidth - halfW - LOUPE_MARGIN);
+    return Math.round(clamp(rawCenter, minX, maxX));
+  };
+
   const startPinDrag = (
     event: PointerEvent,
     source: { kind: 'slot'; index: number; id: string } | { kind: 'shelf'; id: string },
@@ -197,6 +214,7 @@ export const PinsMenu: VoidComponent = () => {
     let scrollingShelf = false;
     let currentSlotIndex = source.kind === 'slot' ? source.index : -1;
     let dropTargetIndex: number | null = null;
+    let loupeX = window.innerWidth / 2;
     let loupeBottom = 116;
 
     const onMove = (e: PointerEvent): void => {
@@ -225,10 +243,12 @@ export const PinsMenu: VoidComponent = () => {
           }
         }
         dragging = true;
+        loupeX = computeLoupeX();
         loupeBottom = computeLoupeBottom();
         clearSelection();
       }
       e.preventDefault();
+      if (isTouch) loupeX = computeLoupeX();
 
       let trackProgress = currentSlotIndex >= 0 ? currentSlotIndex : 0;
 
@@ -261,6 +281,7 @@ export const PinsMenu: VoidComponent = () => {
         sourceId: source.id,
         dropTarget: source.kind === 'shelf' ? dropTargetIndex : null,
         trackProgress,
+        loupeX,
         loupeBottom,
       });
     };
@@ -371,6 +392,7 @@ export const PinsMenu: VoidComponent = () => {
         </button>
 
         <div
+          ref={(el) => { mirrorEl = el; }}
           class={[
             'pin-mirror inline-flex items-center gap-[8px] py-[5px] pr-[10px] pl-[12px] max-sm:px-[10px] border rounded-full bg-well transition-[border-color,box-shadow] duration-150',
             drag()
@@ -516,7 +538,7 @@ export const PinsMenu: VoidComponent = () => {
           role="group"
           ariaLabel="Available swatches to pin"
           class="gap-[8px] px-[4px] py-[5px]"
-          watchKey={theme.savedColors().length}
+          watchKey={theme.savedColors().map((item) => item.code).join(',')}
         >
           <For each={BUILTIN_THEMES}>
             {(name) => renderShelfSwatch(name, name)}
@@ -535,9 +557,10 @@ export const PinsMenu: VoidComponent = () => {
         {(d) => (
           <Portal mount={document.body}>
             <div
+              ref={(el) => { loupeEl = el; }}
               aria-hidden="true"
-              class="pin-loupe fixed left-1/2 -translate-x-1/2 z-[900] flex flex-col items-center gap-[6px] px-[14px] pt-[9px] pb-[10px] rounded-[16px] border border-line-strong bg-raised/95 backdrop-blur-[16px] shadow-[0_16px_40px_rgb(0_0_0/0.42),0_2px_10px_rgb(0_0_0/0.18)] pointer-events-none select-none"
-              style={{ bottom: `${d().loupeBottom}px` }}
+              class="pin-loupe fixed -translate-x-1/2 z-[900] flex flex-col items-center gap-[6px] px-[14px] pt-[9px] pb-[10px] rounded-[16px] border border-line-strong bg-raised/95 backdrop-blur-[16px] shadow-[0_16px_40px_rgb(0_0_0/0.42),0_2px_10px_rgb(0_0_0/0.18)] pointer-events-none select-none"
+              style={{ left: `${d().loupeX}px`, bottom: `${d().loupeBottom}px` }}
             >
               <div class="flex items-center gap-[10px]">
                 <span class="text-[0.72rem] font-semibold tracking-[0.02em] text-muted">

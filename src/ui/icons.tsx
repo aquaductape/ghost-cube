@@ -174,3 +174,20 @@ export const SettingsIcon: VoidComponent<IconProps> = (props) => (
     <circle cx="12" cy="12" r="3" />
   </svg>
 );
+
+export const MoreVertIcon: VoidComponent<IconProps> = (props) => (
+  <svg class={props.class ?? 'w-[13px] h-[13px]'} viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+    <circle cx="8" cy="3.2" r="1.35" />
+    <circle cx="8" cy="8" r="1.35" />
+    <circle cx="8" cy="12.8" r="1.35" />
+  </svg>
+);
+
+export const TrashIcon: VoidComponent<IconProps> = (props) => (
+  <svg class={props.class ?? 'w-[14px] h-[14px]'} viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M3.5 5.5h13" />
+    <path d="M7.5 5.5V4a1.2 1.2 0 0 1 1.2-1.2h2.6A1.2 1.2 0 0 1 12.5 4v1.5" />
+    <path d="M5.2 5.5l.8 10.1a1.6 1.6 0 0 0 1.6 1.5h4.8a1.6 1.6 0 0 0 1.6-1.5l.8-10.1" />
+    <path d="M8.3 9v4.8M11.7 9v4.8" />
+  </svg>
+);

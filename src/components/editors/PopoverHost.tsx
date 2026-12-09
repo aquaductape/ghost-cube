@@ -8,7 +8,8 @@ import { hexAlpha, stripHexAlpha, withHexAlpha } from '../../color';
 import { autoLogoColorForCustom } from '../../renderer';
 import { AppContext } from '../../state/app-context';
 import { isMobileViewport, mobileTooltipPlacement } from '../../state/picker-prefs';
-import type { ColorPopoverRequest, PickerTarget } from '../../state/theme-store';
+import type { ColorPopoverRequest, PickerTarget, SavedMenuPopoverRequest } from '../../state/theme-store';
+import { TrashIcon } from '../../ui/icons';
 import { Popover } from '../../ui/Popover';
 import { LazyColorPickerBody, LazyFaceAlignPopover, LazyInsetGradientForm } from './lazy-editors';
 
@@ -147,7 +148,38 @@ export const PopoverHost: VoidComponent = () => {
           <Show
             when={pop().kind === 'color'}
             fallback={
-              <Show when={pop().kind === 'face-align' ? pop() : null}>
+              <Show
+                when={pop().kind === 'face-align' ? pop() : null}
+                fallback={
+                  <Show when={pop().kind === 'saved-menu' ? (pop() as SavedMenuPopoverRequest) : null}>
+                    {(sm) => (
+                      <Popover
+                        anchor={sm().anchor}
+                        role="menu"
+                        ariaLabel="Saved color options"
+                        reframe={false}
+                        mobilePlacement="above"
+                        onClose={() => theme.closePopover()}
+                        class="min-w-[132px] p-[5px] rounded-[12px]"
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="flex items-center gap-[8px] w-full px-[10px] py-[7px] border-0 rounded-[8px] bg-transparent text-danger text-[0.82rem] font-[550] text-left whitespace-nowrap cursor-pointer transition-colors duration-150 hover:bg-danger/12 focus-visible:bg-danger/12 focus-visible:outline-none"
+                          onClick={() => {
+                            const code = sm().code;
+                            theme.closePopover();
+                            theme.deleteSavedColor(code);
+                          }}
+                        >
+                          <TrashIcon class="w-[14px] h-[14px] flex-none" />
+                          <span>Delete</span>
+                        </button>
+                      </Popover>
+                    )}
+                  </Show>
+                }
+              >
                 {(fa) => {
                   const target = () => {
                     const cur = fa();

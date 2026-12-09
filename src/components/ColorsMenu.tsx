@@ -1,14 +1,14 @@
 // Custom colors menu: saved swatches strip, Save & Pinned actions,
 // Stickers/Finish, Body, Metallic toggle, Logo navigation button, and Share link.
 
-import { For, Show, createMemo, useContext } from 'solid-js';
+import { For, Show, createEffect, createMemo, onSettled, useContext } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
 import { stripHexAlpha } from '../color';
 import { autoLogoColorForCustom, encodeCustomTheme } from '../renderer';
 import { AppContext } from '../state/app-context';
 import { shortCode } from '../state/theme-store';
 import { ColorDot } from '../ui/ColorDot';
-import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, PinIcon, PlusIcon, ShareIcon } from '../ui/icons';
+import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, MoreVertIcon, PinIcon, PlusIcon, ShareIcon } from '../ui/icons';
 import { ScrollStrip } from '../ui/ScrollStrip';
 import { SwatchOrb } from '../ui/SwatchOrb';
 import { BTN_CHIP_PILL, BTN_COLOR_PICK, BTN_ICON, BTN_PILL, MENU_LABEL, ariaBool } from '../ui/styles';
@@ -18,6 +18,14 @@ export const ColorsMenu: VoidComponent = () => {
   let stickersPickEl: HTMLButtonElement | undefined;
 
   const currentCode = createMemo(() => encodeCustomTheme(theme.custom));
+
+  const activeSavedCode = createMemo(() => {
+    if (theme.theme() !== 'custom') return null;
+    const code = currentCode();
+    return theme.savedColors().some((item) => item.code === code) ? code : null;
+  });
+
+  const savedWatchKey = createMemo(() => theme.savedColors().map((item) => item.code).join(','));
 
   const alreadySaved = createMemo(() => (
     theme.theme() !== 'custom'
@@ -49,13 +57,61 @@ export const ColorsMenu: VoidComponent = () => {
     return pop?.kind === 'color' && pop.target === 'finish';
   });
 
+  const scrollChipIntoView = (code: string, behavior: ScrollBehavior): void => {
+    const list = document.getElementById('saved-list');
+    if (!list || list.scrollWidth <= list.clientWidth + 1) return;
+    const chips = list.querySelectorAll<HTMLElement>('.saved-chip');
+    let target: HTMLElement | undefined;
+    for (const chip of chips) {
+      if (chip.dataset.code === code) {
+        target = chip;
+        break;
+      }
+    }
+    if (!target) return;
+    const listRect = list.getBoundingClientRect();
+    const chipRect = target.getBoundingClientRect();
+    const chipLeft = chipRect.left - listRect.left + list.scrollLeft;
+    const chipRight = chipLeft + chipRect.width;
+    const viewLeft = list.scrollLeft;
+    const viewRight = viewLeft + list.clientWidth;
+    // Keep clear of ScrollStrip's 18px left/right edge fade masks.
+    const pad = 20;
+    if (chipLeft < viewLeft + pad) {
+      list.scrollTo({ left: Math.max(0, chipLeft - pad), behavior });
+    } else if (chipRight > viewRight - pad) {
+      list.scrollTo({
+        left: Math.min(list.scrollWidth - list.clientWidth, chipRight - list.clientWidth + pad),
+        behavior,
+      });
+    }
+  };
+
+  let hasMounted = false;
+  createEffect(
+    () => ({ code: activeSavedCode(), order: savedWatchKey() }),
+    ({ code }) => {
+      const behavior: ScrollBehavior = hasMounted ? 'smooth' : 'instant';
+      hasMounted = true;
+      if (!code) return;
+      const raf = requestAnimationFrame(() => scrollChipIntoView(code, behavior));
+      return () => cancelAnimationFrame(raf);
+    },
+  );
+
+  onSettled(() => {
+    const list = document.getElementById('saved-list');
+    if (!list) return;
+    const onScroll = (): void => {
+      if (theme.activePopover()?.kind === 'saved-menu') theme.closePopover();
+    };
+    list.addEventListener('scroll', onScroll, { passive: true });
+    return () => list.removeEventListener('scroll', onScroll);
+  });
+
   const handleSave = (): void => {
     if (theme.saveCurrent()) {
       cube.say('Custom color saved.');
-      requestAnimationFrame(() => {
-        const list = document.getElementById('saved-list');
-        if (list) list.scrollTo({ left: list.scrollWidth, behavior: 'smooth' });
-      });
     }
   };
 
@@ -90,7 +146,7 @@ export const ColorsMenu: VoidComponent = () => {
           role="group"
           ariaLabel="Saved custom colors"
           class="gap-[6px] px-[2px] py-[4px]"
-          watchKey={theme.savedColors().length}
+          watchKey={savedWatchKey()}
         >
           <Show
             when={theme.savedColors().length > 0}
@@ -99,6 +155,10 @@ export const ColorsMenu: VoidComponent = () => {
             <For each={theme.savedColors()}>
               {(item) => {
                 const isActive = () => theme.theme() === 'custom' && item.code === currentCode();
+                const isMenuOpen = () => {
+                  const pop = theme.activePopover();
+                  return pop?.kind === 'saved-menu' && pop.code === item.code;
+                };
                 const short = shortCode(item.code);
                 return (
                   <div
@@ -115,8 +175,8 @@ export const ColorsMenu: VoidComponent = () => {
                       aria-label={`Apply saved color ${short}`}
                       title={`Apply ${short}`}
                       onClick={() => {
-                        theme.applyCustom(item);
-                        theme.applyTheme('custom');
+                        theme.applySavedColor(item.code);
+                        scrollChipIntoView(item.code, 'smooth');
                       }}
                     >
                       <SwatchOrb
@@ -128,12 +188,30 @@ export const ColorsMenu: VoidComponent = () => {
                     </button>
                     <button
                       type="button"
-                      class="grid place-items-center w-[20px] h-[20px] p-0 border-0 rounded-full bg-transparent text-muted cursor-pointer transition-colors duration-150 hover:bg-well hover:text-danger"
-                      aria-label={`Delete saved color ${item.code}`}
-                      title="Delete saved color"
-                      onClick={() => theme.deleteSavedColor(item.code)}
+                      data-popover-trigger="true"
+                      aria-haspopup="menu"
+                      aria-expanded={ariaBool(isMenuOpen())}
+                      class={[
+                        'grid place-items-center w-[20px] h-[20px] p-0 border-0 rounded-full cursor-pointer transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1',
+                        isMenuOpen()
+                          ? 'bg-well text-ink'
+                          : 'bg-transparent text-muted hover:bg-well hover:text-ink',
+                      ]}
+                      aria-label={`Options for saved color ${short}`}
+                      title="Saved color options"
+                      onClick={(ev) => {
+                        if (isMenuOpen()) {
+                          theme.closePopover();
+                          return;
+                        }
+                        theme.openPopover({
+                          kind: 'saved-menu',
+                          code: item.code,
+                          anchor: ev.currentTarget,
+                        });
+                      }}
                     >
-                      <CloseIcon class="w-[12px] h-[12px]" />
+                      <MoreVertIcon class="w-[13px] h-[13px]" />
                     </button>
                   </div>
                 );

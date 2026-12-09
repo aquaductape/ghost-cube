@@ -34,7 +34,16 @@ export type PickerTarget =
   | 'finish'
   | 'inset-stop';
 
-export interface SavedColor extends CustomTheme {
+export type SavedSortMode = 'newest' | 'oldest' | 'updated' | 'recent';
+
+export interface SavedColorMeta {
+  createdAt: number;
+  updatedAt: number;
+  lastUsedAt: number;
+  name?: string;
+}
+
+export interface SavedColor extends CustomTheme, SavedColorMeta {
   code: string;
 }
 
@@ -56,7 +65,13 @@ export interface FaceAlignPopoverRequest {
   anchor: HTMLElement;
 }
 
-export type ActivePopover = ColorPopoverRequest | FaceAlignPopoverRequest;
+export interface SavedMenuPopoverRequest {
+  kind: 'saved-menu';
+  code: string;
+  anchor: HTMLElement;
+}
+
+export type ActivePopover = ColorPopoverRequest | FaceAlignPopoverRequest | SavedMenuPopoverRequest;
 
 export const BUILTIN_THEMES: readonly BuiltinTheme[] = ['black', 'white', 'silver'];
 export const BUILTIN_LABELS: Record<BuiltinTheme, string> = {
@@ -68,9 +83,38 @@ export const BUILTIN_LABELS: Record<BuiltinTheme, string> = {
 const THEME_KEY = 'ghost-cube-theme';
 const CUSTOM_THEME_KEY = 'ghost-cube-custom-theme';
 const SAVED_COLORS_KEY = 'ghost-cube-saved-colors';
+const SAVED_SORT_KEY = 'ghost-cube-saved-sort';
 const MAIN_COLORS_KEY = 'ghost-cube-main-colors';
 const MAX_MAIN_COLORS = 3;
 const BOOT_GATE_CAP_MS = 250;
+
+export const SAVED_SORT_MODES: readonly SavedSortMode[] = ['newest', 'oldest', 'updated', 'recent'];
+export const isSavedSortMode = (value: unknown): value is SavedSortMode =>
+  typeof value === 'string' && (SAVED_SORT_MODES as readonly string[]).includes(value);
+
+export function sortSavedColors(
+  list: readonly SavedColor[],
+  mode: SavedSortMode = 'newest',
+): SavedColor[] {
+  return [...list].sort((a, b) => {
+    if (mode === 'oldest') return a.createdAt - b.createdAt || a.updatedAt - b.updatedAt || a.code.localeCompare(b.code);
+    if (mode === 'updated') return b.updatedAt - a.updatedAt || b.createdAt - a.createdAt || a.code.localeCompare(b.code);
+    if (mode === 'recent') return b.lastUsedAt - a.lastUsedAt || b.createdAt - a.createdAt || a.code.localeCompare(b.code);
+    return b.createdAt - a.createdAt || b.updatedAt - a.updatedAt || a.code.localeCompare(b.code);
+  });
+}
+
+function validTimestamp(raw: unknown): number | null {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : null;
+}
+
+function loadInitialSavedSort(): SavedSortMode {
+  try {
+    const raw = localStorage.getItem(SAVED_SORT_KEY);
+    if (isSavedSortMode(raw)) return raw;
+  } catch { /* storage unavailable */ }
+  return 'newest';
+}
 
 const VIEW_ORDER: Record<MenuView, number> = {
   main: 0,
@@ -115,30 +159,62 @@ export function sanitizeCustom(raw: unknown): CustomTheme | null {
   };
 }
 
-function loadInitialSaved(): { saved: SavedColor[]; legacyPinned: string[] } {
+function loadInitialSaved(sortMode: SavedSortMode): { saved: SavedColor[]; legacyPinned: string[]; migrated: boolean } {
   const saved: SavedColor[] = [];
   const legacyPinned: string[] = [];
+  let migrated = false;
   try {
     const rawList = localStorage.getItem(SAVED_COLORS_KEY);
     if (rawList) {
       const parsed: unknown = JSON.parse(rawList);
       if (Array.isArray(parsed)) {
         const seen = new Set<string>();
-        for (const entry of parsed) {
+        // Legacy saved arrays were stored oldest -> newest; preserve that chronology
+        // when synthesizing initial metadata timestamps.
+        const baseTs = Date.now() - parsed.length * 1000;
+        for (let i = 0; i < parsed.length; i++) {
+          const entry = parsed[i];
           const clean = sanitizeCustom(entry);
           if (!clean) continue;
           const code = encodeCustomTheme(clean);
           if (seen.has(code)) continue;
           seen.add(code);
-          saved.push({ ...clean, code });
-          if (Boolean((entry as Record<string, unknown>).pinned) && legacyPinned.length < MAX_MAIN_COLORS) {
+          const rec = entry as Record<string, unknown>;
+          const rawCreated = validTimestamp(rec.createdAt);
+          const rawUpdated = validTimestamp(rec.updatedAt);
+          const rawLastUsed = validTimestamp(rec.lastUsedAt);
+          const createdAt = rawCreated ?? (baseTs + i * 1000);
+          const updatedAt = rawUpdated ?? createdAt;
+          const lastUsedAt = rawLastUsed ?? updatedAt;
+          const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : undefined;
+          if (rawCreated === null || rawUpdated === null || rawLastUsed === null) {
+            migrated = true;
+          }
+          saved.push({
+            ...clean,
+            code,
+            createdAt,
+            updatedAt,
+            lastUsedAt,
+            ...(name ? { name } : {}),
+          });
+          if (Boolean(rec.pinned) && legacyPinned.length < MAX_MAIN_COLORS) {
             legacyPinned.push(code);
           }
         }
       }
     }
   } catch { /* storage unavailable */ }
-  return { saved, legacyPinned };
+  const sorted = sortSavedColors(saved, sortMode);
+  if (!migrated && saved.length > 1) {
+    for (let i = 0; i < saved.length; i++) {
+      if (saved[i].code !== sorted[i].code) {
+        migrated = true;
+        break;
+      }
+    }
+  }
+  return { saved: sorted, legacyPinned, migrated };
 }
 
 function loadInitialCustom(): CustomTheme {
@@ -200,6 +276,7 @@ export interface ThemeStore {
   readonly theme: () => ThemeName;
   readonly custom: CustomTheme;
   readonly savedColors: () => readonly SavedColor[];
+  readonly savedSort: () => SavedSortMode;
   readonly mainSlots: () => MainSlots;
   readonly menuView: () => MenuView;
   readonly navDirection: () => 'forward' | 'back' | null;
@@ -219,6 +296,10 @@ export interface ThemeStore {
   closePopover(): void;
   saveCurrent(): string | null;
   saveCustomEntry(item: CustomTheme): string;
+  applySavedColor(code: string): boolean;
+  touchSavedColor(code: string): void;
+  updateSavedMeta(code: string, patch: Partial<Pick<SavedColorMeta, 'name' | 'updatedAt' | 'lastUsedAt'>>): boolean;
+  setSavedSort(mode: SavedSortMode): void;
   deleteSavedColor(code: string): boolean;
   placeInSlot(slotIndex: number, id: string): void;
   setMainSlots(slots: MainSlots): void;
@@ -233,7 +314,8 @@ export interface ThemeStore {
 export function createThemeStore(engine: GhostEngine, say: (text: string) => void): ThemeStore {
   const { cube } = engine;
 
-  const { saved: initialSaved, legacyPinned } = loadInitialSaved();
+  const initialSavedSort = loadInitialSavedSort();
+  const { saved: initialSaved, legacyPinned, migrated: savedMigrated } = loadInitialSaved(initialSavedSort);
   const initialCustom = loadInitialCustom();
   const initialSlots = loadInitialMainSlots(initialSaved, legacyPinned);
 
@@ -256,6 +338,7 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
   // consistent even before Solid 2.0's microtask flush lands.
   let themeNow: ThemeName = bootTheme;
   let customNow: CustomTheme = { ...bootCustom };
+  let savedSortNow: SavedSortMode = initialSavedSort;
   let savedNow: SavedColor[] = [...initialSaved];
   let slotsNow: MainSlots = [...initialSlots];
   let viewNow: MenuView = 'main';
@@ -264,6 +347,7 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
 
   const [theme, setThemeSignal] = createSignal<ThemeName>(bootTheme);
   const [custom, setCustomStore] = createStore<CustomTheme>({ ...bootCustom });
+  const [savedSort, setSavedSortSignal] = createSignal<SavedSortMode>(initialSavedSort);
   const [savedColors, setSavedColorsSignal] = createSignal<SavedColor[]>([...initialSaved]);
   const [mainSlots, setMainSlotsSignal] = createSignal<MainSlots>([...initialSlots]);
   const [menuView, setMenuViewSignal] = createSignal<MenuView>('main');
@@ -288,6 +372,24 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
 
   const persistSaved = (): void => {
     try { localStorage.setItem(SAVED_COLORS_KEY, JSON.stringify(savedNow)); } catch { /* not remembered */ }
+  };
+
+  if (savedMigrated && savedNow.length > 0) persistSaved();
+
+  const nextSavedTimestamp = (): number => {
+    let maxTs = 0;
+    for (const entry of savedNow) {
+      if (entry.createdAt > maxTs) maxTs = entry.createdAt;
+      if (entry.updatedAt > maxTs) maxTs = entry.updatedAt;
+      if (entry.lastUsedAt > maxTs) maxTs = entry.lastUsedAt;
+    }
+    return Math.max(Date.now(), maxTs + 1);
+  };
+
+  const commitSavedList = (next: SavedColor[]): void => {
+    savedNow = sortSavedColors(next, savedSortNow);
+    setSavedColorsSignal(savedNow);
+    persistSaved();
   };
 
   const persistSlots = (): void => {
@@ -455,9 +557,11 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
     const clean = sanitizeCustom(item) ?? { ...DEFAULT_CUSTOM_THEME };
     const code = encodeCustomTheme(clean);
     if (!savedNow.some((entry) => entry.code === code)) {
-      savedNow = [...savedNow, { ...clean, code }];
-      setSavedColorsSignal(savedNow);
-      persistSaved();
+      const now = nextSavedTimestamp();
+      commitSavedList([
+        { ...clean, code, createdAt: now, updatedAt: now, lastUsedAt: now },
+        ...savedNow,
+      ]);
     }
     return code;
   };
@@ -469,9 +573,64 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
     return saveCustomEntry(customNow);
   };
 
+  const touchSavedColor = (code: string): void => {
+    const idx = savedNow.findIndex((entry) => entry.code === code);
+    if (idx === -1) return;
+    const now = nextSavedTimestamp();
+    const updated = savedNow.map((entry, i) => (
+      i === idx ? { ...entry, lastUsedAt: now } : entry
+    ));
+    commitSavedList(updated);
+  };
+
+  const updateSavedMeta = (
+    code: string,
+    patch: Partial<Pick<SavedColorMeta, 'name' | 'updatedAt' | 'lastUsedAt'>>,
+  ): boolean => {
+    const idx = savedNow.findIndex((entry) => entry.code === code);
+    if (idx === -1) return false;
+    const now = nextSavedTimestamp();
+    const updated = savedNow.map((entry, i) => {
+      if (i !== idx) return entry;
+      const next: SavedColor = {
+        ...entry,
+        updatedAt: patch.updatedAt ?? now,
+        lastUsedAt: patch.lastUsedAt ?? entry.lastUsedAt,
+      };
+      if ('name' in patch) {
+        const cleanName = typeof patch.name === 'string' && patch.name.trim() ? patch.name.trim() : undefined;
+        if (cleanName) next.name = cleanName;
+        else delete next.name;
+      }
+      return next;
+    });
+    commitSavedList(updated);
+    return true;
+  };
+
+  const setSavedSort = (mode: SavedSortMode): void => {
+    if (mode === savedSortNow) return;
+    savedSortNow = mode;
+    setSavedSortSignal(mode);
+    try { localStorage.setItem(SAVED_SORT_KEY, mode); } catch { /* not remembered */ }
+    commitSavedList(savedNow);
+  };
+
+  const applySavedColor = (code: string): boolean => {
+    const item = savedNow.find((entry) => entry.code === code);
+    if (!item) return false;
+    touchSavedColor(code);
+    applyCustom(item);
+    applyTheme('custom');
+    return true;
+  };
+
   const deleteSavedColor = (code: string): boolean => {
     const idx = savedNow.findIndex((entry) => entry.code === code);
     if (idx === -1) return false;
+    if (activePopoverNow?.kind === 'saved-menu' && activePopoverNow.code === code) {
+      closePopover();
+    }
     savedNow = savedNow.filter((entry) => entry.code !== code);
     setSavedColorsSignal(savedNow);
     persistSaved();
@@ -626,6 +785,7 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
       applyCustom,
       saveCurrent,
       saveCustom: saveCustomEntry,
+      touchSaved: touchSavedColor,
       removeSaved: deleteSavedColor,
       placeInSlot,
       setMainSlots,
@@ -646,6 +806,7 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
     theme,
     custom,
     savedColors,
+    savedSort,
     mainSlots,
     menuView,
     navDirection,
@@ -665,6 +826,10 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
     closePopover,
     saveCurrent,
     saveCustomEntry,
+    applySavedColor,
+    touchSavedColor,
+    updateSavedMeta,
+    setSavedSort,
     deleteSavedColor,
     placeInSlot,
     setMainSlots,

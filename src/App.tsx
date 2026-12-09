@@ -41,7 +41,7 @@ export const App: VoidComponent = () => {
     }
 
     const nav = document.querySelector<HTMLElement>('nav');
-    const pop = document.querySelector<HTMLElement>('.color-popover');
+    const pop = document.querySelector<HTMLElement>('.color-popover:not([data-no-reframe])');
     let blockerTop = vh;
 
     if (nav) {

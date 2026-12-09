@@ -22,6 +22,10 @@ export interface SavedColorSnapshot extends CustomTheme {
   readonly code: string;
   readonly body: string;
   readonly pinnedSlot: number | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly lastUsedAt: number;
+  readonly name?: string;
 }
 
 export interface ColorPatch {
@@ -126,12 +130,13 @@ export interface ColorConsoleBridge {
   getCssResult(): CssToSvgResult | null;
   getPlasticCssResult(): CssToSvgResult | null;
   getImageSizes(): Readonly<Record<string, ImageSize>>;
-  getSaved(): readonly (CustomTheme & { code: string })[];
+  getSaved(): readonly (CustomTheme & { code: string; createdAt: number; updatedAt: number; lastUsedAt: number; name?: string })[];
   getMainSlots(): MainSlots;
   applyTheme(name: ThemeName, save?: boolean): void;
   applyCustom(next: Partial<CustomTheme>, opts?: { save?: boolean; immediateFavicon?: boolean }): void;
   saveCurrent(): string | null;
   saveCustom(item: CustomTheme): string;
+  touchSaved?(code: string): void;
   removeSaved(code: string): boolean;
   placeInSlot(slotIndex: number, id: string): void;
   setMainSlots(slots: MainSlots): void;
@@ -723,6 +728,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       if (typeof idOrIndex === 'number') {
         const item = bridge.getSaved()[idOrIndex];
         if (!item) throw new Error(`No saved custom colour at index ${idOrIndex}.`);
+        bridge.touchSaved?.(item.code);
         bridge.applyCustom(item);
         bridge.applyTheme('custom');
         return snapshot();
@@ -735,6 +741,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       }
       const saved = bridge.getSaved().find((item) => item.code === trimmed || item.code === lower);
       if (saved) {
+        bridge.touchSaved?.(saved.code);
         bridge.applyCustom(saved);
         bridge.applyTheme('custom');
         return snapshot();

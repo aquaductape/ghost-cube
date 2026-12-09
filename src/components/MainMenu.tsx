@@ -4,7 +4,6 @@
 import { For, Show, createMemo, useContext } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
 import { BUILTIN_CUSTOM_BASES, encodeCustomTheme } from '../renderer';
-import type { CustomTheme } from '../renderer';
 import { AppContext } from '../state/app-context';
 import type { PieceKind } from '../state/cube-store';
 import { BUILTIN_LABELS, isBuiltinTheme, shortCode } from '../state/theme-store';
@@ -52,11 +51,7 @@ export const MainMenu: VoidComponent = () => {
       theme.applyTheme(id);
       return;
     }
-    const spec = theme.orbSpecFor(id);
-    if (spec && typeof spec !== 'string') {
-      theme.applyCustom(spec as CustomTheme);
-      theme.applyTheme('custom');
-    }
+    theme.applySavedColor(id);
   };
 
   return (

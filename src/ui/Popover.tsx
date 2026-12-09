@@ -10,6 +10,8 @@ import { clamp } from '../math';
 export interface PopoverProps {
   anchor: HTMLElement;
   ariaLabel: string;
+  role?: 'dialog' | 'menu';
+  reframe?: boolean;
   class?: string;
   mobilePlacement?: 'bottom' | 'above';
   onClose: () => void;
@@ -108,8 +110,9 @@ export const Popover: ParentComponent<PopoverProps> = (props) => {
     <Portal mount={document.body}>
       <div
         ref={(el) => { hostEl = el; }}
-        role="dialog"
+        role={props.role ?? 'dialog'}
         aria-label={props.ariaLabel}
+        data-no-reframe={props.reframe === false ? 'true' : undefined}
         class={[
           'color-popover fixed z-[60] rounded-[14px] border border-line bg-raised text-ink shadow-[0_18px_46px_rgb(0_0_0/0.34),0_2px_10px_rgb(0_0_0/0.14)] backdrop-blur-[14px] select-none',
           props.class,
