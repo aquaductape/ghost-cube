@@ -1,0 +1,22 @@
+cargo-features = ["panic-immediate-abort"]
+
+[package]
+name = "ghost-cube-rapier"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Same releases as the original @dimforge/rapier3d 0.21.0 build.
+rapier3d = "=0.36.0"
+parry3d = { version = "=0.31.1", default-features = false }
+
+[profile.release]
+panic = "immediate-abort"
+lto = "fat"
+opt-level = "z"
+codegen-units = 1
+strip = true

@@ -12,8 +12,8 @@
 //     scene including fallen cubies; vertical pitch and flat-on-screen Z-roll
 //     only tilt/roll the main cube and platform, leaving fallen cubies untouched.
 
-import { ColliderDesc, CoefficientCombineRule, RigidBodyDesc, World } from '@dimforge/rapier3d';
-import type { Collider, RigidBody } from '@dimforge/rapier3d';
+import { ColliderDesc, CoefficientCombineRule, RigidBodyDesc, World } from './rapier';
+import type { Collider, RigidBody } from './rapier';
 import { AXES, DEG, add, clamp, dot, ease, length, mat3, normalize, scale, sub } from './math';
 import type { Mat3, Vec2, Vec3 } from './math';
 import type { Puzzle } from './puzzle';

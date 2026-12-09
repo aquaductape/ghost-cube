@@ -1,0 +1,126 @@
+--- a/src/dynamics/soft_body/soft_body_set/soft_body_set_step_sync.rs
++++ b/src/dynamics/soft_body/soft_body_set/soft_body_set_step_sync.rs
+@@ -25,6 +25,10 @@
+         params: &IntegrationParameters,
+         quarantined: &mut Vec<SoftBodyHandle>,
+     ) {
++        if crate::GHOST_CUBE_RIGID_ONLY {
++            return;
++        }
++
+         // The colliders' shapes say which surfaces are oriented (the user may have changed them).
+         for (_, sb) in self.bodies.iter_mut() {
+             for mesh in sb.meshes_mut() {
+@@ -217,6 +221,10 @@
+         quarantined: &mut Vec<SoftBodyHandle>,
+         synced_colliders: &mut Vec<ColliderHandle>,
+     ) {
++        if crate::GHOST_CUBE_RIGID_ONLY {
++            return;
++        }
++
+         // Every body reads its own particles and writes only itself: updated in parallel, then
+         // the writes to the shared sets are applied in body order. Disabled bodies are left
+         // alone, like sleeping ones.
+@@ -320,6 +328,10 @@
+         multibody_joints: &mut MultibodyJointSet,
+         events: &dyn EventHandler,
+     ) {
++        if crate::GHOST_CUBE_RIGID_ONLY {
++            return;
++        }
++
+         let pending: Vec<SoftBodyHandle> = self
+             .bodies
+             .iter()
+@@ -470,6 +482,10 @@
+     /// Refreshes every mesh's vertex cache from the particles, before a narrow-phase update
+     /// (see `SoftCollisionMesh::cached_vertex`); in parallel under the `parallel` feature.
+     pub(crate) fn refresh_vertex_caches(&mut self) {
++        if crate::GHOST_CUBE_RIGID_ONLY {
++            return;
++        }
++
+         #[cfg(feature = "parallel")]
+         {
+             use rayon::prelude::*;
+--- a/src/dynamics/solver/soft_constraint/soft_element_constraint_assembly.rs
++++ b/src/dynamics/solver/soft_constraint/soft_element_constraint_assembly.rs
+@@ -116,6 +116,10 @@
+         bodies: &RigidBodySet,
+         soft_bodies: &mut SoftBodySet,
+     ) {
++        if crate::GHOST_CUBE_RIGID_ONLY {
++            return;
++        }
++
+         self.awake.clear();
+         self.slots.clear();
+         self.scalar_constraints.clear();
+--- a/src/dynamics/solver/soft_constraint/soft_contact_assembly/soft_contact_assembly_writeback.rs
++++ b/src/dynamics/solver/soft_constraint/soft_contact_assembly/soft_contact_assembly_writeback.rs
+@@ -53,6 +53,10 @@
+     /// Writes the soft contacts' impulses back to their narrow-phase manifold points (total
+     /// impulse for the contact events, warm-start impulses for the next step).
+     pub fn writeback_contacts(&self, narrow_phase: &mut NarrowPhase) {
++        if crate::GHOST_CUBE_RIGID_ONLY {
++            return;
++        }
++
+         // The volume contacts' warm impulses (see `SoftOverlapWarm`): each entry's last-substep
+         // normal and friction impulse, accumulated per pair; a bin's contact slot reports the
+         // impulse as the force put on the own side (the multiplier along the own gradients).
+--- a/src/dynamics/solver/soft_constraint/soft_contact_assembly/soft_contact_assembly.rs
++++ b/src/dynamics/solver/soft_constraint/soft_contact_assembly/soft_contact_assembly.rs
+@@ -27,6 +27,10 @@
+         group_of_slot: impl Fn(u32) -> usize,
+         group_dt: impl Fn(usize) -> Real,
+     ) {
++        if crate::GHOST_CUBE_RIGID_ONLY {
++            return;
++        }
++
+         if self.awake.is_empty() {
+             return;
+         }
+--- a/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraint_rigid_coupling.rs
++++ b/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraint_rigid_coupling.rs
+@@ -22,6 +22,10 @@
+         solver_bodies: &SolverBodies,
+         jointed_proxies: &parry::utils::hashmap::HashMap<u32, ()>,
+     ) {
++        if crate::GHOST_CUBE_RIGID_ONLY {
++            return;
++        }
++
+         self.clusters.clear();
+         for gi in 0..self.groups.len() {
+             let start = self.clusters.len();
+--- a/src/pipeline/physics_pipeline/solve.rs
++++ b/src/pipeline/physics_pipeline/solve.rs
+@@ -144,7 +144,11 @@
+             modified_colliders,
+             hooks,
+             events,
+-            Some((soft_bodies, integration_parameters)),
++            if crate::GHOST_CUBE_RIGID_ONLY {
++                None
++            } else {
++                Some((soft_bodies, integration_parameters))
++            },
+         );
+         narrow_phase.compute_intersections(
+             islands,
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -52,6 +52,10 @@
+ extern crate num_traits as num;
+ 
+ pub use parry::glamx;
++
++// Ghost Cube's WASM bridge only constructs rigid bodies with convex hull or box colliders.
++// Its SoftBodySet stays empty for the life of the world.
++pub(crate) const GHOST_CUBE_RIGID_ONLY: bool = true;
+ 
+ #[cfg(all(feature = "std", feature = "parallel"))]
+ pub use rayon;

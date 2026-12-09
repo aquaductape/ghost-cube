@@ -1,0 +1,372 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -57,6 +57,9 @@
+ // Its SoftBodySet stays empty for the life of the world.
+ pub(crate) const GHOST_CUBE_RIGID_ONLY: bool = true;
+ 
++// The Ghost Cube WASM facade offers no way to add impulse or multibody joints.
++pub(crate) const GHOST_CUBE_NO_JOINTS: bool = true;
++
+ #[cfg(all(feature = "std", feature = "parallel"))]
+ pub use rayon;
+ 
+--- a/src/pipeline/physics_pipeline/substep.rs
++++ b/src/pipeline/physics_pipeline/substep.rs
+@@ -328,18 +328,20 @@
+ 
+         // Apply some of delayed wake-ups.
+         self.counters.stages.user_changes.start();
+-        #[cfg(feature = "enhanced-determinism")]
+-        let to_wake_up_iterator = impulse_joints
+-            .to_wake_up
+-            .drain(..)
+-            .chain(multibody_joints.to_wake_up.drain(..));
+-        #[cfg(not(feature = "enhanced-determinism"))]
+-        let to_wake_up_iterator = impulse_joints
+-            .to_wake_up
+-            .drain()
+-            .chain(multibody_joints.to_wake_up.drain());
+-        for handle in to_wake_up_iterator {
+-            islands.wake_up(bodies, handle, true);
++        if !crate::GHOST_CUBE_NO_JOINTS {
++            #[cfg(feature = "enhanced-determinism")]
++            let to_wake_up_iterator = impulse_joints
++                .to_wake_up
++                .drain(..)
++                .chain(multibody_joints.to_wake_up.drain(..));
++            #[cfg(not(feature = "enhanced-determinism"))]
++            let to_wake_up_iterator = impulse_joints
++                .to_wake_up
++                .drain()
++                .chain(multibody_joints.to_wake_up.drain());
++            for handle in to_wake_up_iterator {
++                islands.wake_up(bodies, handle, true);
++            }
+         }
+ 
+         // Quarantine user-introduced non-finite state before it reaches the broad-phase.
+@@ -396,33 +398,36 @@
+             ccd_solver.invalidate_fixed_targets_cache();
+         }
+ 
+-        // Join islands based on new joints.
+-        #[cfg(feature = "enhanced-determinism")]
+-        let to_join_iterator = impulse_joints
+-            .to_join
+-            .drain(..)
+-            .chain(multibody_joints.to_join.drain(..));
+-        #[cfg(not(feature = "enhanced-determinism"))]
+-        let to_join_iterator = impulse_joints
+-            .to_join
+-            .drain()
+-            .chain(multibody_joints.to_join.drain());
+-        for (handle1, handle2) in to_join_iterator {
+-            islands.interaction_changed(bodies, Some(handle1), Some(handle2), false);
+-        }
++        if !crate::GHOST_CUBE_NO_JOINTS {
++            // Join islands based on new joints.
++            #[cfg(feature = "enhanced-determinism")]
++            let to_join_iterator = impulse_joints
++                .to_join
++                .drain(..)
++                .chain(multibody_joints.to_join.drain(..));
++            #[cfg(not(feature = "enhanced-determinism"))]
++            let to_join_iterator = impulse_joints
++                .to_join
++                .drain()
++                .chain(multibody_joints.to_join.drain());
++            for (handle1, handle2) in to_join_iterator {
++                islands.interaction_changed(bodies, Some(handle1), Some(handle2), false);
++            }
+ 
+-        // Persistent islands: apply the joint connectivity edits (in order).
+-        impulse_joints.flush_modified_joints();
+-        let joint_island_events: Vec<_> = core::mem::take(&mut impulse_joints.island_events);
+-        for event in joint_island_events {
+-            islands.apply_impulse_joint_island_event(bodies, event);
+-        }
+-        let mut mb_chain_events = core::mem::take(&mut multibody_joints.island_chain_events);
+-        for mb_id in &mb_chain_events {
+-            islands.update_multibody_chain(bodies, multibody_joints, *mb_id);
++            // Persistent islands: apply the joint connectivity edits (in order).
++            impulse_joints.flush_modified_joints();
++            let joint_island_events: Vec<_> = core::mem::take(&mut impulse_joints.island_events);
++            for event in joint_island_events {
++                islands.apply_impulse_joint_island_event(bodies, event);
++            }
++            let mut mb_chain_events = core::mem::take(&mut multibody_joints.island_chain_events);
++            for mb_id in &mb_chain_events {
++                islands.update_multibody_chain(bodies, multibody_joints, *mb_id);
++            }
++            mb_chain_events.clear();
++            multibody_joints.island_chain_events = mb_chain_events;
+         }
+-        mb_chain_events.clear();
+-        multibody_joints.island_chain_events = mb_chain_events;
++
+         // Soft bodies inserted/removed or reattached since the last step: update their
+         // attachment links.
+         let mut sb_events = core::mem::take(&mut soft_bodies.island_events);
+@@ -433,13 +438,15 @@
+         soft_bodies.island_events = sb_events;
+         self.counters.stages.user_changes.pause();
+ 
+-        // TODO: do this only on user-change.
+-        // TODO: do we want some kind of automatic inverse kinematics?
+-        for multibody in &mut multibody_joints.multibodies {
+-            multibody.1.forward_kinematics(bodies, true);
+-            multibody
+-                .1
+-                .update_rigid_bodies_internal(bodies, true, false, false);
++        if !crate::GHOST_CUBE_NO_JOINTS {
++            // TODO: do this only on user-change.
++            // TODO: do we want some kind of automatic inverse kinematics?
++            for multibody in &mut multibody_joints.multibodies {
++                multibody.1.forward_kinematics(bodies, true);
++                multibody
++                    .1
++                    .update_rigid_bodies_internal(bodies, true, false, false);
++            }
+         }
+ 
+         // The soft meshes' vertex caches, read by the soft contact passes.
+--- a/src/dynamics/solver/staged_island_solver/helpers.rs
++++ b/src/dynamics/solver/staged_island_solver/helpers.rs
+@@ -82,6 +82,10 @@
+                 .resize(aligned_solver_bodies_len, GyroParams::default());
+         }
+ 
++        if crate::GHOST_CUBE_NO_JOINTS {
++            return;
++        }
++
+         // Assign solver ids to multibodies, and collect the relevant roots.
+         let mut multibody_solver_id = 0;
+         for handle in island_bodies {
+@@ -130,6 +134,10 @@
+         bodies: &mut RigidBodySet,
+         multibodies: &mut MultibodyJointSet,
+     ) {
++        if crate::GHOST_CUBE_NO_JOINTS {
++            return;
++        }
++
+         for link in &self.multibody_roots {
+             let multibody = multibodies
+                 .get_multibody_mut_internal(link.multibody)
+--- a/src/dynamics/solver/staged_island_solver/init.rs
++++ b/src/dynamics/solver/staged_island_solver/init.rs
+@@ -581,8 +581,10 @@
+         }
+ 
+         // Generic (multibody) contact constraints: serial init, solved by worker 0.
+-        let mut jacobian_id = 0;
+-        set.compute_generic_constraints(bodies, multibodies, graph, store, &mut jacobian_id);
++        if !crate::GHOST_CUBE_NO_JOINTS {
++            let mut jacobian_id = 0;
++            set.compute_generic_constraints(bodies, multibodies, graph, store, &mut jacobian_id);
++        }
+ 
+         #[cfg(feature = "dim3")]
+         self.any_gyroscopic.store(false, Ordering::Relaxed);
+@@ -590,7 +592,7 @@
+         // Seed the restitution-pass gate with the generic constraints' contribution (built
+         // serially above); the workers OR in the SIMD chunks' contribution during the
+         // constraint-generation stage.
+-        let generic_bouncy = set
++        let generic_bouncy = !crate::GHOST_CUBE_NO_JOINTS && set
+             .generic_velocity_constraints_builder
+             .iter()
+             .zip(set.generic_velocity_constraints.iter())
+@@ -627,7 +629,7 @@
+             joint_rows: &self.joint_rows,
+             joint_chunk_rows: &self.joint_chunk_rows,
+             island_bodies,
+-            has_multibodies: !self.velocity_solver.multibody_roots.is_empty(),
++            has_multibodies: !crate::GHOST_CUBE_NO_JOINTS && !self.velocity_solver.multibody_roots.is_empty(),
+             base_params,
+             store,
+             joints: impulse_joints.as_mut_ptr(),
+--- a/src/dynamics/solver/staged_island_solver/joints.rs
++++ b/src/dynamics/solver/staged_island_solver/joints.rs
+@@ -37,6 +37,12 @@
+         joint_indices: &[JointIndex],
+         contact_color_masks: &[u128],
+     ) {
++        if crate::GHOST_CUBE_NO_JOINTS {
++            self.staged_group_joint_layout
++                .resize(self.groups.len(), GroupJointRanges::default());
++            return;
++        }
++
+         // Group boundaries can move without an epoch bump (a component split
+         // keeps the partition key sequence sorted), so the group-major layout
+         // is validated by comparing the body ranges explicitly.
+--- a/src/dynamics/solver/staged_island_solver/solve.rs
++++ b/src/dynamics/solver/staged_island_solver/solve.rs
+@@ -163,11 +163,11 @@
+     // constraint solved on a body wins its velocity residual and contacts must win, else a joint
+     // re-imposed after a heavier body's contacts lets it push through (heavy cube on a spring-hung
+     // ball). Generic constraints exist only single-group; vec lengths are fixed once laid out.
+-    let has_generic_joints = ctx.groups.len() == 1
++    let has_generic_joints = !crate::GHOST_CUBE_NO_JOINTS && ctx.groups.len() == 1
+         && !unsafe { &*ctx.joint_constraints }
+             .generic_velocity_constraints
+             .is_empty();
+-    let has_generic_contacts = ctx.groups.len() == 1
++    let has_generic_contacts = !crate::GHOST_CUBE_NO_JOINTS && ctx.groups.len() == 1
+         && !unsafe { &*ctx.contact_constraints }
+             .generic_velocity_constraints
+             .is_empty();
+@@ -175,35 +175,39 @@
+     // Joint color stages (ascending color id; parallel within a color:
+     // constraints of a color touch pairwise-disjoint bodies). Only this group's
+     // slices of the layout tables participate.
+-    for (_, joint_range) in &ctx.joint_color_ranges[group.joint_colors.clone()] {
+-        let virt = 0..joint_range.end - joint_range.start;
+-        let mut done = 0;
+-        while let Some(claimed) = sync.claim(
+-            stage,
+-            &virt,
+-            stage_batch(virt.end, sync.num_workers),
+-            worker_id,
+-        ) {
+-            let claimed_len = claimed.len();
+-            for idx in claimed {
+-                solve_joint_chunk(joint_range.start + idx);
+-                // Without SIMD, the joint color ranges hold scalar builders.
++    if !crate::GHOST_CUBE_NO_JOINTS {
++        for (_, joint_range) in &ctx.joint_color_ranges[group.joint_colors.clone()] {
++            let virt = 0..joint_range.end - joint_range.start;
++            let mut done = 0;
++            while let Some(claimed) = sync.claim(
++                stage,
++                &virt,
++                stage_batch(virt.end, sync.num_workers),
++                worker_id,
++            ) {
++                let claimed_len = claimed.len();
++                for idx in claimed {
++                    solve_joint_chunk(joint_range.start + idx);
++                    // Without SIMD, the joint color ranges hold scalar builders.
++                }
++                done += claimed_len;
+             }
+-            done += claimed_len;
++            // One completion flush per worker per stage: per-batch RMWs on the
++            // shared counter measurably throttle scalar builds (4x the chunks).
++            sync.complete(stage, done, virt.end);
++            stage = sync.sync(stage, virt.end);
+         }
+-        // One completion flush per worker per stage: per-batch RMWs on the
+-        // shared counter measurably throttle scalar builds (4x the chunks).
+-        sync.complete(stage, done, virt.end);
+-        stage = sync.sync(stage, virt.end);
+     }
+ 
+     // Overflow + generic joints and soft-body particle attachments, solved exclusively by
+     // worker 0 (they write body velocities, so no other worker may access solver bodies
+     // concurrently: they wait at the barrier). Skipped entirely when empty (the jointless case).
+-    if !group.joint_overflow.is_empty() || has_generic_joints || has_attachments {
++    if (!crate::GHOST_CUBE_NO_JOINTS && !group.joint_overflow.is_empty()) || has_generic_joints || has_attachments {
+         if worker_id == 0 {
+-            for joint_id in group.joint_overflow.clone() {
+-                solve_joint(joint_id);
++            if !crate::GHOST_CUBE_NO_JOINTS {
++                for joint_id in group.joint_overflow.clone() {
++                    solve_joint(joint_id);
++                }
+             }
+ 
+             if has_attachments {
+--- a/src/dynamics/solver/staged_island_solver/worker.rs
++++ b/src/dynamics/solver/staged_island_solver/worker.rs
+@@ -51,7 +51,7 @@
+             let claimed_len = claimed.len();
+             for i in claimed {
+                 let handle = ctx.island_bodies[i];
+-                if ctx.has_multibodies {
++                if !crate::GHOST_CUBE_NO_JOINTS && ctx.has_multibodies {
+                     let multibodies = unsafe { &*ctx.multibodies };
+                     if multibodies.rigid_body_link(handle).is_some() {
+                         continue;
+@@ -380,7 +380,7 @@
+                     let solver_bodies = unsafe { &(*ctx.velocity_solver).solver_bodies };
+                     let claimed_len = claimed.len();
+                     for idx in claimed {
+-                        if idx >= group_chunks_len + num_joint_chunks {
++                        if !crate::GHOST_CUBE_NO_JOINTS && idx >= group_chunks_len + num_joint_chunks {
+                             // SAFETY: each builder is claimed by exactly one worker per
+                             // stage and only writes itself (substep-0 GS recording) and
+                             // its own constraint rows.
+@@ -403,7 +403,7 @@
+                             );
+                             continue;
+                         }
+-                        if idx >= group_chunks_len {
++                        if !crate::GHOST_CUBE_NO_JOINTS && idx >= group_chunks_len {
+                             // SIMD joint chunk of this group.
+                             // SAFETY: same as the scalar builders.
+                             let joints = unsafe { &mut *ctx.joint_constraints };
+@@ -450,7 +450,7 @@
+                 if worker_id == 0 {
+                     // Generic (multibody) constraints exist only on the
+                     // single-group path (multibody scenes never split).
+-                    if ctx.groups.len() == 1 {
++                    if !crate::GHOST_CUBE_NO_JOINTS && ctx.groups.len() == 1 {
+                         let joints = unsafe { &mut *ctx.joint_constraints };
+                         let solver_bodies = unsafe { &(*ctx.velocity_solver).solver_bodies };
+                         let JointConstraintsSet {
+@@ -791,7 +791,7 @@
+                 }
+ 
+                 // Generic constraints exist only on the single-group path.
+-                if ctx.groups.len() == 1 {
++                if !crate::GHOST_CUBE_NO_JOINTS && ctx.groups.len() == 1 {
+                     let contacts = unsafe { &mut *ctx.contact_constraints };
+                     let vs = unsafe { &mut *ctx.velocity_solver };
+                     for (builder, c) in contacts
+@@ -866,15 +866,18 @@
+         sync.complete(stage, done, num_chunks + 1);
+ 
+         if worker_id == 0 {
+-            let joints_all: &mut [JointGraphEdge] =
+-                unsafe { core::slice::from_raw_parts_mut(ctx.joints, ctx.num_joints) };
+-            let joint_constraints = unsafe { &mut *ctx.joint_constraints };
+-            joint_constraints.writeback_impulses(joints_all);
++            if !crate::GHOST_CUBE_NO_JOINTS {
++                let joints_all: &mut [JointGraphEdge] =
++                    unsafe { core::slice::from_raw_parts_mut(ctx.joints, ctx.num_joints) };
++                let joint_constraints = unsafe { &mut *ctx.joint_constraints };
++                joint_constraints.writeback_impulses(joints_all);
+ 
+-            let contacts = unsafe { &mut *ctx.contact_constraints };
+-            for c in contacts.generic_velocity_constraints.iter_mut() {
+-                c.writeback_impulses(ctx.store);
++                let contacts = unsafe { &mut *ctx.contact_constraints };
++                for c in contacts.generic_velocity_constraints.iter_mut() {
++                    c.writeback_impulses(ctx.store);
++                }
+             }
++
+             sync.complete(stage, 1, num_chunks + 1);
+         }
+         stage = sync.sync(stage, num_chunks + 1);
+@@ -954,7 +957,7 @@
+             let claimed_len = claimed.len();
+             for i in claimed {
+                 let handle = ctx.island_bodies[i];
+-                if ctx.has_multibodies {
++                if !crate::GHOST_CUBE_NO_JOINTS && ctx.has_multibodies {
+                     let multibodies = unsafe { &*ctx.multibodies };
+                     if multibodies.rigid_body_link(handle).is_some() {
+                         continue;
+@@ -1021,7 +1024,7 @@
+         // (link lookups) while the block below takes it mutably.
+         stage = sync.sync(stage, all_island_bodies.end);
+ 
+-        if worker_id == 0 && ctx.has_multibodies {
++        if !crate::GHOST_CUBE_NO_JOINTS && worker_id == 0 && ctx.has_multibodies {
+             let vs = unsafe { &mut *ctx.velocity_solver };
+             let multibodies = unsafe { &mut *ctx.multibodies };
+             for link in &vs.multibody_roots {
