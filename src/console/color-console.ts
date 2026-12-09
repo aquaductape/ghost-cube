@@ -6,7 +6,7 @@
 
 import { formatOklch, getCssColorSupport, hexAlpha, hexToOklch, oklchToHex, parseColorInput, stripHexAlpha } from '../textures/color';
 import type { ColorInput, CssColorSupport, Oklch } from '../textures/color';
-import { getCssToSvg, isCssBackgroundInput, isSvgMarkup, loadCssToSvg, normalizeCssBackground } from '../textures/css-svg-loader';
+import { getCssToSvg, isCssBackgroundInput, isHtmlMarkup, isSvgMarkup, loadCssToSvg, normalizeCssBackground } from '../textures/css-svg-loader';
 import type { CssToSvgResult, ImageSize } from '../textures/css-svg-loader';
 import { BUILTIN_CUSTOM_BASES, STICKER_TEX_SIZE, THEMES, autoLogoColorForCustom, decodeCustomTheme, encodeCustomTheme, normalizeFaceRot, normalizeLogoOutline } from '../renderer';
 import type { CubeSize } from '../cube';
@@ -33,6 +33,7 @@ export interface ColorPatch {
   finish?: ColorInput;
   css?: string | null;
   svg?: string | null;
+  html?: string | null;
   pattern?: string | null;
   align?: boolean;
   stickerAlign?: boolean;
@@ -235,12 +236,18 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
     };
   };
 
-  const isSurfaceArt = (value: string): boolean => isSvgMarkup(value) || isCssBackgroundInput(value);
+  const isSurfaceArt = (value: string, target: 'stickers' | 'plastic' = 'stickers'): boolean =>
+    isSvgMarkup(value) || isCssBackgroundInput(value) || (target === 'stickers' && isHtmlMarkup(value));
 
-  // Parse a pasted CSS background/gradient/image string or raw <svg> markup into a CustomTheme patch.
+  // Parse a pasted CSS background/gradient/image string, raw <svg>, or live HTML markup into a CustomTheme patch.
   const patchFromArt = (raw: string, target: 'stickers' | 'plastic' = 'stickers'): Partial<CustomTheme> => {
-    const rawSvg = isSvgMarkup(raw);
-    const normalized = rawSvg ? raw.trim() : normalizeCssBackground(raw);
+    const trimmed = raw.trim();
+    if (target === 'stickers' && isHtmlMarkup(trimmed)) {
+      if (typeof window !== 'undefined') window.__ghostEngine?.htmlInCanvas.allowHtmlScripts(trimmed);
+      return { stickers: '#f5f6f8', stickerCss: trimmed, metallic: false };
+    }
+    const rawSvg = isSvgMarkup(trimmed);
+    const normalized = rawSvg ? trimmed : normalizeCssBackground(trimmed);
     const compile = getCssToSvg();
     if (!compile) {
       if (rawSvg && typeof DOMParser !== 'undefined') {
@@ -390,7 +397,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       }
       const rec = input as ColorPatch;
       const patch: Partial<CustomTheme> = {};
-      const artInput = 'svg' in rec ? rec.svg : ('css' in rec ? rec.css : ('pattern' in rec ? rec.pattern : undefined));
+      const artInput = 'html' in rec ? rec.html : ('svg' in rec ? rec.svg : ('css' in rec ? rec.css : ('pattern' in rec ? rec.pattern : undefined)));
       const bodyArtInput = 'bodySvg' in rec ? rec.bodySvg : ('bodyCss' in rec ? rec.bodyCss : ('plasticCss' in rec ? rec.plasticCss : undefined));
       const stickerInput = rec.stickers ?? rec.finish;
       const bodyInput = rec.body ?? rec.plastic;
@@ -427,7 +434,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
         }
       }
       if (bodyInput !== undefined) {
-        if (typeof bodyInput === 'string' && isSurfaceArt(bodyInput)) {
+        if (typeof bodyInput === 'string' && isSurfaceArt(bodyInput, 'plastic')) {
           Object.assign(patch, patchFromArt(bodyInput, 'plastic'));
         } else {
           patch.plastic = resolveColor(bodyInput, 'body');

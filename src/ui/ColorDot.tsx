@@ -3,7 +3,7 @@
 
 import { createEffect } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
-import { getCssToSvg, loadCssToSvg } from '../textures/css-svg-loader';
+import { getCssToSvg, isHtmlMarkup, loadCssToSvg } from '../textures/css-svg-loader';
 import type { ImageSize } from '../textures/css-svg-loader';
 import { STICKER_TEX_SIZE } from '../renderer';
 import { getStickerInset, loadStickerInset } from '../textures/sticker-inset-loader';
@@ -102,7 +102,7 @@ export const ColorDot: VoidComponent<ColorDotProps> = (props) => {
       if (!el) return;
       el.style.setProperty('--dot-bg', color);
       el.querySelector('.dot-svg')?.remove();
-      if (!cssPattern) return;
+      if (!cssPattern || isHtmlMarkup(cssPattern)) return;
       if (inset) {
         const insetMod = getStickerInset();
         if (!insetMod) {

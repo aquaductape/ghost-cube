@@ -732,7 +732,9 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
   });
 
   window.addEventListener('keydown', (event) => {
-    if (event.target instanceof Element && event.target.closest('input, textarea, select, dialog, .color-popover')) return;
+    const pathTarget = typeof event.composedPath === 'function' ? event.composedPath()[0] : event.target;
+    const activeTarget = pathTarget instanceof Element ? pathTarget : (event.target instanceof Element ? event.target : null);
+    if (activeTarget && (activeTarget.closest('input, textarea, select, dialog, .color-popover, [contenteditable]') || activeTarget.id === 'cube-html-sticker')) return;
     const { key } = event;
     if ((event.metaKey || event.ctrlKey) && key.toLowerCase() === 'z') {
       event.preventDefault();

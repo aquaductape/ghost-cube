@@ -10,7 +10,7 @@ import type { ControlSettings, OrbitMode, PickMode } from '../controls';
 import { GhostCube, parseCubeSize } from '../cube';
 import type { CubeSize } from '../cube';
 import { attachHtmlInCanvas } from '../html-in-canvas';
-import type { HtmlInCanvasMode, HtmlInCanvasStatus } from '../html-in-canvas';
+import type { HtmlInCanvasController, HtmlInCanvasMode, HtmlInCanvasStatus } from '../html-in-canvas';
 import { Story } from '../sequences/story';
 
 const SIZE_BOOT_CAP_MS = 1500;
@@ -40,6 +40,7 @@ export interface GhostEngine {
   readonly svg: SVGSVGElement;
   readonly cube: GhostCube;
   readonly consoleCube: ConsoleCube;
+  readonly htmlInCanvas: HtmlInCanvasController;
   readonly input: ControlSettings;
   readonly story: Story;
 }
@@ -77,6 +78,7 @@ export function getOrCreateEngine(): GhostEngine {
       cube.redraw();
     },
     () => cube.renderer.shadowScene,
+    () => cube.renderer.htmlStickerScene,
   );
   cube.renderer.onSurfaceChange = (metallic) => htmlInCanvas.syncMetallic(metallic);
   cube.renderer.onRender = () => htmlInCanvas.requestPaint();
@@ -128,7 +130,7 @@ export function getOrCreateEngine(): GhostEngine {
   });
   welcome();
 
-  const engine: GhostEngine = { svg, cube, consoleCube, input, story };
+  const engine: GhostEngine = { svg, cube, consoleCube, htmlInCanvas, input, story };
   window.__ghostEngine = engine;
   return engine;
 }

@@ -10,8 +10,10 @@ import { AXES, DEG, add, sub, scale, dot, cross, normalize, clamp, mat3 } from '
 import type { Mat3, Vec2, Vec3 } from './math';
 import { chromaForLightness, compositeHex, hexAlpha, hexToOklch, isDarkHex, oklchCss, oklchToRgb, parseHex, stripHexAlpha } from './textures/color';
 import type { Oklch } from './textures/color';
-import { getCssToSvg, loadCssToSvg } from './textures/css-svg-loader';
+import { getCssToSvg, isHtmlMarkup, loadCssToSvg } from './textures/css-svg-loader';
 import type { CssToSvgResult, ImageSize } from './textures/css-svg-loader';
+import { DEFAULT_HTML_STICKER_SETTINGS, parseHtmlStickerSettings } from './textures/html-sticker-compat';
+import type { HtmlStickerFit } from './textures/html-sticker-compat';
 import {
   INSET_SVG_SCALE,
   getStickerInset,
@@ -50,6 +52,45 @@ export interface ShadowScene {
   readonly centerZ: number;
   readonly radius: number;
   readonly opacity: number;
+}
+
+export interface HtmlStickerDraw {
+  readonly pieceIndex: number;
+  readonly faceIndex: number;
+  readonly orderIndex: number;
+  readonly poly: Float32Array;
+  readonly minX: number;
+  readonly minY: number;
+  readonly maxX: number;
+  readonly maxY: number;
+  readonly a: number;
+  readonly b: number;
+  readonly c: number;
+  readonly d: number;
+  readonly e: number;
+  readonly f: number;
+  readonly lit: number;
+  readonly opacity: number;
+}
+
+export interface HtmlOccluderHull {
+  readonly orderIndex: number;
+  readonly minX: number;
+  readonly minY: number;
+  readonly maxX: number;
+  readonly maxY: number;
+  readonly poly: Float32Array;
+}
+
+export interface HtmlStickerScene {
+  readonly html: string | null;
+  readonly inset: boolean;
+  readonly originX: number;
+  readonly originY: number;
+  readonly viewW: number;
+  readonly viewH: number;
+  readonly draws: readonly HtmlStickerDraw[];
+  readonly occluders: readonly HtmlOccluderHull[];
 }
 
 let nextShadowMeshId = 1;
@@ -889,6 +930,8 @@ interface TileNode {
   faceIndex: number;
   frames: readonly [StickerFrame, StickerFrame] | null; // [upright, aligned] for outer tiles
   rotFrames: (StickerFrame | null)[] | null;            // lazily cached rotated frames [aligned*4 + rot]
+  stickerEdgeFrames: readonly [StickerFrame, StickerFrame] | null; // [upright, aligned] fitted to outer sticker edge
+  stickerEdgeRotFrames: (StickerFrame | null)[] | null;            // lazily cached rotated sticker-edge frames
   insetGeom: StickerInsetGeometry | null;               // per-sticker inset contour geometry (outer stickers only)
   insetFrame: StickerFrame | null;                      // 2D local frame for concentric inset SVG (scale = INSET_SVG_SCALE)
   localFrame: StickerFrame | null;                      // 2D local bbox frame for non-linear CSS/SVG per-sticker inset
@@ -1211,6 +1254,10 @@ export class Renderer {
   #customKey = encodeCustomTheme(DEFAULT_CUSTOM_THEME);
   readonly #stickerSlot = makeCssTexSlot('sticker');
   readonly #plasticSlot = makeCssTexSlot('plastic');
+  #stickerHtml: string | null = null;
+  #htmlStickerFit: HtmlStickerFit = DEFAULT_HTML_STICKER_SETTINGS.fit;
+  readonly #htmlPieceDraws: Omit<HtmlStickerDraw, 'orderIndex' | 'opacity'>[][];
+  readonly #htmlPieceHulls: (Omit<HtmlOccluderHull, 'orderIndex'> | null)[];
   #stickerInsetDefs: Element[] = [];
   #stickerInsetSpec: LinearGradientSpec | null = null;
   #stickerInsetCompiledCss: string | null = null;
@@ -1321,6 +1368,8 @@ export class Renderer {
       return r;
     });
     this.#shadowTransforms = new Float32Array(puzzle.pieces.length * 16);
+    this.#htmlPieceDraws = puzzle.pieces.map(() => []);
+    this.#htmlPieceHulls = puzzle.pieces.map(() => null);
     this.#maxRadius = Math.max(
       ...this.#corners.flatMap((cs) => cs.map((v) => Math.hypot(v[0], v[1], v[2]))),
     );
@@ -1346,6 +1395,46 @@ export class Renderer {
     this.#shadow.append(this.#ambient, this.#contact);
     svg.append(this.#gradients, this.#shadow, this.#root);
 
+    // Precompute each shell face's outer sticker bounding box (in both upright and aligned UV
+    // bases) so HTML stickers can zoom cleanly to the outer sticker edge instead of the body edge.
+    interface ShellStickerBounds {
+      midU: number;
+      midV: number;
+      span: number;
+    }
+    const shellStickerBounds: [ShellStickerBounds | null, ShellStickerBounds | null][] = Array.from(
+      { length: 6 },
+      () => [null, null],
+    );
+    for (let s = 0; s < 6; s++) {
+      const bases = [SHELL_UV_UPRIGHT[s], SHELL_UV_ALIGNED[s]] as const;
+      for (let b = 0; b < 2; b++) {
+        const uv = bases[b];
+        let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+        for (const piece of puzzle.pieces) {
+          for (const face of piece.faces) {
+            if (face.shell !== s || !face.sticker) continue;
+            for (const v of face.sticker.top) {
+              const pShell = puzzle.toShellPoint(piece, v);
+              const u = dot(pShell, uv.across);
+              const w = dot(pShell, uv.down);
+              if (u < minU) minU = u;
+              if (u > maxU) maxU = u;
+              if (w < minV) minV = w;
+              if (w > maxV) maxV = w;
+            }
+          }
+        }
+        if (minU < maxU && minV < maxV) {
+          shellStickerBounds[s][b] = {
+            midU: (minU + maxU) * 0.5,
+            midV: (minV + maxV) * 0.5,
+            span: Math.max(maxU - minU, maxV - minV),
+          };
+        }
+      }
+    }
+
     // Paint order inside a piece: tile edges seen from behind, then the faces
     // themselves, then the plastic plates (every edge before any top, so
     // that plates meeting at a corner of the shell hide each other's ends),
@@ -1364,6 +1453,7 @@ export class Renderer {
         const turn = ((p * 7 + f * 13) % 17) / 17 * Math.PI * 2;
         const lean = scale(add(scale(along, Math.cos(turn)), scale(across, Math.sin(turn))), MIRROR_LEAN);
         let frames: readonly [StickerFrame, StickerFrame] | null = null;
+        let stickerEdgeFrames: readonly [StickerFrame, StickerFrame] | null = null;
         let insetGeom: StickerInsetGeometry | null = null;
         let insetFrame: StickerFrame | null = null;
         let localFrame: StickerFrame | null = null;
@@ -1387,6 +1477,25 @@ export class Renderer {
           };
           frames = [makeFrame(SHELL_UV_UPRIGHT[face.shell]), makeFrame(SHELL_UV_ALIGNED[face.shell])];
           if (name === 'sticker') {
+            const makeStickerEdgeFrame = (
+              uv: { across: Vec3; down: Vec3 },
+              bounds: ShellStickerBounds | null,
+            ): StickerFrame => {
+              if (!bounds || bounds.span <= 1e-6) return makeFrame(uv);
+              const edgePxPerCubie = STICKER_TEX_SIZE / bounds.span;
+              return {
+                origin,
+                across: mat3.apply(toLocal, uv.across),
+                down: mat3.apply(toLocal, uv.down),
+                u0: STICKER_TEX_SIZE * 0.5 + (dot(originShell, uv.across) - bounds.midU) * edgePxPerCubie,
+                v0: STICKER_TEX_SIZE * 0.5 + (dot(originShell, uv.down) - bounds.midV) * edgePxPerCubie,
+                pxPerCubie: edgePxPerCubie,
+              };
+            };
+            stickerEdgeFrames = [
+              makeStickerEdgeFrame(SHELL_UV_UPRIGHT[face.shell], shellStickerBounds[face.shell][0]),
+              makeStickerEdgeFrame(SHELL_UV_ALIGNED[face.shell], shellStickerBounds[face.shell][1]),
+            ];
             const uv = SHELL_UV_UPRIGHT[face.shell];
             const uAxis = mat3.apply(toLocal, uv.across);
             const vAxis = mat3.apply(toLocal, uv.down);
@@ -1417,7 +1526,7 @@ export class Renderer {
         return {
           under: part('rim', f), side: part('rim', f), top: part(name, f),
           mode: '', fill: '', sideRim: '', underRim: '', across: null, reflection: null, lean,
-          pieceIndex: p, faceIndex: f, frames, rotFrames: null, insetGeom, insetFrame, localFrame, insetArt: null, edges: null, tex: null,
+          pieceIndex: p, faceIndex: f, frames, rotFrames: null, stickerEdgeFrames, stickerEdgeRotFrames: null, insetGeom, insetFrame, localFrame, insetArt: null, edges: null, tex: null,
           chamferGeom: null, chamfer: null,
         };
       };
@@ -1524,6 +1633,9 @@ export class Renderer {
   }
   get #hasActiveStickerCss(): boolean {
     return this.#theme === 'custom' && !this.#custom.metallic && this.#stickerSlot.active;
+  }
+  get #hasActiveStickerHtml(): boolean {
+    return this.#theme === 'custom' && !this.#custom.metallic && this.#stickerHtml !== null;
   }
   get #hasActiveStickerInsetContour(): boolean {
     return this.#theme === 'custom' && !this.#custom.metallic && Boolean(this.#custom.stickerInset) && this.#stickerInsetSpec !== null;
@@ -2445,34 +2557,56 @@ export class Renderer {
     const plasticCss = activeCustom ? (this.#custom.plasticCss?.trim() ?? '') : '';
 
     if (stickerCss) {
-      if (this.#custom.stickerInset) {
-        const insetMod = getStickerInset();
-        if (!insetMod) {
-          void loadStickerInset().then(() => {
-            if (this.#theme === 'custom' && !this.#custom.metallic) {
-              this.#syncCssPattern();
-              this.#syncSurface();
-              this.onPatternUpdate?.(false);
-            }
-          });
-        } else {
-          const insetSpec = insetMod.parseLinearGradientSpec(stickerCss);
-          if (insetSpec) {
-            this.#compileStickerInset(stickerCss, insetSpec, insetMod);
-          } else {
-            this.#clearStickerInsetDefs();
-            this.#compileCssSlot(this.#stickerSlot, stickerCss);
-            this.#syncAnimDrivers(this.#stickerSlot);
-          }
+      if (isHtmlMarkup(stickerCss)) {
+        this.#destroySlotTextures('sticker');
+        this.#clearStickerInsetDefs();
+        this.#clearCssSlot(this.#stickerSlot);
+        if (this.#stickerHtml !== stickerCss) {
+          this.#stickerHtml = stickerCss;
+          this.#htmlStickerFit = parseHtmlStickerSettings(stickerCss).fit;
+          this.#cssRevision++;
+          this.#drawn.fill(null);
         }
       } else {
-        this.#clearStickerInsetDefs();
-        this.#compileCssSlot(this.#stickerSlot, stickerCss);
-        this.#syncAnimDrivers(this.#stickerSlot);
+        if (this.#stickerHtml !== null) {
+          this.#stickerHtml = null;
+          this.#cssRevision++;
+          this.#drawn.fill(null);
+        }
+        if (this.#custom.stickerInset) {
+          const insetMod = getStickerInset();
+          if (!insetMod) {
+            void loadStickerInset().then(() => {
+              if (this.#theme === 'custom' && !this.#custom.metallic) {
+                this.#syncCssPattern();
+                this.#syncSurface();
+                this.onPatternUpdate?.(false);
+              }
+            });
+          } else {
+            const insetSpec = insetMod.parseLinearGradientSpec(stickerCss);
+            if (insetSpec) {
+              this.#compileStickerInset(stickerCss, insetSpec, insetMod);
+            } else {
+              this.#clearStickerInsetDefs();
+              this.#compileCssSlot(this.#stickerSlot, stickerCss);
+              this.#syncAnimDrivers(this.#stickerSlot);
+            }
+          }
+        } else {
+          this.#clearStickerInsetDefs();
+          this.#compileCssSlot(this.#stickerSlot, stickerCss);
+          this.#syncAnimDrivers(this.#stickerSlot);
+        }
       }
     } else {
       // Tear down texture <use>/<clipPath> and <defs> nodes completely so
       // built-in and solid finishes run with zero leftover SVG/Shadow DOM overhead.
+      if (this.#stickerHtml !== null) {
+        this.#stickerHtml = null;
+        this.#cssRevision++;
+        this.#drawn.fill(null);
+      }
       this.#destroySlotTextures('sticker');
       this.#clearStickerInsetDefs();
       this.#clearCssSlot(this.#stickerSlot);
@@ -2810,6 +2944,45 @@ export class Renderer {
     }
   }
 
+  get htmlStickerScene(): HtmlStickerScene {
+    const html = this.#hasActiveStickerHtml ? this.#stickerHtml : null;
+    if (!html || !this.#viewW || !this.#viewH) {
+      return {
+        html: null,
+        inset: false,
+        originX: this.#viewW * 0.5,
+        originY: this.#viewH * 0.5 + this.offsetY,
+        viewW: this.#viewW,
+        viewH: this.#viewH,
+        draws: [],
+        occluders: [],
+      };
+    }
+    const draws: HtmlStickerDraw[] = [];
+    const occluders: HtmlOccluderHull[] = [];
+    for (let oi = 0; oi < this.#order.length; oi++) {
+      const p = this.#order[oi];
+      const solid = this.#solid[p];
+      if (solid <= 0.02) continue;
+      const h = this.#htmlPieceHulls[p];
+      if (h) occluders.push({ ...h, orderIndex: oi });
+      const list = this.#htmlPieceDraws[p];
+      for (let i = 0; i < list.length; i++) {
+        draws.push({ ...list[i], orderIndex: oi, opacity: solid });
+      }
+    }
+    return {
+      html,
+      inset: Boolean(this.#custom.stickerInset),
+      originX: this.#viewW * 0.5,
+      originY: this.#viewH * 0.5 + this.offsetY,
+      viewW: this.#viewW,
+      viewH: this.#viewH,
+      draws,
+      occluders,
+    };
+  }
+
   get viewHeight(): number { return this.#viewH; }
   get middles(): readonly Vec3[] { return this.#middles; }
   get corners(): readonly (readonly Vec3[])[] { return this.#corners; }
@@ -2987,6 +3160,8 @@ export class Renderer {
       }
       if (solid === 0) {
         this.#drawn[p] = null;
+        this.#htmlPieceDraws[p].length = 0;
+        this.#htmlPieceHulls[p] = null;
         return;
       }
       if (solid > 0 && shadow > 1e-3) {
@@ -3032,6 +3207,49 @@ export class Renderer {
       if (drawn && left === this.#left[p] && same(drawn.world, world) && same(drawn.shift, shift)) return;
       this.#drawn[p] = { world, shift };
       this.#left[p] = left;
+
+      if (this.#hasActiveStickerHtml) {
+        this.#htmlPieceDraws[p].length = 0;
+        const pts: Vec2[] = [];
+        for (const v of this.#corners[p]) {
+          pts.push(this.project(add(mat3.apply(world, v), shift)));
+        }
+        for (const face of piece.faces) {
+          if (face.shell < 0) continue;
+          if (beveledPlastic) {
+            for (const v of face.bevelled.top) pts.push(this.project(add(mat3.apply(world, v), shift)));
+          } else if (face.plate) {
+            for (const v of face.plate.top) pts.push(this.project(add(mat3.apply(world, v), shift)));
+          }
+          if (face.sticker) {
+            const lift = beveledPlastic ? this.#puzzle.bevelLift : 0;
+            for (const v of face.sticker.top) {
+              const sv = lift ? add(v, scale(face.normal, lift)) : v;
+              pts.push(this.project(add(mat3.apply(world, sv), shift)));
+            }
+          }
+        }
+        const ch = pts.length >= 3 ? hull(pts) : [];
+        if (ch.length >= 3) {
+          const poly = new Float32Array(ch.length * 2);
+          let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+          for (let i = 0; i < ch.length; i++) {
+            const hx = ch[i][0], hy = ch[i][1];
+            poly[i * 2] = hx;
+            poly[i * 2 + 1] = hy;
+            if (hx < minX) minX = hx;
+            if (hx > maxX) maxX = hx;
+            if (hy < minY) minY = hy;
+            if (hy > maxY) maxY = hy;
+          }
+          this.#htmlPieceHulls[p] = { minX, minY, maxX, maxY, poly };
+        } else {
+          this.#htmlPieceHulls[p] = null;
+        }
+      } else if (this.#htmlPieceHulls[p] !== null || this.#htmlPieceDraws[p].length > 0) {
+        this.#htmlPieceDraws[p].length = 0;
+        this.#htmlPieceHulls[p] = null;
+      }
 
       piece.faces.forEach((face, f) => {
         const node = this.#nodes[p].faces[f];
@@ -3541,6 +3759,7 @@ export class Renderer {
 
   #usesStickerChamfer(): boolean {
     if (activeMetallicEnv === 'default') return false;
+    if (this.#hasActiveStickerHtml) return false;
     if (this.#theme === 'white') return false;
     if (this.#theme === 'black') return true;
     if (this.#hasActiveStickerCss || this.#hasActiveStickerInsetContour) return true;
@@ -3550,6 +3769,7 @@ export class Renderer {
 
   #usesStickerSheen(): boolean {
     if (activeMetallicEnv === 'default') return false;
+    if (this.#hasActiveStickerHtml) return false;
     if (this.#theme === 'white') return false;
     if (this.#hasActiveStickerCss || this.#hasActiveStickerInsetContour) return false;
     if (this.#theme === 'black') return true;
@@ -4247,6 +4467,69 @@ export class Renderer {
         this.#theme === 'custom' ? (this.#custom.stickerEdge ?? null) : null,
         useStickerSheen,
       ) === 'front';
+    if (stickerShown && node.sticker && face.sticker && this.#hasActiveStickerHtml && face.shell >= 0) {
+      const htmlFrame = this.#custom.stickerInset && node.sticker.localFrame
+        ? node.sticker.localFrame
+        : this.#tileFrame(node.sticker, Boolean(this.#custom.stickerAlign), sRot, this.#htmlStickerFit === 'sticker');
+      if (htmlFrame) {
+        const { origin, across, down, u0, v0, pxPerCubie } = htmlFrame;
+        const step = 0.25;
+        const pxPerStep = step * pxPerCubie;
+        const ox = origin[0], oy = origin[1], oz = origin[2];
+        const fsx = stickerShift[0], fsy = stickerShift[1], fsz = stickerShift[2];
+        const focal = this.focal;
+        const os = focal / (CAMERA - (m6 * ox + m7 * oy + m8 * oz + fsz));
+        const opx = (m0 * ox + m1 * oy + m2 * oz + fsx) * os;
+        const opy = -(m3 * ox + m4 * oy + m5 * oz + fsy) * os;
+
+        const ax3 = ox + across[0] * step, ay3 = oy + across[1] * step, az3 = oz + across[2] * step;
+        const as = focal / (CAMERA - (m6 * ax3 + m7 * ay3 + m8 * az3 + fsz));
+        const apx = (m0 * ax3 + m1 * ay3 + m2 * az3 + fsx) * as;
+        const apy = -(m3 * ax3 + m4 * ay3 + m5 * az3 + fsy) * as;
+
+        const dx3 = ox + down[0] * step, dy3 = oy + down[1] * step, dz3 = oz + down[2] * step;
+        const ds = focal / (CAMERA - (m6 * dx3 + m7 * dy3 + m8 * dz3 + fsz));
+        const dpx = (m0 * dx3 + m1 * dy3 + m2 * dz3 + fsx) * ds;
+        const dpy = -(m3 * dx3 + m4 * dy3 + m5 * dz3 + fsy) * ds;
+
+        const uvA = (apx - opx) / pxPerStep;
+        const uvB = (apy - opy) / pxPerStep;
+        const uvC = (dpx - opx) / pxPerStep;
+        const uvD = (dpy - opy) / pxPerStep;
+        const uvE = opx - u0 * uvA - v0 * uvC;
+        const uvF = opy - u0 * uvB - v0 * uvD;
+
+        const topLen = face.sticker.top.length;
+        const spots = this.#spots;
+        const poly = new Float32Array(topLen * 2);
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (let i = 0, j = 0; i < topLen; i++, j += 2) {
+          const px = spots[j], py = spots[j + 1];
+          poly[j] = px;
+          poly[j + 1] = py;
+          if (px < minX) minX = px;
+          if (px > maxX) maxX = px;
+          if (py < minY) minY = py;
+          if (py > maxY) maxY = py;
+        }
+        this.#htmlPieceDraws[node.sticker.pieceIndex].push({
+          pieceIndex: node.sticker.pieceIndex,
+          faceIndex: node.sticker.faceIndex,
+          poly,
+          minX,
+          minY,
+          maxX,
+          maxY,
+          a: uvA,
+          b: uvB,
+          c: uvC,
+          d: uvD,
+          e: uvE,
+          f: uvF,
+          lit,
+        });
+      }
+    }
     if (stickerShown && node.sticker && face.sticker && useStickerSheen) {
       this.#paintStickerSheen(node.sticker, face.sticker, world, stickerShift, nx, ny, nz, lit, isLight);
     }
@@ -4261,17 +4544,20 @@ export class Renderer {
   // Return the UV frame for an outer tile, lazily rotating `q` clockwise 90° turns
   // in the face's upright right-handed plane so manual rotations stay CW even when
   // seam-aligned mirroring is active. Zero work when `rot === 0`.
-  #tileFrame(node: TileNode, aligned: boolean, rot: number): StickerFrame | null {
-    if (!node.frames) return null;
+  #tileFrame(node: TileNode, aligned: boolean, rot: number, fitStickerEdge = false): StickerFrame | null {
+    const basePair = fitStickerEdge && node.stickerEdgeFrames ? node.stickerEdgeFrames : node.frames;
+    if (!basePair) return null;
     const q = ((rot % 4) + 4) % 4;
-    if (q === 0) return node.frames[aligned ? 1 : 0];
+    if (q === 0) return basePair[aligned ? 1 : 0];
     const idx = (aligned ? 4 : 0) + q;
-    const cache = node.rotFrames ??= new Array<StickerFrame | null>(8).fill(null);
+    const cache = fitStickerEdge
+      ? (node.stickerEdgeRotFrames ??= new Array<StickerFrame | null>(8).fill(null))
+      : (node.rotFrames ??= new Array<StickerFrame | null>(8).fill(null));
     const hit = cache[idx];
     if (hit) return hit;
 
-    const up = node.frames[0];
-    const base = node.frames[aligned ? 1 : 0];
+    const up = basePair[0];
+    const base = basePair[aligned ? 1 : 0];
     const R = up.across;
     const D = up.down;
     const halfPx = STICKER_TEX_SIZE * 0.5;

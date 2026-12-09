@@ -1,16 +1,25 @@
 // Surface customization sub-menu (Stickers / Body): Color picker trigger,
 // Inset toggle + lazy Solid InsetGradientForm, Align faces trigger, and CSS/SVG/color paste bar.
 
-import { Loading, Show, createEffect, createMemo, createSignal, onSettled, useContext } from 'solid-js';
+import { For, Loading, Show, createEffect, createMemo, createSignal, onSettled, useContext } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
 import { hexAlpha, parseColorInput, stripHexAlpha } from '../textures/color';
 import {
   getCssToSvg,
   isCssBackgroundInput,
+  isHtmlMarkup,
   isSvgMarkup,
   loadCssToSvg,
   normalizeCssBackground,
 } from '../textures/css-svg-loader';
+import {
+  HTML_STICKER_VIEWPORT_MAX,
+  HTML_STICKER_VIEWPORT_MIN,
+  parseHtmlStickerSettings,
+  upsertHtmlStickerMeta,
+} from '../textures/html-sticker-compat';
+import type { HtmlStickerScheme, HtmlStickerSettings } from '../textures/html-sticker-compat';
+import { isHtmlInCanvasSupported } from '../html-in-canvas';
 import { STICKER_TEX_SIZE } from '../renderer';
 import type { CustomTheme } from '../renderer';
 import { AppContext } from '../state/app-context';
@@ -51,6 +60,28 @@ export const SurfaceMenu: VoidComponent = () => {
 
   const hideAlign = createMemo(() => !activeCss() || insetOn());
 
+  const activeHtmlSettings = createMemo<HtmlStickerSettings | null>(() => {
+    if (!isStickers()) return null;
+    const css = activeCss();
+    if (!css || !isHtmlMarkup(css)) return null;
+    return parseHtmlStickerSettings(css);
+  });
+
+  const updateHtmlSettings = (patch: Partial<HtmlStickerSettings>): void => {
+    const prev = activeCss();
+    if (!prev || !isHtmlMarkup(prev)) return;
+    const next = upsertHtmlStickerMeta(prev, patch);
+    if (next === prev) return;
+    preservedRawHtml = null;
+    engine.htmlInCanvas.inheritScriptTrust(prev, next);
+    if (theme.theme() !== 'custom') theme.applyTheme('custom');
+    theme.applyCustom({ stickerCss: next }, { immediateFavicon: false });
+  };
+
+  const cycleHtmlScheme = (cur: HtmlStickerScheme): HtmlStickerScheme => (
+    cur === 'light' ? 'dark' : cur === 'dark' ? 'auto' : 'light'
+  );
+
   const [pasteFocused, setPasteFocused] = createSignal(false);
   const syncedCssText = createMemo(() => {
     void theme.surfaceTarget();
@@ -68,6 +99,18 @@ export const SurfaceMenu: VoidComponent = () => {
   let codeTimer: number | undefined;
   let applySeq = 0;
   let insetToggleSeq = 0;
+  // Preserve multi-line HTML (especially <script> newlines / comments) while the
+  // single-line input displays a collapsed preview.
+  let preservedRawHtml: { compact: string; raw: string } | null = null;
+
+  const resolvePreservedCode = (val: string): string => {
+    if (preservedRawHtml && val === preservedRawHtml.compact) return preservedRawHtml.raw;
+    const current = activeCss();
+    if (current && isHtmlMarkup(current) && current.replace(/\s+/g, ' ').trim() === val.trim()) {
+      return current;
+    }
+    return val;
+  };
 
   // Trigger lazy inset chunk load if inset is active with CSS before the module has loaded.
   createEffect(
@@ -99,6 +142,20 @@ export const SurfaceMenu: VoidComponent = () => {
           { immediateFavicon: commit },
         );
       }
+      return;
+    }
+
+    if (stickersMode && isHtmlMarkup(trimmed)) {
+      if (!isHtmlInCanvasSupported()) {
+        if (commit) setInvalidInput(true);
+        return;
+      }
+      engine.htmlInCanvas.allowHtmlScripts(trimmed);
+      if (theme.theme() !== 'custom') theme.applyTheme('custom');
+      theme.applyCustom(
+        { stickers: '#f5f6f8', stickerCss: trimmed, metallic: false, stickerEdge: theme.custom.stickerEdge === 'folded' ? null : theme.custom.stickerEdge },
+        { immediateFavicon: commit },
+      );
       return;
     }
 
@@ -253,7 +310,7 @@ export const SurfaceMenu: VoidComponent = () => {
   const tagInfo = createMemo<{ text: string; invalid: boolean } | null>(() => {
     if (invalidInput()) return { text: 'Invalid', invalid: true };
     const css = activeCss();
-    if (css) return { text: isSvgMarkup(css) ? 'SVG' : 'CSS', invalid: false };
+    if (css) return { text: isHtmlMarkup(css) ? 'HTML' : isSvgMarkup(css) ? 'SVG' : 'CSS', invalid: false };
     if (pasteDraft().trim()) return { text: surfaceHex(), invalid: false };
     return null;
   });
@@ -390,15 +447,16 @@ export const SurfaceMenu: VoidComponent = () => {
             type="button"
             id="surface-edge-folded"
             class={BTN_PILL}
-            disabled={!activeCss()}
+            disabled={!activeCss() || isHtmlMarkup(activeCss() ?? '')}
             aria-pressed={ariaBool(edgeMode() === 'folded')}
             title={
-              activeCss()
+              activeCss() && !isHtmlMarkup(activeCss() ?? '')
                 ? 'Fold pattern seamlessly around raised 3D edge'
                 : 'Paste a CSS/SVG pattern to fold onto edge'
             }
             onClick={() => {
-              if (!activeCss()) return;
+              const css = activeCss();
+              if (!css || isHtmlMarkup(css)) return;
               if (theme.theme() !== 'custom') theme.applyTheme('custom');
               if (isEdgeColorOpen()) theme.closePopover();
               theme.applyCustom(
@@ -474,6 +532,129 @@ export const SurfaceMenu: VoidComponent = () => {
         )}
       </Show>
 
+      <Show when={activeHtmlSettings()}>
+        {(hs) => (
+          <div id="surface-html-settings" class="grid gap-[6px] min-w-0">
+            <div class="flex items-center gap-[5px] min-w-0 flex-wrap">
+              <span class="text-[0.76rem] font-medium text-muted mr-auto pl-[2px] whitespace-nowrap">Viewport</span>
+              <For each={[240, 480, 720, 960] as const}>
+                {(vp) => (
+                  <button
+                    type="button"
+                    class={BTN_PILL}
+                    aria-pressed={ariaBool(hs().viewport === vp)}
+                    title={`Scale virtual ${vp}×${vp}px viewport into 240×240 sticker`}
+                    onClick={() => updateHtmlSettings({ viewport: vp })}
+                  >
+                    {vp}
+                  </button>
+                )}
+              </For>
+              <input
+                id="surface-html-viewport"
+                type="number"
+                min={HTML_STICKER_VIEWPORT_MIN}
+                max={HTML_STICKER_VIEWPORT_MAX}
+                step="20"
+                aria-label="Custom HTML sticker viewport width in pixels"
+                title="Virtual viewport width in px (120–2400)"
+                value={hs().viewport}
+                onInput={(e) => {
+                  const n = Number(e.currentTarget.value);
+                  if (Number.isFinite(n) && n >= HTML_STICKER_VIEWPORT_MIN) {
+                    updateHtmlSettings({ viewport: n });
+                  }
+                }}
+                onBlur={(e) => {
+                  const n = Number(e.currentTarget.value);
+                  if (Number.isFinite(n)) updateHtmlSettings({ viewport: n });
+                }}
+                class="w-[52px] h-[26px] px-[6px] rounded-[7px] border border-line bg-well text-ink font-mono text-[0.72rem] text-center outline-none focus:border-accent [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+              />
+            </div>
+
+            <Show when={!insetOn()}>
+              <div class="flex items-center gap-[5px] min-w-0 flex-wrap">
+                <span class="text-[0.76rem] font-medium text-muted mr-auto pl-[2px] whitespace-nowrap">Fit</span>
+                <button
+                  type="button"
+                  id="surface-html-fit-sticker"
+                  class={BTN_PILL}
+                  aria-pressed={ariaBool(hs().fit === 'sticker')}
+                  title="Zoom HTML sticker to fit the outer sticker edges of each cube face"
+                  onClick={() => updateHtmlSettings({ fit: 'sticker' })}
+                >
+                  Sticker edge
+                </button>
+                <button
+                  type="button"
+                  id="surface-html-fit-body"
+                  class={BTN_PILL}
+                  aria-pressed={ariaBool(hs().fit === 'body')}
+                  title="Span HTML sticker edge-to-edge across the full cube body face"
+                  onClick={() => updateHtmlSettings({ fit: 'body' })}
+                >
+                  Body
+                </button>
+              </div>
+            </Show>
+
+            <div class="flex items-center gap-[5px] min-w-0 flex-wrap">
+              <span class="text-[0.76rem] font-medium text-muted mr-auto pl-[2px] whitespace-nowrap">Compat</span>
+              <button
+                type="button"
+                id="surface-html-alias"
+                class={BTN_PILL}
+                aria-pressed={ariaBool(hs().aliasRoot)}
+                title="Alias :root, html, and body selectors & document.body in Shadow DOM"
+                onClick={() => updateHtmlSettings({ aliasRoot: !hs().aliasRoot })}
+              >
+                Alias
+              </button>
+              <button
+                type="button"
+                id="surface-html-vunits"
+                class={BTN_PILL}
+                aria-pressed={ariaBool(hs().mapViewportUnits)}
+                title="Map vw/vh/dvh/vmin/vmax CSS units & window.innerWidth/innerHeight to sticker viewport"
+                onClick={() => updateHtmlSettings({ mapViewportUnits: !hs().mapViewportUnits })}
+              >
+                vw/vh
+              </button>
+              <button
+                type="button"
+                id="surface-html-scroll"
+                class={BTN_PILL}
+                aria-pressed={ariaBool(hs().scroll)}
+                title="Allow scrolling overflowing HTML sticker content with mouse wheel"
+                onClick={() => updateHtmlSettings({ scroll: !hs().scroll })}
+              >
+                Scroll
+              </button>
+              <button
+                type="button"
+                id="surface-html-reset"
+                class={BTN_PILL}
+                aria-pressed={ariaBool(hs().reset)}
+                title="Apply default box-sizing: border-box and root margin: 0"
+                onClick={() => updateHtmlSettings({ reset: !hs().reset })}
+              >
+                Reset
+              </button>
+              <button
+                type="button"
+                id="surface-html-scheme"
+                class={BTN_PILL}
+                title="Cycle sticker base color scheme (Light / Dark / Auto)"
+                onClick={() => updateHtmlSettings({ scheme: cycleHtmlScheme(hs().scheme) })}
+              >
+                {hs().scheme === 'dark' ? 'Dark' : hs().scheme === 'auto' ? 'Auto' : 'Light'}
+              </button>
+            </div>
+          </div>
+        )}
+      </Show>
+
       <div class="flex items-center min-w-0">
         <div
           id="surface-input-wrap"
@@ -509,19 +690,47 @@ export const SurfaceMenu: VoidComponent = () => {
               event.preventDefault();
               clearTimeout(codeTimer);
               codeTimer = undefined;
+              const curVal = pasteEl.value;
+              const start = pasteEl.selectionStart ?? curVal.length;
+              const end = pasteEl.selectionEnd ?? curVal.length;
+              const trimmedPaste = text.trim();
+              const isFullSelection = start === 0 && end === curVal.length;
+              const isPartialSelection = start !== end && !isFullSelection;
+              const pasteIsHtml = isStickers() && isHtmlMarkup(trimmedPaste);
+              const pasteIsStandalone = pasteIsHtml
+                || isSvgMarkup(trimmedPaste)
+                || isCssBackgroundInput(trimmedPaste)
+                || Boolean(parseColorInput(trimmedPaste));
+              const curIsHtml = isHtmlMarkup(curVal);
+              const curIsStandalone = curIsHtml
+                || isSvgMarkup(curVal)
+                || isCssBackgroundInput(curVal)
+                || Boolean(parseColorInput(curVal));
+              // Replace the entire field when pasting a complete HTML/SVG/CSS/color snippet
+              // without a partial sub-selection (prevents concatenating new HTML onto old HTML).
+              const replaceAll = isFullSelection
+                || !curVal.trim()
+                || (!isPartialSelection && pasteIsStandalone && (curIsHtml || pasteIsHtml || curIsStandalone));
+              const rawNext = replaceAll ? text : curVal.slice(0, start) + text + curVal.slice(end);
               const compact = text.replace(/\r?\n\s*/g, ' ').trim();
-              const start = pasteEl.selectionStart ?? pasteEl.value.length;
-              const end = pasteEl.selectionEnd ?? pasteEl.value.length;
-              const nextVal = pasteEl.value.slice(0, start) + compact + pasteEl.value.slice(end);
+              const nextVal = replaceAll ? compact : curVal.slice(0, start) + compact + curVal.slice(end);
               setLocalDraft(nextVal);
               pasteEl.value = nextVal;
-              const caret = start + compact.length;
+              const caret = replaceAll ? nextVal.length : start + compact.length;
               pasteEl.setSelectionRange(caret, caret);
-              applySurfaceCode(nextVal, { commit: true });
+              if (isStickers() && isHtmlMarkup(rawNext)) {
+                const rawTrimmed = rawNext.trim();
+                preservedRawHtml = { compact: nextVal, raw: rawTrimmed };
+                applySurfaceCode(rawTrimmed, { commit: true });
+              } else {
+                preservedRawHtml = null;
+                applySurfaceCode(nextVal, { commit: true });
+              }
             }}
             onInput={(event) => {
               clearTimeout(codeTimer);
               codeTimer = undefined;
+              preservedRawHtml = null;
               const el = event.currentTarget;
               let val = el.value;
               if (/[\r\n]/.test(val)) {
@@ -543,7 +752,7 @@ export const SurfaceMenu: VoidComponent = () => {
                 event.preventDefault();
                 clearTimeout(codeTimer);
                 codeTimer = undefined;
-                applySurfaceCode(event.currentTarget.value, { commit: true });
+                applySurfaceCode(resolvePreservedCode(event.currentTarget.value), { commit: true });
               }
             }}
             onBlur={(event) => {
@@ -551,7 +760,7 @@ export const SurfaceMenu: VoidComponent = () => {
               if (codeTimer !== undefined) {
                 clearTimeout(codeTimer);
                 codeTimer = undefined;
-                applySurfaceCode(event.currentTarget.value, { commit: true });
+                applySurfaceCode(resolvePreservedCode(event.currentTarget.value), { commit: true });
               }
             }}
           />
@@ -582,6 +791,7 @@ export const SurfaceMenu: VoidComponent = () => {
               onClick={() => {
                 clearTimeout(codeTimer);
                 codeTimer = undefined;
+                preservedRawHtml = null;
                 setInvalidInput(false);
                 setLocalDraft('');
                 applySurfaceCode('', { commit: true });

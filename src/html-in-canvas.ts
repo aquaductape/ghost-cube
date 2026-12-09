@@ -1,22 +1,43 @@
 // Minimal Chrome HTML-in-Canvas (WICG html-in-canvas / #canvas-draw-element)
 // wrapper that renders the live `#cube` SVG inside a `<canvas>` via
-// `ctx.drawElementImage(...)` and layers WebGL2 metallic chrome or glossy
-// ABS/vinyl post-processing when the browser supports the API.
+// `ctx.drawElementImage(...)`, supports true single-DOM cloned interactive HTML
+// stickers via `preserveElementGeometry` + `updateElementGeometry`, and layers
+// WebGL2 metallic chrome or glossy ABS/vinyl + 3D self-shadow post-processing.
 
 import type { Mat3 } from './math';
-import type { MetallicEnv, ShadowScene } from './renderer';
+import { STICKER_TEX_SIZE } from './renderer';
+import type { HtmlStickerDraw, HtmlStickerScene, MetallicEnv, ShadowScene } from './renderer';
 import { createMetallicShader } from './metallic-shader';
 import type { MetallicShaderPass } from './metallic-shader';
+import {
+  DEFAULT_HTML_STICKER_SETTINGS,
+  mountHtmlStickerIntoShadow,
+  parseHtmlStickerSettings,
+  runHtmlStickerScripts,
+  upsertHtmlStickerMeta,
+} from './textures/html-sticker-compat';
+import type { HtmlStickerSettings } from './textures/html-sticker-compat';
 
 export type HtmlInCanvasMode = 'always' | 'metallic' | 'off';
 export type HtmlInCanvasShaderKind = 'metallic' | 'plastic' | 'off';
 
+interface DrawElementOptions {
+  preserveElementGeometry?: boolean;
+}
+
+interface UpdateElementGeometryOptions {
+  canvasTransform?: DOMMatrix;
+}
+
 interface DrawElementCanvas extends HTMLCanvasElement {
   requestPaint?: () => void;
+  updateElementGeometry?: (element: Element, options?: UpdateElementGeometryOptions) => void;
+  clearElementGeometry?: (element: Element) => void;
+  getElementImageDefaultSize?: (element: Element) => { width: number; height: number };
 }
 
 interface DrawElementContext2D extends CanvasRenderingContext2D {
-  drawElementImage(element: Element, dx: number, dy: number): DOMMatrix | void;
+  drawElementImage(element: Element, dx: number, dy: number, options?: DrawElementOptions): DOMMatrix | void;
 }
 
 export interface HtmlInCanvasStatus {
@@ -28,6 +49,7 @@ export interface HtmlInCanvasStatus {
   readonly roundedBevels: boolean;
   readonly paints: number;
   readonly canvas: HTMLCanvasElement | null;
+  readonly htmlStickerElement: HTMLDivElement | null;
 }
 
 export interface HtmlInCanvasController {
@@ -36,7 +58,27 @@ export interface HtmlInCanvasController {
   setShader(enabled: boolean): HtmlInCanvasStatus;
   setRoundedBevels(enabled: boolean): HtmlInCanvasStatus;
   syncMetallic(metallic: boolean): void;
+  allowHtmlScripts(html: string): void;
+  inheritScriptTrust(prevHtml: string, nextHtml: string): void;
   requestPaint(): void;
+}
+
+const LIVE_EVENTS = [
+  'input', 'change', 'click', 'pointerdown', 'pointerup',
+  'pointerover', 'pointerout', 'focusin', 'focusout', 'keyup', 'scroll', 'toggle', 'load',
+] as const;
+
+function pointInPoly(x: number, y: number, poly: Float32Array): boolean {
+  let inside = false;
+  const len = poly.length;
+  for (let i = 0, j = len - 2; i < len; j = i, i += 2) {
+    const xi = poly[i], yi = poly[i + 1];
+    const xj = poly[j], yj = poly[j + 1];
+    if (((yi > y) !== (yj > y)) && (x < ((xj - xi) * (y - yi)) / (yj - yi) + xi)) {
+      inside = !inside;
+    }
+  }
+  return inside;
 }
 
 export function isHtmlInCanvasSupported(): boolean {
@@ -58,6 +100,7 @@ export function attachHtmlInCanvas(
   onEnvChange?: (env: MetallicEnv) => void,
   onRoundedBevelsChange?: (enabled: boolean) => void,
   getShadowScene?: () => ShadowScene,
+  getHtmlStickerScene?: () => HtmlStickerScene,
 ): HtmlInCanvasController {
   const supported = isHtmlInCanvasSupported();
   let mode: HtmlInCanvasMode = 'always';
@@ -77,6 +120,36 @@ export function attachHtmlInCanvas(
   let shader: MetallicShaderPass | null = null;
   let lastEnv: MetallicEnv = 'default';
 
+  // Single live DOM element cloned across all visible stickers when HTML sticker mode is active.
+  let htmlHost: HTMLDivElement | null = null;
+  let htmlShadow: ShadowRoot | null = null;
+  let htmlMo: MutationObserver | null = null;
+  let htmlAnimRaf = 0;
+  let htmlPostMountRaf = 0;
+  let htmlRetryRaf = 0;
+  let stageRetryRaf = 0;
+  let stageRetryCount = 0;
+  let mountedHtml: string | null = null;
+  let mountedHtmlDomKey: string | null = null;
+  let mountedHtmlSettings: HtmlStickerSettings | null = null;
+  let mountedHtmlViewportEl: HTMLElement | null = null;
+  let mountedHtmlScrollEl: HTMLElement | null = null;
+  let mountedHtmlRootEl: HTMLElement | null = null;
+  let suspendedSnapEl: HTMLElement | null = null;
+  let suspendedSnapPrev = '';
+  let suspendedSnapTimer: number | undefined;
+  // Offscreen bitmap snapshot of `htmlHost`: rasterized via `drawElementImage` at most
+  // once per HTML change/animation tick, then GPU-blitted across all visible stickers via
+  // `drawImage` so spinning/twisting the cube never replays the DOM paint list 27-54x/frame.
+  let htmlCacheCanvas: HTMLCanvasElement | null = null;
+  let htmlCacheCtx: CanvasRenderingContext2D | null = null;
+  let htmlSnapshotDirty = true;
+  let htmlCacheReady = false;
+  let disposeHtmlScripts: (() => void) | null = null;
+  let lastHtmlScene: HtmlStickerScene | null = null;
+  let activeStickerKey: string | null = null;
+  const trustedScriptHtml = new Set<string>();
+
   const syncEnv = (): void => {
     const nextEnv: MetallicEnv = active && shaderEnabled && !shaderFailed
       ? (isLightScheme() ? 'light' : 'dark')
@@ -89,6 +162,7 @@ export function attachHtmlInCanvas(
 
   const onSchemeChange = (): void => {
     syncEnv();
+    if (htmlHost) htmlSnapshotDirty = true;
     requestPaint();
   };
 
@@ -112,6 +186,7 @@ export function attachHtmlInCanvas(
       roundedBevels,
       paints,
       canvas,
+      htmlStickerElement: htmlHost,
     };
   };
 
@@ -136,20 +211,598 @@ export function attachHtmlInCanvas(
 
   const requestPaint = (): void => {
     if (!active || !canvas) return;
+    const html = getHtmlStickerScene?.().html ?? null;
+    syncHtmlStickerDom(html);
     if (typeof canvas.requestPaint === 'function') canvas.requestPaint();
     else onPaint();
   };
 
+  const stopHtmlAnimLoop = (): void => {
+    if (htmlAnimRaf) {
+      cancelAnimationFrame(htmlAnimRaf);
+      htmlAnimRaf = 0;
+    }
+  };
+
+  const hasActiveTimedHtmlAnimation = (): boolean => {
+    if (!htmlShadow) return false;
+    const video = htmlShadow.querySelector('video');
+    if (video && !video.paused && !video.ended) return true;
+    if (typeof htmlShadow.getAnimations !== 'function') return false;
+    // Ignore paused/finished animations and scroll/view-driven timelines (which only
+    // advance on scroll events, not wall-clock frames).
+    const ScrollTL = (globalThis as { ScrollTimeline?: new (...args: never[]) => unknown }).ScrollTimeline;
+    for (const anim of htmlShadow.getAnimations()) {
+      if (anim.playState !== 'running') continue;
+      if (ScrollTL && anim.timeline instanceof ScrollTL) continue;
+      return true;
+    }
+    return false;
+  };
+
+  const scheduleHtmlAnimPump = (): void => {
+    if (!htmlAnimRaf && active && htmlShadow && htmlHost) {
+      htmlAnimRaf = requestAnimationFrame(pumpHtmlAnimations);
+    }
+  };
+
+  const markHtmlDirty = (): void => {
+    htmlSnapshotDirty = true;
+    requestPaint();
+    scheduleHtmlAnimPump();
+  };
+
+  const onLiveHtmlActivity = (): void => {
+    markHtmlDirty();
+  };
+
+  const onFontsLoaded = (): void => {
+    if (htmlHost) markHtmlDirty();
+  };
+
+  const pumpHtmlAnimations = (): void => {
+    htmlAnimRaf = 0;
+    if (!active || !htmlShadow || !htmlHost) return;
+    if (!hasActiveTimedHtmlAnimation()) return;
+    if (document.visibilityState !== 'hidden') {
+      htmlSnapshotDirty = true;
+      requestPaint();
+    }
+    htmlAnimRaf = requestAnimationFrame(pumpHtmlAnimations);
+  };
+
+  const clearHtmlScripts = (): void => {
+    disposeHtmlScripts?.();
+    disposeHtmlScripts = null;
+  };
+
+  const restoreSuspendedSnap = (): void => {
+    clearTimeout(suspendedSnapTimer);
+    suspendedSnapTimer = undefined;
+    if (suspendedSnapEl) {
+      suspendedSnapEl.style.scrollSnapType = suspendedSnapPrev;
+      suspendedSnapEl = null;
+      suspendedSnapPrev = '';
+      if (htmlHost) markHtmlDirty();
+    }
+  };
+
+  const scheduleHtmlRetry = (): void => {
+    if (!htmlRetryRaf && active && htmlHost) {
+      htmlRetryRaf = requestAnimationFrame(() => {
+        htmlRetryRaf = 0;
+        if (active && htmlHost) requestPaint();
+      });
+    }
+  };
+
+  const scheduleStageRetry = (): void => {
+    if (!stageRetryRaf && active && canvas) {
+      stageRetryRaf = requestAnimationFrame(() => {
+        stageRetryRaf = 0;
+        if (active && canvas) requestPaint();
+      });
+    }
+  };
+
+  const destroyHtmlSticker = (): void => {
+    stopHtmlAnimLoop();
+    if (htmlPostMountRaf) { cancelAnimationFrame(htmlPostMountRaf); htmlPostMountRaf = 0; }
+    if (htmlRetryRaf) { cancelAnimationFrame(htmlRetryRaf); htmlRetryRaf = 0; }
+    clearHtmlScripts();
+    restoreSuspendedSnap();
+    htmlMo?.disconnect();
+    htmlMo = null;
+    if (htmlShadow) {
+      for (const evt of LIVE_EVENTS) htmlShadow.removeEventListener(evt, onLiveHtmlActivity, true);
+    }
+    if (htmlHost && canvas) {
+      canvas.clearElementGeometry?.(htmlHost);
+    }
+    htmlHost?.remove();
+    htmlHost = null;
+    htmlShadow = null;
+    mountedHtml = null;
+    mountedHtmlDomKey = null;
+    mountedHtmlSettings = null;
+    mountedHtmlViewportEl = null;
+    mountedHtmlScrollEl = null;
+    mountedHtmlRootEl = null;
+    htmlCacheCanvas = null;
+    htmlCacheCtx = null;
+    htmlSnapshotDirty = true;
+    htmlCacheReady = false;
+    activeStickerKey = null;
+    lastHtmlScene = null;
+  };
+
+  const applyHtmlStickerGeometry = (draw: HtmlStickerDraw | null, scene: HtmlStickerScene): void => {
+    if (!canvas || !htmlHost) return;
+    if (!draw || typeof canvas.updateElementGeometry !== 'function') {
+      canvas.clearElementGeometry?.(htmlHost);
+      return;
+    }
+    canvas.updateElementGeometry(htmlHost, {
+      canvasTransform: new DOMMatrix([
+        draw.a, draw.b, draw.c, draw.d,
+        draw.e + scene.originX, draw.f + scene.originY,
+      ]),
+    });
+  };
+
+  const syncHtmlStickerDom = (html: string | null): boolean => {
+    if (!canvas) return false;
+    if (!html) {
+      if (htmlHost) destroyHtmlSticker();
+      return false;
+    }
+    if (html === mountedHtml && htmlHost && htmlShadow) return false;
+    // Toggling `fit` only changes UV scale on the cube faces, not the Shadow DOM or scripts.
+    const domKey = upsertHtmlStickerMeta(html, { fit: DEFAULT_HTML_STICKER_SETTINGS.fit });
+    if (domKey === mountedHtmlDomKey && htmlHost && htmlShadow) {
+      mountedHtml = html;
+      if (mountedHtmlSettings) {
+        mountedHtmlSettings = { ...mountedHtmlSettings, fit: parseHtmlStickerSettings(html).fit };
+      }
+      return false;
+    }
+
+    let created = false;
+    if (!htmlHost || !htmlShadow) {
+      const host = document.createElement('div');
+      host.id = 'cube-html-sticker';
+      host.setAttribute('drawable', '');
+      const shadow = host.attachShadow({ mode: 'open' });
+      for (const evt of LIVE_EVENTS) shadow.addEventListener(evt, onLiveHtmlActivity, true);
+      canvas.append(host);
+      htmlHost = host;
+      htmlShadow = shadow;
+      created = true;
+    }
+
+    stopHtmlAnimLoop();
+    if (htmlPostMountRaf) { cancelAnimationFrame(htmlPostMountRaf); htmlPostMountRaf = 0; }
+    if (htmlRetryRaf) { cancelAnimationFrame(htmlRetryRaf); htmlRetryRaf = 0; }
+    clearHtmlScripts();
+    restoreSuspendedSnap();
+    htmlMo?.disconnect();
+    mountedHtml = html;
+    mountedHtmlDomKey = domKey;
+    htmlSnapshotDirty = true;
+    htmlCacheReady = false;
+    activeStickerKey = null;
+
+    const shadow = htmlShadow;
+    const allowScripts = trustedScriptHtml.has(html.trim());
+    const mounted = mountHtmlStickerIntoShadow(shadow, html, {
+      allowScripts,
+      onAsyncUpdate: markHtmlDirty,
+    });
+    mountedHtmlSettings = mounted.settings;
+    mountedHtmlViewportEl = mounted.viewportEl;
+    mountedHtmlScrollEl = mounted.htmlEl;
+    mountedHtmlRootEl = mounted.rootEl;
+
+    htmlMo = new MutationObserver(() => markHtmlDirty());
+    htmlMo.observe(shadow, { subtree: true, childList: true, attributes: true, characterData: true });
+
+    if (mounted.scripts.length > 0) {
+      disposeHtmlScripts = runHtmlStickerScripts(shadow, mounted, mounted.scripts, {
+        onRequestPaint: markHtmlDirty,
+      });
+    }
+
+    // Re-capture on the next animation frame after Blink lays out & paints the new Shadow DOM,
+    // so replacing HTML or cold-loading never freezes a pre-layout/stale snapshot.
+    htmlPostMountRaf = requestAnimationFrame(() => {
+      htmlPostMountRaf = 0;
+      if (active && htmlHost) markHtmlDirty();
+    });
+
+    scheduleHtmlAnimPump();
+    return created;
+  };
+
+  const hitTestHtmlSticker = (clientX: number, clientY: number): HtmlStickerDraw | null => {
+    if (!canvas || !lastHtmlScene || !lastHtmlScene.html) return null;
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    const cssX = (clientX - rect.left) * (canvas.clientWidth / rect.width);
+    const cssY = (clientY - rect.top) * (canvas.clientHeight / rect.height);
+    const vx = cssX - lastHtmlScene.originX;
+    const vy = cssY - lastHtmlScene.originY;
+    const { draws, occluders } = lastHtmlScene;
+
+    for (let i = draws.length - 1; i >= 0; i--) {
+      const d = draws[i];
+      if (vx < d.minX || vx > d.maxX || vy < d.minY || vy > d.maxY) continue;
+      if (!pointInPoly(vx, vy, d.poly)) continue;
+      let occluded = false;
+      for (let k = occluders.length - 1; k >= 0; k--) {
+        const occ = occluders[k];
+        if (occ.orderIndex <= d.orderIndex) break;
+        if (vx < occ.minX || vx > occ.maxX || vy < occ.minY || vy > occ.maxY) continue;
+        if (pointInPoly(vx, vy, occ.poly)) {
+          occluded = true;
+          break;
+        }
+      }
+      if (!occluded) return d;
+    }
+    return null;
+  };
+
+  const onCanvasPointerMove = (event: PointerEvent): void => {
+    if (!htmlHost || !lastHtmlScene || !lastHtmlScene.html) return;
+    if (event.buttons !== 0) return;
+    const hit = hitTestHtmlSticker(event.clientX, event.clientY);
+    const nextKey = hit ? `${hit.pieceIndex}:${hit.faceIndex}` : null;
+    if (!nextKey && htmlShadow?.activeElement) return;
+    if (nextKey === activeStickerKey) return;
+    activeStickerKey = nextKey;
+    applyHtmlStickerGeometry(hit, lastHtmlScene);
+  };
+
+  const onCanvasPointerDown = (event: PointerEvent): void => {
+    if (!htmlHost || !lastHtmlScene || !lastHtmlScene.html) return;
+    const hit = hitTestHtmlSticker(event.clientX, event.clientY);
+    const nextKey = hit ? `${hit.pieceIndex}:${hit.faceIndex}` : null;
+    if (nextKey !== activeStickerKey) {
+      activeStickerKey = nextKey;
+      applyHtmlStickerGeometry(hit, lastHtmlScene);
+    }
+  };
+
+  const isOverCubeBody = (clientX: number, clientY: number): boolean => {
+    if (!canvas || !lastHtmlScene || !lastHtmlScene.html) return false;
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return false;
+    const cssX = (clientX - rect.left) * (canvas.clientWidth / rect.width);
+    const cssY = (clientY - rect.top) * (canvas.clientHeight / rect.height);
+    const vx = cssX - lastHtmlScene.originX;
+    const vy = cssY - lastHtmlScene.originY;
+    const { occluders } = lastHtmlScene;
+    for (let k = occluders.length - 1; k >= 0; k--) {
+      const occ = occluders[k];
+      if (vx < occ.minX || vx > occ.maxX || vy < occ.minY || vy > occ.maxY) continue;
+      if (pointInPoly(vx, vy, occ.poly)) return true;
+    }
+    return false;
+  };
+
+  const canScrollAxis = (el: HTMLElement, dx: number, dy: number): boolean => {
+    const cs = getComputedStyle(el);
+    if (Math.abs(dy) >= Math.abs(dx) && dy !== 0) {
+      const oy = cs.overflowY;
+      if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay') && el.scrollHeight > el.clientHeight + 1) {
+        if (dy > 0) return el.scrollTop < el.scrollHeight - el.clientHeight - 0.5;
+        return el.scrollTop > 0.5;
+      }
+    }
+    if (dx !== 0) {
+      const ox = cs.overflowX;
+      if ((ox === 'auto' || ox === 'scroll' || ox === 'overlay') && el.scrollWidth > el.clientWidth + 1) {
+        if (dx > 0) return el.scrollLeft < el.scrollWidth - el.clientWidth - 0.5;
+        return el.scrollLeft > 0.5;
+      }
+    }
+    // Also allow vertical scroll if dy was non-zero alongside larger dx.
+    if (dy !== 0) {
+      const oy = cs.overflowY;
+      if ((oy === 'auto' || oy === 'scroll' || oy === 'overlay') && el.scrollHeight > el.clientHeight + 1) {
+        if (dy > 0) return el.scrollTop < el.scrollHeight - el.clientHeight - 0.5;
+        return el.scrollTop > 0.5;
+      }
+    }
+    return false;
+  };
+
+  const resolveStickerScrollTarget = (
+    hit: HtmlStickerDraw | null,
+    clientX: number,
+    clientY: number,
+    dx: number,
+    dy: number,
+  ): HTMLElement | null => {
+    if (!mountedHtmlScrollEl) return null;
+    const candidates: HTMLElement[] = [];
+
+    // 1. If we hit a specific sticker, map pointer -> virtual viewport (u, v) and check
+    //    deepest scrollable descendants under that point first (e.g. inner feeds/carousels).
+    if (hit && canvas && lastHtmlScene && mountedHtmlRootEl && mountedHtmlViewportEl && mountedHtmlSettings) {
+      const rect = canvas.getBoundingClientRect();
+      const vpRect = mountedHtmlViewportEl.getBoundingClientRect();
+      const det = hit.a * hit.d - hit.b * hit.c;
+      if (rect.width > 0 && rect.height > 0 && vpRect.width > 0 && vpRect.height > 0 && Math.abs(det) > 1e-6) {
+        const cssX = (clientX - rect.left) * (canvas.clientWidth / rect.width);
+        const cssY = (clientY - rect.top) * (canvas.clientHeight / rect.height);
+        const rx = cssX - lastHtmlScene.originX - hit.e;
+        const ry = cssY - lastHtmlScene.originY - hit.f;
+        const u240 = (hit.d * rx - hit.c * ry) / det;
+        const v240 = (-hit.b * rx + hit.a * ry) / det;
+        const vpScale = mountedHtmlSettings.viewport / STICKER_TEX_SIZE;
+        const vpX = u240 * vpScale;
+        const vpY = v240 * vpScale;
+        const sx = mountedHtmlSettings.viewport / vpRect.width;
+        const sy = mountedHtmlSettings.viewport / vpRect.height;
+
+        const innerHits: HTMLElement[] = [];
+        for (const el of mountedHtmlRootEl.querySelectorAll<HTMLElement>('*')) {
+          if (el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1) continue;
+          const er = el.getBoundingClientRect();
+          const left = (er.left - vpRect.left) * sx;
+          const top = (er.top - vpRect.top) * sy;
+          const right = (er.right - vpRect.left) * sx;
+          const bottom = (er.bottom - vpRect.top) * sy;
+          if (vpX >= left && vpX <= right && vpY >= top && vpY <= bottom) {
+            innerHits.push(el);
+          }
+        }
+        // Deepest DOM descendants come last in `querySelectorAll` order.
+        for (let i = innerHits.length - 1; i >= 0; i--) candidates.push(innerHits[i]);
+      }
+    }
+
+    // 2. Check `body` (`#html-sticker-root`) and `html` (`#html-sticker-html`).
+    if (mountedHtmlRootEl) candidates.push(mountedHtmlRootEl);
+    candidates.push(mountedHtmlScrollEl);
+
+    for (const el of candidates) {
+      if (canScrollAxis(el, dx, dy)) return el;
+    }
+
+    // 3. Fallback: if the page hides overflow on html/body and puts scrolling on a single
+    //    inner container, find any scrollable descendant that can move in (dx, dy).
+    if (mountedHtmlRootEl) {
+      for (const el of mountedHtmlRootEl.querySelectorAll<HTMLElement>('*')) {
+        if (canScrollAxis(el, dx, dy)) return el;
+      }
+    }
+    return mountedHtmlScrollEl;
+  };
+
+  const onCanvasWheel = (event: WheelEvent): void => {
+    if (!mountedHtmlSettings?.scroll || !mountedHtmlScrollEl || event.ctrlKey || event.metaKey) return;
+    const hit = hitTestHtmlSticker(event.clientX, event.clientY);
+    if (!hit && !isOverCubeBody(event.clientX, event.clientY)) return;
+    const unitPx = event.deltaMode === 1
+      ? 40
+      : event.deltaMode === 2
+        ? mountedHtmlSettings.viewport
+        : 1;
+    const scale = (mountedHtmlSettings.viewport / STICKER_TEX_SIZE) * unitPx;
+    const dx = event.deltaX * scale;
+    const dy = event.deltaY * scale;
+
+    const target = resolveStickerScrollTarget(hit, event.clientX, event.clientY, dx, dy);
+    if (!target) return;
+
+    // Suspend mandatory scroll-snap during active wheel/trackpad ticks so small
+    // deltas don't snap back to 0 every frame; restore shortly after scrolling stops.
+    if (suspendedSnapEl && suspendedSnapEl !== target) restoreSuspendedSnap();
+    if (suspendedSnapEl === target) {
+      clearTimeout(suspendedSnapTimer);
+      suspendedSnapTimer = window.setTimeout(restoreSuspendedSnap, 180);
+    } else if (getComputedStyle(target).scrollSnapType !== 'none') {
+      suspendedSnapEl = target;
+      suspendedSnapPrev = target.style.scrollSnapType;
+      target.style.scrollSnapType = 'none';
+      suspendedSnapTimer = window.setTimeout(restoreSuspendedSnap, 180);
+    }
+
+    // Use `behavior: 'instant'` so CSS `html { scroll-behavior: smooth }` doesn't
+    // restart a slow eased scroll animation on every wheel/trackpad tick.
+    target.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+    event.preventDefault();
+    event.stopPropagation();
+    markHtmlDirty();
+  };
+
+  const ensureHtmlSnapshot = (host: HTMLDivElement): HTMLCanvasElement | null => {
+    if (!canvas || !ctx) return null;
+    const defSize = canvas.getElementImageDefaultSize?.(host);
+    const w = Math.round(defSize && defSize.width > 0 ? defSize.width : STICKER_TEX_SIZE * (window.devicePixelRatio || 1));
+    const h = Math.round(defSize && defSize.height > 0 ? defSize.height : STICKER_TEX_SIZE * (window.devicePixelRatio || 1));
+    if (w <= 0 || h <= 0 || canvas.width < w || canvas.height < h) return null;
+
+    if (!htmlCacheCanvas || !htmlCacheCtx) {
+      htmlCacheCanvas = document.createElement('canvas');
+      htmlCacheCanvas.width = w;
+      htmlCacheCanvas.height = h;
+      htmlCacheCtx = htmlCacheCanvas.getContext('2d');
+      htmlSnapshotDirty = true;
+      htmlCacheReady = false;
+    } else if (htmlCacheCanvas.width !== w || htmlCacheCanvas.height !== h) {
+      htmlCacheCanvas.width = w;
+      htmlCacheCanvas.height = h;
+      htmlSnapshotDirty = true;
+      htmlCacheReady = false;
+    }
+    if (!htmlCacheCtx) return null;
+
+    if (htmlSnapshotDirty || !htmlCacheReady) {
+      ctx.reset();
+      ctx.drawElementImage(host, 0, 0, { preserveElementGeometry: true });
+      htmlCacheCtx.clearRect(0, 0, w, h);
+      htmlCacheCtx.drawImage(canvas, 0, 0, w, h, 0, 0, w, h);
+      htmlSnapshotDirty = false;
+      htmlCacheReady = true;
+    }
+    return htmlCacheCanvas;
+  };
+
+  const drawHtmlStickers = (scene: HtmlStickerScene, snapshot: HTMLCanvasElement | null): void => {
+    if (!canvas || !ctx || !htmlHost || !scene.html || !scene.viewW || !scene.viewH) return;
+    const scaleX = canvas.width / scene.viewW;
+    const scaleY = canvas.height / scene.viewH;
+    // `drawElementImage` renders the element at its physical device-pixel bitmap size
+    // (`getElementImageDefaultSize`, e.g. 480×480 on 2× Retina), so divide the 2×2 linear
+    // transform by the element's device-pixel ratio to map 240×240 CSS px 1:1 onto the face.
+    const defSize = canvas.getElementImageDefaultSize?.(htmlHost);
+    const elemScaleX = defSize && defSize.width > 0 ? defSize.width / STICKER_TEX_SIZE : scaleX;
+    const elemScaleY = defSize && defSize.height > 0 ? defSize.height / STICKER_TEX_SIZE : scaleY;
+    const uxScale = scaleX / elemScaleX;
+    const uyScale = scaleY / elemScaleX;
+    const vxScale = scaleX / elemScaleY;
+    const vyScale = scaleY / elemScaleY;
+    const ox = scene.originX;
+    const oy = scene.originY;
+    const { draws, occluders } = scene;
+    let activeDraw: HtmlStickerDraw | null = null;
+
+    for (let i = 0; i < draws.length; i++) {
+      const d = draws[i];
+      if (activeStickerKey && `${d.pieceIndex}:${d.faceIndex}` === activeStickerKey) {
+        activeDraw = d;
+      }
+      const poly = d.poly;
+      if (poly.length < 6) continue;
+
+      ctx.save();
+      if (d.opacity < 0.999) ctx.globalAlpha = d.opacity;
+
+      // Clip to the rounded sticker polygon.
+      ctx.beginPath();
+      ctx.moveTo((poly[0] + ox) * scaleX, (poly[1] + oy) * scaleY);
+      for (let j = 2; j < poly.length; j += 2) {
+        ctx.lineTo((poly[j] + ox) * scaleX, (poly[j + 1] + oy) * scaleY);
+      }
+      ctx.closePath();
+      ctx.clip();
+
+      // Mask out each closer piece silhouette individually: combining multiple overlapping
+      // occluders in one `evenodd` path flips parity back to visible wherever two foreground
+      // pieces overlap each other on screen.
+      for (let k = occluders.length - 1; k >= 0; k--) {
+        const occ = occluders[k];
+        if (occ.orderIndex <= d.orderIndex) break;
+        if (occ.maxX < d.minX || occ.minX > d.maxX || occ.maxY < d.minY || occ.minY > d.maxY) continue;
+        const op = occ.poly;
+        if (op.length < 6) continue;
+        ctx.beginPath();
+        ctx.rect(0, 0, canvas.width, canvas.height);
+        ctx.moveTo((op[0] + ox) * scaleX, (op[1] + oy) * scaleY);
+        for (let m = 2; m < op.length; m += 2) {
+          ctx.lineTo((op[m] + ox) * scaleX, (op[m + 1] + oy) * scaleY);
+        }
+        ctx.closePath();
+        ctx.clip('evenodd');
+      }
+
+      // Clone the single live HTML element onto this sticker using its exact 2D affine UV matrix.
+      ctx.setTransform(
+        d.a * uxScale, d.b * uyScale,
+        d.c * vxScale, d.d * vyScale,
+        (d.e + ox) * scaleX, (d.f + oy) * scaleY,
+      );
+      if (snapshot) {
+        ctx.drawImage(snapshot, 0, 0);
+      } else {
+        ctx.drawElementImage(htmlHost, 0, 0, { preserveElementGeometry: true });
+      }
+
+      // Apply subtle directional 3D face shading matching the rest of the cube.
+      if (d.lit < 0.72 || d.lit > 0.78) {
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        if (d.lit < 0.72) {
+          const alpha = ((0.72 - d.lit) / 0.72) * 0.30;
+          ctx.fillStyle = `rgba(0,0,0,${alpha.toFixed(3)})`;
+        } else {
+          const alpha = ((d.lit - 0.78) / 0.22) * 0.065;
+          ctx.fillStyle = `rgba(255,255,255,${alpha.toFixed(3)})`;
+        }
+        ctx.fillRect(
+          (d.minX + ox) * scaleX - 1,
+          (d.minY + oy) * scaleY - 1,
+          (d.maxX - d.minX) * scaleX + 2,
+          (d.maxY - d.minY) * scaleY + 2,
+        );
+      }
+      ctx.restore();
+    }
+
+    // Keep the native interaction target locked to the hovered/focused sticker (or front-most default).
+    applyHtmlStickerGeometry(activeDraw, scene);
+  };
+
   const onPaint = (): void => {
     if (!active || !canvas || !ctx || !stage) return;
+    // While `data-boot-wait` hides `#cube-canvas` via `visibility: hidden`, Blink has no
+    // cached paint record for `stage`; wait until `data-boot-wait` clears (observed by `schemeMo`).
+    if (document.documentElement.hasAttribute('data-boot-wait')) return;
     if (!canvas.width || !canvas.height) syncSize();
     if (!canvas.width || !canvas.height) return;
+
+    const htmlScene = getHtmlStickerScene?.() ?? null;
+    const justMountedHtml = syncHtmlStickerDom(htmlScene?.html ?? null);
+    lastHtmlScene = htmlScene?.html ? htmlScene : null;
+
+    let htmlSnapshot: HTMLCanvasElement | null = null;
+    let htmlNeedsRetry = false;
+    if (htmlScene?.html && htmlHost) {
+      if (justMountedHtml) {
+        htmlNeedsRetry = true;
+      } else {
+        try {
+          htmlSnapshot = ensureHtmlSnapshot(htmlHost);
+        } catch (snapErr) {
+          if (snapErr instanceof DOMException && snapErr.name === 'InvalidStateError') {
+            htmlSnapshotDirty = true;
+            htmlCacheReady = false;
+            htmlNeedsRetry = true;
+          } else {
+            throw snapErr;
+          }
+        }
+      }
+    }
+
     ctx.reset();
     try {
       const transform = ctx.drawElementImage(stage, 0, 0);
+      stageRetryCount = 0;
       // Chrome 145–156 returns a DOMMatrix to keep DOM hit-testing synced;
       // Chrome 157+ returns void and synchronizes automatically.
       if (transform) stage.style.transform = transform.toString();
+
+      if (htmlScene?.html && htmlHost) {
+        if (htmlNeedsRetry) {
+          // Wait one paint cycle so Blink caches the new drawable child's paint record.
+          scheduleHtmlRetry();
+        } else {
+          try {
+            drawHtmlStickers(htmlScene, htmlSnapshot);
+          } catch (htmlErr) {
+            if (htmlErr instanceof DOMException && htmlErr.name === 'InvalidStateError') {
+              htmlSnapshotDirty = true;
+              htmlCacheReady = false;
+              scheduleHtmlRetry();
+            } else {
+              throw htmlErr;
+            }
+          }
+        }
+      }
 
       const pass = ensureShader();
       if (pass) {
@@ -170,6 +823,11 @@ export function attachHtmlInCanvas(
       }
       paints++;
     } catch (err) {
+      if (err instanceof DOMException && err.name === 'InvalidStateError' && stageRetryCount < 30) {
+        stageRetryCount++;
+        scheduleStageRetry();
+        return;
+      }
       console.warn('[html-in-canvas] drawElementImage failed; falling back to SVG:', err);
       unmount();
       mode = 'off';
@@ -203,6 +861,9 @@ export function attachHtmlInCanvas(
     paints = 0;
 
     nextCanvas.addEventListener('paint', onPaint);
+    nextCanvas.addEventListener('pointermove', onCanvasPointerMove, { capture: true });
+    nextCanvas.addEventListener('pointerdown', onCanvasPointerDown, { capture: true });
+    nextCanvas.addEventListener('wheel', onCanvasWheel, { capture: true, passive: false });
     syncSize();
 
     ro = new ResizeObserver(([entry]) => {
@@ -217,11 +878,12 @@ export function attachHtmlInCanvas(
     }
 
     schemeMo = new MutationObserver(onSchemeChange);
-    schemeMo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-scheme'] });
+    schemeMo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-scheme', 'data-boot-wait'] });
     if (typeof matchMedia === 'function') {
       schemeMql = matchMedia('(prefers-color-scheme: light)');
       schemeMql.addEventListener('change', onSchemeChange);
     }
+    document.fonts?.addEventListener('loadingdone', onFontsLoaded);
 
     syncEnv();
     syncDataset();
@@ -231,7 +893,13 @@ export function attachHtmlInCanvas(
 
   const unmount = (): void => {
     if (!active || !canvas) return;
+    if (stageRetryRaf) { cancelAnimationFrame(stageRetryRaf); stageRetryRaf = 0; }
+    stageRetryCount = 0;
+    destroyHtmlSticker();
     canvas.removeEventListener('paint', onPaint);
+    canvas.removeEventListener('pointermove', onCanvasPointerMove, { capture: true });
+    canvas.removeEventListener('pointerdown', onCanvasPointerDown, { capture: true });
+    canvas.removeEventListener('wheel', onCanvasWheel, { capture: true });
     ro?.disconnect();
     ro = null;
     schemeMo?.disconnect();
@@ -240,6 +908,7 @@ export function attachHtmlInCanvas(
       schemeMql.removeEventListener('change', onSchemeChange);
       schemeMql = null;
     }
+    document.fonts?.removeEventListener('loadingdone', onFontsLoaded);
     shader?.dispose();
     shader = null;
     canvas.before(svg);
@@ -289,6 +958,17 @@ export function attachHtmlInCanvas(
       reconcile();
       syncEnv();
       if (active) requestPaint();
+    },
+    allowHtmlScripts(html: string): void {
+      const trimmed = html.trim();
+      if (trimmed) trustedScriptHtml.add(trimmed);
+    },
+    inheritScriptTrust(prevHtml: string, nextHtml: string): void {
+      const prev = prevHtml.trim();
+      const next = nextHtml.trim();
+      if (prev && next && trustedScriptHtml.has(prev)) {
+        trustedScriptHtml.add(next);
+      }
     },
     requestPaint,
   };

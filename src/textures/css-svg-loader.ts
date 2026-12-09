@@ -12,6 +12,8 @@ const CSS_DECL_RE = /(?:^|[;{\s])(?:--[a-z0-9_-]+|(?:-webkit-)?background(?:-(?:
 const CSS_IMAGE_FN_RE = /(?:-(?:webkit|moz|o)-)?(?:repeating-)?(?:linear|radial|conic)-gradient\s*\(|\burl\s*\(/i;
 export const SVG_PROLOG_RE = /^(?:\s*(?:<\?xml[\s\S]*?\?>|<!DOCTYPE[\s\S]*?>|<!--[\s\S]*?-->))*\s*/i;
 export const SVG_ROOT_RE = /^<svg\b([^>]*)>([\s\S]*)<\/svg\s*>$/i;
+const HTML_LEADING_COMMENTS_RE = /^(?:\s*<!--[\s\S]*?-->)*\s*/;
+const HTML_START_RE = /^<(?:!doctype\s+html\b|[a-z][a-z0-9-]*(?=[\s/>]))/i;
 
 // True when a string is standalone `<svg ...>...</svg>` markup.
 export function isSvgMarkup(raw: string): boolean {
@@ -19,9 +21,17 @@ export function isSvgMarkup(raw: string): boolean {
   return SVG_ROOT_RE.test(body);
 }
 
+// True when a string is HTML markup (e.g. `<div>...</div>`, `<style>...`) rather than SVG or CSS.
+export function isHtmlMarkup(raw: string): boolean {
+  if (isSvgMarkup(raw)) return false;
+  const body = raw.replace(HTML_LEADING_COMMENTS_RE, '').trim();
+  if (!body || !HTML_START_RE.test(body)) return false;
+  return body.includes('>');
+}
+
 // True when a string looks like CSS background/gradient/image declarations or values.
 export function isCssBackgroundInput(raw: string): boolean {
-  if (isSvgMarkup(raw)) return false;
+  if (isSvgMarkup(raw) || isHtmlMarkup(raw)) return false;
   const clean = raw.replace(/\/\*[\s\S]*?\*\//g, '').trim();
   if (!clean) return false;
   return CSS_DECL_RE.test(clean) || CSS_IMAGE_FN_RE.test(clean);

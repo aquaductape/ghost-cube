@@ -6,7 +6,7 @@ import { createSignal, createStore, onSettled } from 'solid-js';
 import { isHexColor, stripHexAlpha } from '../textures/color';
 import { installLazyColorConsole } from '../console/console-loader';
 import type { MainSlots, MenuView } from '../console/color-console';
-import { loadCssToSvg, onCssToSvgLoaded } from '../textures/css-svg-loader';
+import { isHtmlMarkup, loadCssToSvg, onCssToSvgLoaded } from '../textures/css-svg-loader';
 import { setFavicon } from '../textures/favicon';
 import {
   BUILTIN_CUSTOM_BASES,
@@ -620,6 +620,9 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
     const item = savedNow.find((entry) => entry.code === code);
     if (!item) return false;
     touchSavedColor(code);
+    if (item.stickerCss && isHtmlMarkup(item.stickerCss)) {
+      engine.htmlInCanvas.allowHtmlScripts(item.stickerCss);
+    }
     applyCustom(item);
     applyTheme('custom');
     return true;
@@ -722,6 +725,9 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
         history.replaceState(null, '', clean.toString());
       } catch { /* ignore history restrictions */ }
     } else {
+      if (customNow.stickerCss && isHtmlMarkup(customNow.stickerCss)) {
+        engine.htmlInCanvas.allowHtmlScripts(customNow.stickerCss);
+      }
       applyCustom(customNow, { save: false });
       applyTheme(themeNow, false);
     }
@@ -730,15 +736,18 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
     if (themeNow === 'custom' && !customNow.metallic) {
       const sCss = customNow.stickerCss?.trim() ?? '';
       const pCss = customNow.plasticCss?.trim() ?? '';
+      const sIsHtml = Boolean(sCss && isHtmlMarkup(sCss));
       const needed: Promise<unknown>[] = [];
-      if (sCss && customNow.stickerInset) {
-        needed.push(
-          loadStickerInset().then((mod) => (
-            mod.parseLinearGradientSpec(sCss) ? null : loadCssToSvg()
-          )),
-        );
-      } else if (sCss) {
-        needed.push(loadCssToSvg());
+      if (sCss && !sIsHtml) {
+        if (customNow.stickerInset) {
+          needed.push(
+            loadStickerInset().then((mod) => (
+              mod.parseLinearGradientSpec(sCss) ? null : loadCssToSvg()
+            )),
+          );
+        } else {
+          needed.push(loadCssToSvg());
+        }
       }
       if (pCss) needed.push(loadCssToSvg());
       if (needed.length) {

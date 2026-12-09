@@ -670,12 +670,20 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
             </pre>
           </details>
 
-          <a
-            href="./dev-gradients.html"
-            class="block mt-[8px] pt-[7px] border-t border-dashed border-line text-muted no-underline font-[550] hover:text-ink"
-          >
-            CSS → SVG Gradient Lab →
-          </a>
+          <div class="mt-[8px] pt-[7px] border-t border-dashed border-line grid gap-[5px]">
+            <a
+              href="./dev-gradients.html"
+              class="block text-muted no-underline font-[550] hover:text-ink"
+            >
+              CSS → SVG Gradient Lab →
+            </a>
+            <a
+              href="./dev-html-stickers.html"
+              class="block text-muted no-underline font-[550] hover:text-ink"
+            >
+              HTML Sticker Lab →
+            </a>
+          </div>
         </div>
       </Show>
 

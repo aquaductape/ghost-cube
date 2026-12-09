@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ghost Cube — HTML Sticker Lab (Dev)</title>
+  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
+  <script>
+    try {
+      const s = localStorage.getItem('ghost-cube-scheme');
+      if (s === 'light' || s === 'dark') document.documentElement.dataset.scheme = s;
+    } catch {}
+  </script>
+  <link rel="stylesheet" href="./styles/dev-gradients.css">
+</head>
+<body>
+  <div id="lab-root"></div>
+  <script type="module" src="./src/dev/html-sticker-lab-main.tsx"></script>
+</body>
+</html>
