@@ -24,6 +24,7 @@ import {
 } from '../textures/html-sticker-compat';
 import type { HtmlStickerFit, HtmlStickerScheme, HtmlStickerSettings } from '../textures/html-sticker-compat';
 import { ariaBool } from '../ui/styles';
+import { registerPreviewProperties } from './sticker-preview-properties';
 
 const STORAGE_KEY = 'ghost-cube-dev-html-lab-v2';
 const COLLECTION_STORAGE_KEY = 'ghost-cube-dev-html-lab-collection-v1';
@@ -1116,6 +1117,7 @@ export const HtmlStickerLab: VoidComponent = () => {
   let previewHostEl: HTMLDivElement | undefined;
   let previewShadow: ShadowRoot | null = null;
   let previewMo: MutationObserver | null = null;
+  let disposePreviewProperties: (() => void) | null = null;
   let disposePreviewScripts: (() => void) | null = null;
 
   const cleanupPreviewRuntime = (): void => {
@@ -1123,6 +1125,8 @@ export const HtmlStickerLab: VoidComponent = () => {
     previewMo = null;
     disposePreviewScripts?.();
     disposePreviewScripts = null;
+    disposePreviewProperties?.();
+    disposePreviewProperties = null;
   };
 
   const renderPreview = (
@@ -1151,6 +1155,7 @@ export const HtmlStickerLab: VoidComponent = () => {
       interactiveScrollSurface: true,
       onAsyncUpdate: bumpPaint,
     });
+    disposePreviewProperties = registerPreviewProperties(shadow);
 
     previewMo = new MutationObserver(() => bumpPaint());
     previewMo.observe(shadow, { subtree: true, childList: true, attributes: true, characterData: true });
