@@ -4,7 +4,7 @@
 
 import { createSignal, createStore, onSettled } from 'solid-js';
 import { isHexColor, stripHexAlpha } from '../textures/color';
-import { createColorConsole } from '../console/color-console';
+import { installLazyColorConsole } from '../console/console-loader';
 import type { MainSlots, MenuView } from '../console/color-console';
 import { loadCssToSvg, onCssToSvgLoaded } from '../textures/css-svg-loader';
 import { setFavicon } from '../textures/favicon';
@@ -772,7 +772,7 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
     onCssToSvgLoaded(bumpPattern);
     onStickerInsetLoaded(bumpPattern);
 
-    Object.assign(window.cube, createColorConsole({
+    const disposeColorConsole = installLazyColorConsole(engine.consoleCube, {
       getSize: () => cube.size,
       getTheme: () => themeNow,
       getCustom: () => ({ ...customNow }),
@@ -792,11 +792,12 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
       reorderMainSlots,
       setMenuView,
       copyText,
-    }));
+    });
 
     return () => {
       clearTimeout(faviconTimer);
       clearTimeout(shareResetTimer);
+      disposeColorConsole();
       cube.removeEventListener('pattern', onPattern);
       cube.removeEventListener('sizechange', onSizeChange);
     };

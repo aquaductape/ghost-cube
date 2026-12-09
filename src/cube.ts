@@ -16,8 +16,8 @@ import { BUILTIN_CUSTOM_BASES, Renderer, encodeCustomTheme } from './renderer';
 import type { CustomTheme, Staged, ThemeName } from './renderer';
 import { BURST, BURST_SECONDS, KICK, KICK_AXIS, OPENING_SECONDS, SNAP, burstAt, kickAt, openingAt } from './sequences/opening';
 import { CELEBRATE_ECHOES, CELEBRATE_SECONDS, celebrateAt } from './sequences/celebration';
-import { CubeletView, SliceView, inspectCube } from './console/console';
-import type { Facing, FacingFrame } from './console/console';
+import type { CubeletView, Facing, FacingFrame, SliceView } from './console/console';
+import { createSliceShim, getCubeletViews, runInspectCube, upgradeCubeSlices } from './console/console-loader';
 import { randomStateScramble, solveGhostCube } from './puzzles/solver';
 import { prepareResetSolver, requestResetSolution } from './puzzles/reset-solver-client';
 import type { BreakController, BreakInit, BreakSimulation } from './physics/break-loader';
@@ -305,17 +305,18 @@ export class GhostCube extends EventTarget {
   // The player's own moves since the last shuffle. Undo works through these.
   readonly history: Twist[] = [];
 
-  // Cuber-style slice accessors for console inspection and scripting:
-  //   cube.inspect()   cube.front.inspect()   cube.front.northEast.inspect()
-  readonly front = new SliceView(this, 'front');
-  readonly up = new SliceView(this, 'up');
-  readonly right = new SliceView(this, 'right');
-  readonly down = new SliceView(this, 'down');
-  readonly left = new SliceView(this, 'left');
-  readonly back = new SliceView(this, 'back');
-  readonly standing = new SliceView(this, 'standing');
-  readonly middle = new SliceView(this, 'middle');
-  readonly equator = new SliceView(this, 'equator');
+  // Cuber-style slice accessors for console inspection and scripting.
+  // Plain object shims keep DevTools autocomplete working before the lazy console
+  // bundle loads, then upgrade in-place to full `SliceView` instances once loaded.
+  front: SliceView = createSliceShim(this, 'front');
+  up: SliceView = createSliceShim(this, 'up');
+  right: SliceView = createSliceShim(this, 'right');
+  down: SliceView = createSliceShim(this, 'down');
+  left: SliceView = createSliceShim(this, 'left');
+  back: SliceView = createSliceShim(this, 'back');
+  standing: SliceView = createSliceShim(this, 'standing');
+  middle: SliceView = createSliceShim(this, 'middle');
+  equator: SliceView = createSliceShim(this, 'equator');
 
   // Everything played before that, shuffles included. Only rewinding goes back this far.
   readonly #earlier: Twist[] = [];
@@ -370,6 +371,7 @@ export class GhostCube extends EventTarget {
   // out for anyone who has asked their system for less motion.
   constructor(svg: SVGSVGElement, { opening = !window.matchMedia('(prefers-reduced-motion: reduce)').matches } = {}) {
     super();
+    upgradeCubeSlices(this);
     this.#svg = svg;
     if (opening) this.#opening = { start: null };
     this.#renderer = new Renderer(svg, this.#puzzle);
@@ -470,6 +472,9 @@ export class GhostCube extends EventTarget {
     const prevFitScale = prev.fitScale;
     const prevTexMode = prev.texInstanceMode;
     const prevOnPatternUpdate = prev.onPatternUpdate;
+    const prevOnSurfaceChange = prev.onSurfaceChange;
+    const prevOnRender = prev.onRender;
+    const prevRoundedBevels = prev.roundedBevels;
 
     prev.dispose();
 
@@ -478,6 +483,9 @@ export class GhostCube extends EventTarget {
     next.showLogos = prevShowLogos;
     next.texInstanceMode = prevTexMode;
     next.onPatternUpdate = prevOnPatternUpdate;
+    next.onSurfaceChange = prevOnSurfaceChange;
+    next.onRender = prevOnRender;
+    next.setRoundedBevels(prevRoundedBevels);
     next.setCustomTheme(prevCustom);
     next.setTheme(prevTheme);
     next.setZoom(prevZoom);
@@ -555,6 +563,7 @@ export class GhostCube extends EventTarget {
     return Math.abs(this.renderer.zoom - 1) < 1e-6 && this.view.every((v, i) => Math.abs(v - this.#homeView[i]) < 1e-6);
   }
   get straining(): boolean { return !!this.#strain?.dragging; }
+  redraw(): void { this.#dirty = true; }
 
   // Briefly pause first-frame rendering while an initial ?size=5x5 or ?color=
   // pattern chunk finishes loading (capped so slow networks never stall).
@@ -692,9 +701,7 @@ export class GhostCube extends EventTarget {
     if (this.puzzle.is3x3) prepareResetSolver();
     return true;
   }
-  get cubelets(): CubeletView[] {
-    return this.puzzle.pieces.map((p) => new CubeletView(this, p)).sort((a, b) => a.id - b.id);
-  }
+  get cubelets(): CubeletView[] { return getCubeletViews(this); }
   get corners(): CubeletView[] { return this.cubelets.filter((c) => c.type === 'corner'); }
   get edges(): CubeletView[] { return this.cubelets.filter((c) => c.type === 'edge'); }
   get centers(): CubeletView[] { return this.cubelets.filter((c) => c.type === 'center'); }
@@ -702,8 +709,8 @@ export class GhostCube extends EventTarget {
 
   // ───── Public API ─────
 
-  // Print the puzzle's state to the console.
-  inspect(): void { inspectCube(this); }
+  // Print the puzzle's state to the console (lazy-loads the ASCII inspector on first use).
+  inspect(): void | Promise<void> { return runInspectCube(this); }
 
   // cube.twist("R U R' U'") or Cuber lowercase anticlockwise: cube.twist('rdRD'.multiply(6))
   // Letters are relative to how the puzzle is facing you when each move starts;

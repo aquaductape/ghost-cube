@@ -52,6 +52,7 @@ export class Puzzle {
   readonly #ghostMods: readonly number[];
   // Optional shell centre shift in mechanism coordinates (0 for centred cubes).
   readonly shellOffset: Vec3;
+  readonly bevelLift: number;
   readonly frame: Mat3;
   readonly pieces: Piece[];
   // Per non-center Y layer: 1 = at its ghost offset, 0 = aligned (0 for layers with 0 ghost).
@@ -98,6 +99,7 @@ export class Puzzle {
     const yStep = this.stepAngle(1);
     this.#ghostMods = this.ghosts.map((g) => mod(g, yStep));
     this.shellOffset = config.shellOffset ? [...config.shellOffset] : [0, 0, 0];
+    this.bevelLift = config.chrome.raise - config.plate.raise;
     this.offset = this.ghosts.map((g) => (Math.abs(g) > TOL ? 1 : 0));
     this.frame = mechanismFrame(config);
     this.pieces = buildPieces(this.frame, config).map((shape) => ({ ...shape, pos: shape.home, rot: mat3.identity() }));

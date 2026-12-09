@@ -3,12 +3,14 @@
 // so Solid HMR reloads of UI components never duplicate or reset the 3D puzzle.
 
 import { CSS_COLOR_SUPPORT } from '../textures/color';
-import { welcome } from '../console/console';
+import { loadConsoleBundle, watchDevToolsOpen, welcome } from '../console/console-loader';
 import type { ColorCommand, ColorConsoleApi } from '../console/color-console';
 import { ORBIT_MODES, PICK_MODES, attachControls } from '../controls';
 import type { ControlSettings, OrbitMode, PickMode } from '../controls';
 import { GhostCube, parseCubeSize } from '../cube';
 import type { CubeSize } from '../cube';
+import { attachHtmlInCanvas } from '../html-in-canvas';
+import type { HtmlInCanvasMode, HtmlInCanvasStatus } from '../html-in-canvas';
 import { Story } from '../sequences/story';
 
 const SIZE_BOOT_CAP_MS = 1500;
@@ -20,6 +22,11 @@ export function requestedUrlSize(): CubeSize | null {
 export type ConsoleCube = GhostCube & {
   color: ColorCommand;
   colors: ColorConsoleApi;
+  readonly htmlInCanvas: HtmlInCanvasStatus;
+  setHtmlInCanvas(mode: HtmlInCanvasMode): HtmlInCanvasStatus;
+  setShader(enabled: boolean): HtmlInCanvasStatus;
+  setMetallicShader(enabled: boolean): HtmlInCanvasStatus;
+  setRoundedBevels(enabled: boolean): HtmlInCanvasStatus;
 };
 
 declare global {
@@ -32,6 +39,7 @@ declare global {
 export interface GhostEngine {
   readonly svg: SVGSVGElement;
   readonly cube: GhostCube;
+  readonly consoleCube: ConsoleCube;
   readonly input: ControlSettings;
   readonly story: Story;
 }
@@ -56,6 +64,23 @@ export function getOrCreateEngine(): GhostEngine {
   const sharedSize = requestedUrlSize();
   const sharedCustomSize = sharedSize !== null && sharedSize !== '3x3';
   const cube = new GhostCube(svg, sharedCustomSize ? { opening: false } : undefined);
+  const htmlInCanvas = attachHtmlInCanvas(
+    svg,
+    () => cube.renderer.resize(),
+    () => cube.view,
+    (env) => {
+      cube.renderer.setMetallicEnv(env);
+      cube.redraw();
+    },
+    (enabled) => {
+      cube.renderer.setRoundedBevels(enabled);
+      cube.redraw();
+    },
+    () => cube.renderer.shadowScene,
+  );
+  cube.renderer.onSurfaceChange = (metallic) => htmlInCanvas.syncMetallic(metallic);
+  cube.renderer.onRender = () => htmlInCanvas.requestPaint();
+  htmlInCanvas.syncMetallic(cube.renderer.isPlated);
   if (sharedCustomSize) {
     cube.setBootHold(true, 'size');
     let capTimer: number | undefined;
@@ -83,10 +108,27 @@ export function getOrCreateEngine(): GhostEngine {
     right: requireEl<HTMLElement>('#story .right'),
   });
 
-  window.cube = cube as ConsoleCube;
+  const consoleCube = cube as ConsoleCube;
+  Object.defineProperty(consoleCube, 'htmlInCanvas', {
+    get: () => htmlInCanvas.status(),
+    enumerable: true,
+    configurable: true,
+  });
+  consoleCube.setHtmlInCanvas = (mode: HtmlInCanvasMode) => htmlInCanvas.setMode(mode);
+  consoleCube.setShader = (enabled: boolean) => htmlInCanvas.setShader(enabled);
+  consoleCube.setMetallicShader = (enabled: boolean) => htmlInCanvas.setShader(enabled);
+  consoleCube.setRoundedBevels = (enabled: boolean) => htmlInCanvas.setRoundedBevels(enabled);
+
+  // Plain value assignment keeps Chrome DevTools `throwOnSideEffect` autocomplete
+  // working immediately for `cube.`, `cube.front.`, and `cube.colors.` even before
+  // the lazy console bundle has loaded.
+  window.cube = consoleCube;
+  watchDevToolsOpen(() => {
+    void loadConsoleBundle();
+  });
   welcome();
 
-  const engine: GhostEngine = { svg, cube, input, story };
+  const engine: GhostEngine = { svg, cube, consoleCube, input, story };
   window.__ghostEngine = engine;
   return engine;
 }
