@@ -9,8 +9,7 @@ import type { BreakInit, BreakSimulation, BreakStepResult } from './break-physic
 export type { BreakInit, BreakSimulation, BreakStepResult };
 export type BreakPhysicsModule = typeof import('./break-physics');
 
-// Shared structural contract satisfied by both the Rapier3D 3×3 break physics
-// and the lazy-loaded bare-minimum 5×5 break simulation.
+// Shared contract for the Rapier simulation and the minimal break animation.
 export interface BreakController {
   readonly repairing: boolean;
   readonly turntableYaw: number;

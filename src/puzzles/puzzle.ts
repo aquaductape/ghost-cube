@@ -115,6 +115,16 @@ export class Puzzle {
     return this.axisStep[axis] * QUARTER;
   }
 
+  // The outer layer travels the same distance at every puzzle size.
+  spreadOffset(pos: Vec3, spread: number): Vec3 {
+    const [radiusX, radiusY, radiusZ] = this.radii;
+    return [
+      radiusX ? (pos[0] * spread) / radiusX : 0,
+      radiusY ? (pos[1] * spread) / radiusY : 0,
+      radiusZ ? (pos[2] * spread) / radiusZ : 0,
+    ];
+  }
+
   isOuter(layer: number, axis = 1): boolean { return Math.abs(layer) === this.radii[axis]; }
 
   signSlot(layer: number, axis = 1): number {
