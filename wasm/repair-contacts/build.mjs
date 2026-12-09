@@ -7,16 +7,17 @@ import { fileURLToPath } from 'node:url';
 const directory = fileURLToPath(new URL('.', import.meta.url));
 const optimizer = fileURLToPath(new URL('../../node_modules/binaryen/bin/wasm-opt', import.meta.url));
 const scratch = mkdtempSync(join(tmpdir(), 'ghost-repair-contacts-'));
-const raw = join(scratch, 'contacts.wasm');
+const target = 'wasm32-unknown-unknown';
+const raw = join(directory, 'target', target, 'release', 'ghost_cube_repair_contacts.wasm');
 const optimized = join(scratch, 'optimized.wasm');
 const options = { cwd: directory, stdio: 'inherit' };
 const pending = new URL(`repair-contacts.${process.pid}.tmp`, import.meta.url);
 try {
-  execFileSync('rustc', [
-    '--edition', '2024', '--crate-type', 'cdylib', '--target', 'wasm32-unknown-unknown',
-    '-C', 'opt-level=3', '-C', 'lto=fat', '-C', 'panic=abort', '-C', 'strip=symbols',
-    'contacts.rs', '-o', raw,
-  ], options);
+  // The pinned toolchain gates rebuilding std without panic formatting.
+  execFileSync('cargo', [
+    '-Z', 'build-std=std,panic_abort', 'build', '--locked', '--release',
+    '--target', target, '--target-dir', 'target',
+  ], { ...options, env: { ...process.env, RUSTC_BOOTSTRAP: '1' } });
   execFileSync(process.execPath, [
     optimizer, raw, '-O3', '--enable-bulk-memory', '--enable-nontrapping-float-to-int', '--enable-sign-ext',
     '--strip-debug', '--strip-producers', '--strip-target-features',

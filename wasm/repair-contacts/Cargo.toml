@@ -1,0 +1,21 @@
+cargo-features = ["panic-immediate-abort"]
+
+[package]
+name = "ghost-cube-repair-contacts"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "contacts.rs"
+crate-type = ["cdylib"]
+
+# Keep the contact solver tuned for speed. Size-optimize the runtime it links in.
+[profile.release]
+opt-level = 3
+lto = "fat"
+panic = "immediate-abort"
+strip = "symbols"
+
+[profile.release.package."*"]
+opt-level = "z"
