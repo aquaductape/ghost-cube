@@ -2,7 +2,7 @@
 // plus CSS Color Level 4 feature detection, automatic cube colour fallbacks,
 // and full opaque colour-space conversions (no alpha) for the colour picker.
 
-import { clamp } from './math';
+import { clamp } from '../math';
 
 export type Rgb = readonly [number, number, number];
 export type Vec3Color = readonly [number, number, number];

@@ -9,21 +9,21 @@
 
 import { AXES, DEG, QUARTER, add, cross, ease, clamp, length, mat3, normalize, scale, sub } from './math';
 import type { Easing, Mat3, Vec2, Vec3 } from './math';
-import { GHOST } from './geometry';
-import { Puzzle } from './puzzle';
-import type { LayerSigns, Piece } from './puzzle';
+import { GHOST } from './puzzles/geometry';
+import { Puzzle } from './puzzles/puzzle';
+import type { LayerSigns, Piece } from './puzzles/puzzle';
 import { BUILTIN_CUSTOM_BASES, Renderer, encodeCustomTheme } from './renderer';
 import type { CustomTheme, Staged, ThemeName } from './renderer';
-import { BURST, BURST_SECONDS, KICK, KICK_AXIS, OPENING_SECONDS, SNAP, burstAt, kickAt, openingAt } from './opening';
-import { CELEBRATE_ECHOES, CELEBRATE_SECONDS, celebrateAt } from './celebration';
-import { CubeletView, SliceView, inspectCube } from './console';
-import type { Facing, FacingFrame } from './console';
-import { randomStateScramble, solveGhostCube } from './solver';
-import type { BreakController, BreakSimulation } from './break-loader';
-import { getBreakPhysics, loadBreakPhysics } from './break-loader';
-import { getGhost2x2x3, loadGhost2x2x3 } from './ghost2x2x3-loader';
-import { getGhost4x4, loadGhost4x4 } from './ghost4x4-loader';
-import { getGhost5x5, loadGhost5x5 } from './ghost5x5-loader';
+import { BURST, BURST_SECONDS, KICK, KICK_AXIS, OPENING_SECONDS, SNAP, burstAt, kickAt, openingAt } from './sequences/opening';
+import { CELEBRATE_ECHOES, CELEBRATE_SECONDS, celebrateAt } from './sequences/celebration';
+import { CubeletView, SliceView, inspectCube } from './console/console';
+import type { Facing, FacingFrame } from './console/console';
+import { randomStateScramble, solveGhostCube } from './puzzles/solver';
+import type { BreakController, BreakSimulation } from './physics/break-loader';
+import { getBreakPhysics, loadBreakPhysics } from './physics/break-loader';
+import { getGhost2x2x3, loadGhost2x2x3 } from './puzzles/ghost2x2x3-loader';
+import { getGhost4x4, loadGhost4x4 } from './puzzles/ghost4x4-loader';
+import { getGhost5x5, loadGhost5x5 } from './puzzles/ghost5x5-loader';
 
 export type CubeSize = `${number}x${number}` | `${number}x${number}x${number}`;
 

@@ -3,7 +3,7 @@
 
 import { For, Show, createEffect, createMemo, onSettled, useContext } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
-import { stripHexAlpha } from '../color';
+import { stripHexAlpha } from '../textures/color';
 import { autoLogoColorForCustom, encodeCustomTheme } from '../renderer';
 import { AppContext } from '../state/app-context';
 import { shortCode } from '../state/theme-store';

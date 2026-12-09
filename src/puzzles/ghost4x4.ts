@@ -3,13 +3,13 @@
 // derivatives for 2×2, 6×6, 8×8, ...), even-order scramble generator, and
 // bare-minimum analytic break/repair export.
 
-import { DEG, QUARTER, clamp } from './math';
-import type { Mat3 } from './math';
+import { DEG, QUARTER, clamp } from '../math';
+import type { Mat3 } from '../math';
 import type { GhostConfig } from './geometry';
 import type { Puzzle } from './puzzle';
-import type { Twist } from './cube';
+import type { Twist } from '../cube';
 
-export { createBareMinimumBreak } from './bare-break';
+export { createBareMinimumBreak } from '../physics/bare-break';
 
 // Orthonormal mechanism → shell rotation derived from Ghost_4x4x4-1..4.stl
 // (~6° adjustment, det = +1) preserving all six of JoachimSolborg's iconic

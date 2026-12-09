@@ -7,8 +7,8 @@ import { For, Show, createEffect, createMemo, createSignal, onSettled, useContex
 import type { VoidComponent } from 'solid-js';
 import { clamp } from '../../math';
 import { AppContext } from '../../state/app-context';
-import { formatInsetStopColor, formatLinearGradientCss } from '../../sticker-inset';
-import type { InsetStop, InsetStopUnit, LinearGradientSpec } from '../../sticker-inset';
+import { formatInsetStopColor, formatLinearGradientCss } from '../../textures/sticker-inset';
+import type { InsetStop, InsetStopUnit, LinearGradientSpec } from '../../textures/sticker-inset';
 import { ChevronDownIcon, CloseIcon } from '../../ui/icons';
 import { ariaBool } from '../../ui/styles';
 

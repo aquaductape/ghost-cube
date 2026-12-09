@@ -4,13 +4,13 @@
 // assets/favicon.svg is this same drawing saved once for the default finish,
 // so there is an icon before any script has run.
 
-import type { Vec2 } from './math';
-import type { Puzzle } from './puzzle';
+import type { Vec2 } from '../math';
+import type { Puzzle } from '../puzzles/puzzle';
 import { chromaForLightness, hexAlpha, hexToOklch, oklchToHex, stripHexAlpha } from './color';
 import { getCssToSvg, loadCssToSvg } from './css-svg-loader';
 import type { ImageSize } from './css-svg-loader';
-import { DEFAULT_CUSTOM_THEME, STICKER_TEX_SIZE } from './renderer';
-import type { CustomTheme, ThemeName } from './renderer';
+import { DEFAULT_CUSTOM_THEME, STICKER_TEX_SIZE } from '../renderer';
+import type { CustomTheme, ThemeName } from '../renderer';
 import { getStickerInset, loadStickerInset } from './sticker-inset-loader';
 
 const FRONT = 2;   // the shell's +Y face, which the default view shows as the front

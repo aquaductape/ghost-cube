@@ -2,8 +2,8 @@
 // simulation (`./break-physics`). Its module import waits for Rapier WASM to
 // initialize when the user strains a misaligned layer.
 
-import type { Mat3, Vec2, Vec3 } from './math';
-import type { Staged } from './renderer';
+import type { Mat3, Vec2, Vec3 } from '../math';
+import type { Staged } from '../renderer';
 import type { BreakInit, BreakSimulation, BreakStepResult } from './break-physics';
 
 export type { BreakInit, BreakSimulation, BreakStepResult };

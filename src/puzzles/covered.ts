@@ -17,8 +17,8 @@
 // This holds for the pieces as they sit in the mechanism: not spread apart,
 // and all of them drawn. The renderer asks only then.
 
-import { mat3 } from './math';
-import type { Mat3, Vec3 } from './math';
+import { mat3 } from '../math';
+import type { Mat3, Vec3 } from '../math';
 import type { Puzzle } from './puzzle';
 
 const TOLERANCE = 1e-7;   // how much of a face, in square cubies, may go uncovered and it still count as covered

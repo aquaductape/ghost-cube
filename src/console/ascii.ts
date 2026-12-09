@@ -1,10 +1,10 @@
 // Pictures made of characters, for the console inspector: the same piece
 // shapes the SVG cards draw, sampled onto a grid of text.
 
-import { dot, mat3 } from './math';
-import type { Mat3, Vec2, Vec3 } from './math';
-import type { Face } from './geometry';
-import type { Piece } from './puzzle';
+import { dot, mat3 } from '../math';
+import type { Mat3, Vec2, Vec3 } from '../math';
+import type { Face } from '../puzzles/geometry';
+import type { Piece } from '../puzzles/puzzle';
 
 // What one character of a picture landed on.
 export interface Hit {

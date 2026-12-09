@@ -3,11 +3,11 @@
 // localStorage / ?color= URL sync, favicon updates, and DevTools console API.
 
 import { createSignal, createStore, onSettled } from 'solid-js';
-import { isHexColor, stripHexAlpha } from '../color';
-import { createColorConsole } from '../color-console';
-import type { MainSlots, MenuView } from '../color-console';
-import { loadCssToSvg, onCssToSvgLoaded } from '../css-svg-loader';
-import { setFavicon } from '../favicon';
+import { isHexColor, stripHexAlpha } from '../textures/color';
+import { createColorConsole } from '../console/color-console';
+import type { MainSlots, MenuView } from '../console/color-console';
+import { loadCssToSvg, onCssToSvgLoaded } from '../textures/css-svg-loader';
+import { setFavicon } from '../textures/favicon';
 import {
   BUILTIN_CUSTOM_BASES,
   DEFAULT_CUSTOM_THEME,
@@ -19,7 +19,7 @@ import {
   normalizeSurfaceEdge,
 } from '../renderer';
 import type { CustomTheme, ThemeName } from '../renderer';
-import { loadStickerInset, onStickerInsetLoaded } from '../sticker-inset-loader';
+import { loadStickerInset, onStickerInsetLoaded } from '../textures/sticker-inset-loader';
 import type { GhostEngine } from './engine';
 
 export type BuiltinTheme = keyof typeof THEMES;

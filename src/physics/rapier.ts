@@ -1,4 +1,4 @@
-import init from '../wasm/rapier/rapier.wasm?init';
+import init from '../../wasm/rapier/rapier.wasm?init';
 
 interface Vector { x: number; y: number; z: number; }
 interface Quaternion extends Vector { w: number; }

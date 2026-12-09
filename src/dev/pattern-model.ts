@@ -5,7 +5,7 @@
 // and global palette recoloring.
 
 import { clamp } from '../math';
-import { parseHex } from '../color';
+import { parseHex } from '../textures/color';
 
 export type LayerKind = 'linear' | 'radial' | 'conic';
 export type StopUnit = '%' | 'px' | 'deg';

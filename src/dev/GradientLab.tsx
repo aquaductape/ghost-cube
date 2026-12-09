@@ -2,10 +2,10 @@
 
 import { For, Show, createEffect, createMemo, createSignal, createStore, onSettled } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
-import { cssToSvg } from '../css-to-svg';
-import type { ImageSize } from '../css-to-svg';
+import { cssToSvg } from '../textures/css-to-svg';
+import type { ImageSize } from '../textures/css-to-svg';
 import { mat3 } from '../math';
-import { Puzzle } from '../puzzle';
+import { Puzzle } from '../puzzles/puzzle';
 import { ariaBool } from '../ui/styles';
 import { PatternEditor } from './PatternEditor';
 import { PATTERN_PRESETS, cloneModel, patternToCss } from './pattern-model';

@@ -2,14 +2,14 @@
 // Created once on first access and attached to `#cube` and `#story` in index.html
 // so Solid HMR reloads of UI components never duplicate or reset the 3D puzzle.
 
-import { CSS_COLOR_SUPPORT } from '../color';
-import { welcome } from '../console';
-import type { ColorCommand, ColorConsoleApi } from '../color-console';
+import { CSS_COLOR_SUPPORT } from '../textures/color';
+import { welcome } from '../console/console';
+import type { ColorCommand, ColorConsoleApi } from '../console/color-console';
 import { ORBIT_MODES, PICK_MODES, attachControls } from '../controls';
 import type { ControlSettings, OrbitMode, PickMode } from '../controls';
 import { GhostCube, parseCubeSize } from '../cube';
 import type { CubeSize } from '../cube';
-import { Story } from '../story';
+import { Story } from '../sequences/story';
 
 const SIZE_BOOT_CAP_MS = 1500;
 

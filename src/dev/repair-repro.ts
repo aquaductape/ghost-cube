@@ -1,4 +1,4 @@
-import { loadBreakPhysics } from '../break-loader';
+import { loadBreakPhysics } from '../physics/break-loader';
 import type { GhostCube } from '../cube';
 import { AXES, mat3, normalize } from '../math';
 

@@ -14,14 +14,14 @@
 
 import { ColliderDesc, CoefficientCombineRule, RigidBodyDesc, World } from './rapier';
 import type { Collider, RigidBody } from './rapier';
-import { AXES, DEG, add, clamp, distSq3, dot, ease, length, mat3, normalize, scale, sub } from './math';
-import type { Mat3, Vec2, Vec3 } from './math';
-import type { Puzzle } from './puzzle';
+import { AXES, DEG, add, clamp, distSq3, dot, ease, length, mat3, normalize, scale, sub } from '../math';
+import type { Mat3, Vec2, Vec3 } from '../math';
+import type { Puzzle } from '../puzzles/puzzle';
 import { REPAIR_FPS, evalPieceRot } from './repair-plan';
 import type { RepairPiecePlan, RepairPlan, RepairPlanInput } from './repair-plan';
 import { requestRepairPlan } from './repair-worker-client';
-import { CAMERA } from './renderer';
-import type { Staged } from './renderer';
+import { CAMERA } from '../renderer';
+import type { Staged } from '../renderer';
 
 const GRAVITY = 15.5;
 const FIXED_DT = 1 / 120;

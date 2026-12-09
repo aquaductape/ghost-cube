@@ -1,5 +1,5 @@
-import { mat3 } from './math';
-import type { Mat3, Vec3 } from './math';
+import { mat3 } from '../math';
+import type { Mat3, Vec3 } from '../math';
 
 export const REPAIR_FPS = 60;
 

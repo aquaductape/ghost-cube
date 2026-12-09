@@ -4,11 +4,11 @@
 // sticker perimeter, 100% = sticker incenter/medial axis; px = uniform physical
 // inset width across all stickers).
 
-import { add, clamp, dot, scale, sub } from './math';
-import type { Vec2, Vec3 } from './math';
+import { add, clamp, dot, scale, sub } from '../math';
+import type { Vec2, Vec3 } from '../math';
 import { hexAlpha, parseColorInput, parseHex, stripHexAlpha } from './color';
 import { isSvgMarkup } from './css-svg-loader';
-import { GHOST } from './geometry';
+import { GHOST } from '../puzzles/geometry';
 
 export const INSET_SVG_SCALE = 100;
 const TEX_SIZE_REF = 240;

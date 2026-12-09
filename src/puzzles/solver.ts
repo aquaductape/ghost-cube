@@ -9,8 +9,8 @@
 // All lookup tables are built lazily on the first call so page load pays zero
 // startup cost.
 
-import { QUARTER, mat3 } from './math';
-import type { Mat3, Vec3 } from './math';
+import { QUARTER, mat3 } from '../math';
+import type { Mat3, Vec3 } from '../math';
 import type { Pair, Puzzle } from './puzzle';
 
 export interface SolverTwist {

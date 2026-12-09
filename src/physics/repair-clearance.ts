@@ -1,5 +1,5 @@
-import { add, clamp, dot, ease, length, scale, sub } from './math';
-import type { Vec3 } from './math';
+import { add, clamp, dot, ease, length, scale, sub } from '../math';
+import type { Vec3 } from '../math';
 
 interface Flight {
   poses: Vec3[];

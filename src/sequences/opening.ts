@@ -10,10 +10,10 @@
 // Everything here is a function of the time since the opening began, so the
 // same moment always draws the same picture.
 
-import { AXES, DEG, clamp, ease, mat3, normalize } from './math';
-import type { Mat3, Vec3 } from './math';
-import type { Piece, Puzzle } from './puzzle';
-import type { Staged } from './renderer';
+import { AXES, DEG, clamp, ease, mat3, normalize } from '../math';
+import type { Mat3, Vec3 } from '../math';
+import type { Piece, Puzzle } from '../puzzles/puzzle';
+import type { Staged } from '../renderer';
 
 // A pulse: every piece breathes swiftly out from the middle of the puzzle and
 // draws smoothly back in with a quiet tactile settle. Nothing but the pieces

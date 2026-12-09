@@ -4,12 +4,12 @@
 // piece IDs, while `cube.front.inspect()` and `cube.front.northEast.inspect()`
 // print shaded ASCII diagrams in the greys of whichever finish is showing.
 
-import { AXES, DEG, add, scale, dot, cross, normalize, clamp, mat3 } from './math';
-import type { Mat3, Vec2, Vec3 } from './math';
-import { oklchCss } from './color';
-import type { Face } from './geometry';
-import type { Piece, Puzzle } from './puzzle';
-import type { ThemeName } from './renderer';
+import { AXES, DEG, add, scale, dot, cross, normalize, clamp, mat3 } from '../math';
+import type { Mat3, Vec2, Vec3 } from '../math';
+import { oklchCss } from '../textures/color';
+import type { Face } from '../puzzles/geometry';
+import type { Piece, Puzzle } from '../puzzles/puzzle';
+import type { ThemeName } from '../renderer';
 import { approach, centred, indented, pathOf, plain, pointed, print, rasterise, roomFor, ruled, stamp } from './ascii';
 import type { Glyph, Hit, Line, Note, Pointer } from './ascii';
 

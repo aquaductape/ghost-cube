@@ -1,13 +1,13 @@
 // Circular "Ghost Orb" colour swatches with recessed asymmetric seams drawn
 // directly from the puzzle's own front-face geometry.
 
-import type { Vec2 } from './math';
-import type { Puzzle } from './puzzle';
+import type { Vec2 } from '../math';
+import type { Puzzle } from '../puzzles/puzzle';
 import { chromaForLightness, compositeHex, hexAlpha, hexToOklch, isDarkHex, isDarkOklch, oklchCss } from './color';
 import { getCssToSvg, loadCssToSvg } from './css-svg-loader';
 import type { ImageSize } from './css-svg-loader';
-import { STICKER_TEX_SIZE } from './renderer';
-import type { CustomTheme, ThemeName } from './renderer';
+import { STICKER_TEX_SIZE } from '../renderer';
+import type { CustomTheme, ThemeName } from '../renderer';
 import { getStickerInset, loadStickerInset } from './sticker-inset-loader';
 import type { Edge2d } from './sticker-inset-loader';
 

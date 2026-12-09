@@ -3,11 +3,11 @@
 
 import { createEffect } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
-import { getCssToSvg, loadCssToSvg } from '../css-svg-loader';
-import type { ImageSize } from '../css-svg-loader';
+import { getCssToSvg, loadCssToSvg } from '../textures/css-svg-loader';
+import type { ImageSize } from '../textures/css-svg-loader';
 import { STICKER_TEX_SIZE } from '../renderer';
-import { getStickerInset, loadStickerInset } from '../sticker-inset-loader';
-import type { Edge2d, LinearGradientSpec, StickerInsetModule } from '../sticker-inset-loader';
+import { getStickerInset, loadStickerInset } from '../textures/sticker-inset-loader';
+import type { Edge2d, LinearGradientSpec, StickerInsetModule } from '../textures/sticker-inset-loader';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 let dotSquareEdges: readonly Edge2d[] | null = null;

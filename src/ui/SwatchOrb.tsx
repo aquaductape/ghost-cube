@@ -2,10 +2,10 @@
 
 import { createEffect } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
-import type { ImageSize } from '../css-svg-loader';
-import type { Puzzle } from '../puzzle';
+import type { ImageSize } from '../textures/css-svg-loader';
+import type { Puzzle } from '../puzzles/puzzle';
 import type { CustomTheme } from '../renderer';
-import { ghostOrbSvg } from '../swatch';
+import { ghostOrbSvg } from '../textures/swatch';
 import type { BuiltinTheme } from '../state/theme-store';
 
 export interface SwatchOrbProps {

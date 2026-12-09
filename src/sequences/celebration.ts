@@ -4,10 +4,10 @@
 // bottom spinning left while the middle spins faster right) with 3D
 // oscillation and rhythmic piece pulses, and snaps cleanly back into the cube.
 
-import { AXES, DEG, clamp, mat3 } from './math';
-import type { Mat3, Vec3 } from './math';
-import type { Piece, Puzzle } from './puzzle';
-import type { Staged } from './renderer';
+import { AXES, DEG, clamp, mat3 } from '../math';
+import type { Mat3, Vec3 } from '../math';
+import type { Piece, Puzzle } from '../puzzles/puzzle';
+import type { Staged } from '../renderer';
 
 export const CELEBRATE_SECONDS = 6.6;
 // Moments (in seconds) when a subtle silhouette echo radiates from behind the

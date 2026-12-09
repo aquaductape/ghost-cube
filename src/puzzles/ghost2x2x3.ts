@@ -5,14 +5,14 @@
 // 180° non-square half-turns), and bare-minimum analytic break/repair export
 // (zero Rapier WASM).
 
-import { AXES, DEG, QUARTER, clamp, length, mat3, sub } from './math';
-import type { Mat3, Vec3 } from './math';
+import { AXES, DEG, QUARTER, clamp, length, mat3, sub } from '../math';
+import type { Mat3, Vec3 } from '../math';
 import { clipPolygon } from './geometry';
 import type { GhostConfig } from './geometry';
 import type { Puzzle } from './puzzle';
-import type { Twist } from './cube';
+import type { Twist } from '../cube';
 
-export { createBareMinimumBreak } from './bare-break';
+export { createBareMinimumBreak } from '../physics/bare-break';
 
 // Base upright frame mapping Mech X -> Shell +Y, Mech Y -> Shell -Z (UP),
 // Mech Z -> Shell -X (det = +1).

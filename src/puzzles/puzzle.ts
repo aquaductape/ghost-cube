@@ -5,8 +5,8 @@
 // rectangular cuboids such as 2×2×3 (where non-square axes restrict rest
 // angles to 180° half-turns via `axisStep`).
 
-import { QUARTER, mat3, sub } from './math';
-import type { Mat3, Vec3 } from './math';
+import { QUARTER, mat3, sub } from '../math';
+import type { Mat3, Vec3 } from '../math';
 import { GHOST, mechanismFrame, buildPieces } from './geometry';
 import type { GhostConfig, PieceShape } from './geometry';
 

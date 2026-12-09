@@ -9,8 +9,8 @@
 // The story is a list of beats played one after another. Any of them can be
 // the last: stopping it puts the puzzle straight back to rest.
 
-import { AXES, clamp, ease } from './math';
-import type { GhostCube } from './cube';
+import { AXES, clamp, ease } from '../math';
+import type { GhostCube } from '../cube';
 
 const TURN = Math.PI * 2;
 const TYPING = 24;      // milliseconds a character, writing

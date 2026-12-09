@@ -5,12 +5,12 @@
 
 import { Show, createEffect, createMemo, useContext } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
-import { hexAlpha, stripHexAlpha } from '../../color';
-import { getCssToSvg, loadCssToSvg } from '../../css-svg-loader';
-import type { ImageSize } from '../../css-svg-loader';
+import { hexAlpha, stripHexAlpha } from '../../textures/color';
+import { getCssToSvg, loadCssToSvg } from '../../textures/css-svg-loader';
+import type { ImageSize } from '../../textures/css-svg-loader';
 import { dot } from '../../math';
 import type { Vec2, Vec3 } from '../../math';
-import type { Puzzle } from '../../puzzle';
+import type { Puzzle } from '../../puzzles/puzzle';
 import { SHELL_UV_UPRIGHT, STICKER_TEX_SIZE, normalizeFaceRot } from '../../renderer';
 import type { CustomTheme } from '../../renderer';
 import { AppContext } from '../../state/app-context';

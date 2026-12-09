@@ -3,7 +3,7 @@
 
 import { createSignal, onSettled } from 'solid-js';
 import type { CubeSize } from '../cube';
-import type { Piece } from '../puzzle';
+import type { Piece } from '../puzzles/puzzle';
 import { requestedUrlSize } from './engine';
 import type { GhostEngine } from './engine';
 import { copyText } from './theme-store';

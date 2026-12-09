@@ -3,7 +3,7 @@
 
 import { Show, createMemo, useContext } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
-import { hexAlpha, stripHexAlpha } from '../color';
+import { hexAlpha, stripHexAlpha } from '../textures/color';
 import { autoLogoColorForCustom, normalizeLogoOutline } from '../renderer';
 import { AppContext } from '../state/app-context';
 import { ColorDot } from '../ui/ColorDot';

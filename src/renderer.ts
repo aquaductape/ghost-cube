@@ -8,24 +8,24 @@
 
 import { AXES, DEG, add, sub, scale, dot, cross, normalize, clamp, mat3 } from './math';
 import type { Mat3, Vec2, Vec3 } from './math';
-import { chromaForLightness, compositeHex, hexAlpha, hexToOklch, isDarkHex, oklchCss, oklchToRgb, parseHex, stripHexAlpha } from './color';
-import type { Oklch } from './color';
-import { getCssToSvg, loadCssToSvg } from './css-svg-loader';
-import type { CssToSvgResult, ImageSize } from './css-svg-loader';
+import { chromaForLightness, compositeHex, hexAlpha, hexToOklch, isDarkHex, oklchCss, oklchToRgb, parseHex, stripHexAlpha } from './textures/color';
+import type { Oklch } from './textures/color';
+import { getCssToSvg, loadCssToSvg } from './textures/css-svg-loader';
+import type { CssToSvgResult, ImageSize } from './textures/css-svg-loader';
 import {
   INSET_SVG_SCALE,
   getStickerInset,
   loadStickerInset,
-} from './sticker-inset-loader';
+} from './textures/sticker-inset-loader';
 import type {
   LinearGradientSpec,
   StickerInsetArt,
   StickerInsetGeometry,
   StickerInsetModule,
-} from './sticker-inset-loader';
-import type { Decal, Face, Tile } from './geometry';
-import type { Piece, Puzzle } from './puzzle';
-import { Covered } from './covered';
+} from './textures/sticker-inset-loader';
+import type { Decal, Face, Tile } from './puzzles/geometry';
+import type { Piece, Puzzle } from './puzzles/puzzle';
+import { Covered } from './puzzles/covered';
 
 export { hexToOklch, isDarkHex, oklchCss, parseHex };
 export type { Oklch };

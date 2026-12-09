@@ -19,10 +19,10 @@
 // Each of the 26 pieces is therefore a convex polyhedron: its cell of the
 // 3×3×3 grid intersected with the shell as that piece sees it when solved.
 
-import { AXES, DEG, add, sub, scale, dot, cross, length, normalize, clamp, mat3 } from './math';
-import type { Mat3, Vec2, Vec3 } from './math';
-import meffertsSvg from '../assets/mefferts.svg?raw';
-import adamSvg from '../assets/adam.svg?raw';
+import { AXES, DEG, add, sub, scale, dot, cross, length, normalize, clamp, mat3 } from '../math';
+import type { Mat3, Vec2, Vec3 } from '../math';
+import meffertsSvg from '../../assets/mefferts.svg?raw';
+import adamSvg from '../../assets/adam.svg?raw';
 
 // A clear die-cut vinyl sticker outline around a mark, in cubies relative to
 // the mark's centre (+x across, +y down).

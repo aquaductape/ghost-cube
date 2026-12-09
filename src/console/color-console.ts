@@ -4,14 +4,14 @@
 // built-in finish names, and share codes, staying fully synced with the UI,
 // favicon, saved swatches, and 3 pinned main-menu slots.
 
-import { formatOklch, getCssColorSupport, hexAlpha, hexToOklch, oklchToHex, parseColorInput, stripHexAlpha } from './color';
-import type { ColorInput, CssColorSupport, Oklch } from './color';
-import { getCssToSvg, isCssBackgroundInput, isSvgMarkup, loadCssToSvg, normalizeCssBackground } from './css-svg-loader';
-import type { CssToSvgResult, ImageSize } from './css-svg-loader';
-import { BUILTIN_CUSTOM_BASES, STICKER_TEX_SIZE, THEMES, autoLogoColorForCustom, decodeCustomTheme, encodeCustomTheme, normalizeFaceRot, normalizeLogoOutline } from './renderer';
-import type { CubeSize } from './cube';
-import type { CustomTheme, FaceRotations, ThemeName } from './renderer';
-import { defaultInsetCss } from './sticker-inset-loader';
+import { formatOklch, getCssColorSupport, hexAlpha, hexToOklch, oklchToHex, parseColorInput, stripHexAlpha } from '../textures/color';
+import type { ColorInput, CssColorSupport, Oklch } from '../textures/color';
+import { getCssToSvg, isCssBackgroundInput, isSvgMarkup, loadCssToSvg, normalizeCssBackground } from '../textures/css-svg-loader';
+import type { CssToSvgResult, ImageSize } from '../textures/css-svg-loader';
+import { BUILTIN_CUSTOM_BASES, STICKER_TEX_SIZE, THEMES, autoLogoColorForCustom, decodeCustomTheme, encodeCustomTheme, normalizeFaceRot, normalizeLogoOutline } from '../renderer';
+import type { CubeSize } from '../cube';
+import type { CustomTheme, FaceRotations, ThemeName } from '../renderer';
+import { defaultInsetCss } from '../textures/sticker-inset-loader';
 
 type BuiltinTheme = keyof typeof THEMES;
 export type MainSlots = [string, string, string];

@@ -2,11 +2,11 @@
 // lazy-loaded 4×4 and 5×5 Ghost Cubes (zero Rapier WASM overhead; piece
 // clipping is acceptable).
 
-import { AXES, DEG, add, clamp, ease, mat3, normalize, scale, sub } from './math';
-import type { Mat3, Vec2, Vec3 } from './math';
-import type { Puzzle } from './puzzle';
-import type { Staged } from './renderer';
-import { CAMERA, FLOOR_Y } from './renderer';
+import { AXES, DEG, add, clamp, ease, mat3, normalize, scale, sub } from '../math';
+import type { Mat3, Vec2, Vec3 } from '../math';
+import type { Puzzle } from '../puzzles/puzzle';
+import type { Staged } from '../renderer';
+import { CAMERA, FLOOR_Y } from '../renderer';
 import type { BreakController, BreakInit, BreakStepResult } from './break-loader';
 
 type MutVec3 = [number, number, number];

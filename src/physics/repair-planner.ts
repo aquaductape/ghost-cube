@@ -1,5 +1,5 @@
-import { add, clamp, distSq3, dot, ease, length, mat3, normalize, scale, sub } from './math';
-import type { Vec3 } from './math';
+import { add, clamp, distSq3, dot, ease, length, mat3, normalize, scale, sub } from '../math';
+import type { Vec3 } from '../math';
 import { appendClearanceRecovery } from './repair-clearance';
 import { evalPieceRot, REPAIR_FPS } from './repair-plan';
 import type { RepairPiecePlan, RepairPlan, RepairPlanInput } from './repair-plan';

@@ -4,7 +4,7 @@
 
 import { Loading, Show, createEffect, createMemo, onSettled, useContext } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
-import { hexAlpha, stripHexAlpha, withHexAlpha } from '../../color';
+import { hexAlpha, stripHexAlpha, withHexAlpha } from '../../textures/color';
 import { autoLogoColorForCustom } from '../../renderer';
 import { AppContext } from '../../state/app-context';
 import { isMobileViewport, mobileTooltipPlacement } from '../../state/picker-prefs';

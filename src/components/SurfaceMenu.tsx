@@ -3,19 +3,19 @@
 
 import { Loading, Show, createEffect, createMemo, createSignal, onSettled, useContext } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
-import { hexAlpha, parseColorInput, stripHexAlpha } from '../color';
+import { hexAlpha, parseColorInput, stripHexAlpha } from '../textures/color';
 import {
   getCssToSvg,
   isCssBackgroundInput,
   isSvgMarkup,
   loadCssToSvg,
   normalizeCssBackground,
-} from '../css-svg-loader';
+} from '../textures/css-svg-loader';
 import { STICKER_TEX_SIZE } from '../renderer';
 import type { CustomTheme } from '../renderer';
 import { AppContext } from '../state/app-context';
-import { getStickerInset, loadStickerInset } from '../sticker-inset-loader';
-import type { StickerInsetModule } from '../sticker-inset-loader';
+import { getStickerInset, loadStickerInset } from '../textures/sticker-inset-loader';
+import type { StickerInsetModule } from '../textures/sticker-inset-loader';
 import { ColorDot } from '../ui/ColorDot';
 import { ChevronLeftIcon, CloseIcon } from '../ui/icons';
 import { BTN_COLOR_PICK, BTN_ICON, BTN_PILL, ariaBool } from '../ui/styles';

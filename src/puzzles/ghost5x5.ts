@@ -3,13 +3,13 @@
 // 7×7, 9×9, 11×11, ...), odd-order scramble generator, and bare-minimum
 // analytic break/repair export.
 
-import { DEG, QUARTER, clamp } from './math';
-import type { Mat3 } from './math';
+import { DEG, QUARTER, clamp } from '../math';
+import type { Mat3 } from '../math';
 import type { GhostConfig } from './geometry';
 import type { Puzzle } from './puzzle';
-import type { Twist } from './cube';
+import type { Twist } from '../cube';
 
-export { createBareMinimumBreak } from './bare-break';
+export { createBareMinimumBreak } from '../physics/bare-break';
 
 // Orthonormal mechanism → shell rotation extracted directly from the 5-layer
 // Ghost 5×5 STL meshes (Ghost-5x5-SS1..SS5.stl, det = +1). Places the iconic

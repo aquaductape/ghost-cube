@@ -22,8 +22,8 @@ import {
   rgbToHex,
   rgbToHsv,
   stripHexAlpha,
-} from '../../color';
-import type { ColorFormatId, Oklch } from '../../color';
+} from '../../textures/color';
+import type { ColorFormatId, Oklch } from '../../textures/color';
 import { clamp } from '../../math';
 import {
   mobileTooltipPlacement,
