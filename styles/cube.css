@@ -1,5 +1,26 @@
 /* ───── The puzzle (pure SVG renderer rules — kept independent of Tailwind) ───── */
 
+#cube-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  user-select: none;
+  cursor: grab;
+
+  > #cube-stage {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    transform-origin: 0 0;
+  }
+
+  #cube {
+    position: absolute;
+  }
+}
+
 #cube {
   position: fixed;
   inset: 0;
@@ -71,7 +92,8 @@ nav { transition-delay: 0.16s; }
   animation: none !important;
 }
 
-:root[data-boot-wait] #cube { visibility: hidden; }
+:root[data-boot-wait] #cube,
+:root[data-boot-wait] #cube-canvas { visibility: hidden; }
 
 :root[data-opening] {
   .tools, nav { opacity: 0; transition: none; }

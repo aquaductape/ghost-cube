@@ -33,7 +33,26 @@ export type { Oklch };
 const SVG = 'http://www.w3.org/2000/svg';
 export const CAMERA = 13;                   // eye distance from the centre, in cubies
 const EYE: Vec3 = [0, 0, CAMERA];
-const LIGHT = normalize([-0.45, 0.8, 0.55]);
+export const LIGHT = normalize([-0.45, 0.8, 0.55]);
+const RIM_LIGHT = normalize([0.72, 0.34, 0.60]);
+
+export interface ShadowScene {
+  readonly meshId: number;
+  readonly puzzle: Puzzle;
+  readonly focal: number;
+  readonly viewW: number;
+  readonly viewH: number;
+  readonly offsetY: number;
+  readonly transforms: Float32Array;
+  readonly pieceCount: number;
+  readonly centerX: number;
+  readonly centerY: number;
+  readonly centerZ: number;
+  readonly radius: number;
+  readonly opacity: number;
+}
+
+let nextShadowMeshId = 1;
 export const FLOOR_Y = -2.85;               // horizontal shadow plane under the puzzle, in cubies
 const SHADOW_SLANT_X = (-LIGHT[0] / LIGHT[1]) * 0.05;
 const SHADOW_SLANT_Z = (-LIGHT[2] / LIGHT[1]) * 0.05;
@@ -92,6 +111,8 @@ function blackPlastic(darkest: number): Pick<Painted, 'plastic' | 'groove'> {
 // horizon: a pale table underneath, the dark line where it ends, a bright
 // wall, and a warm ceiling. It is lit from the left, and the room behind the
 // camera is dimmer.
+export type MetallicEnv = 'default' | 'dark' | 'light';
+
 const TENT: readonly (readonly [number, Colour])[] = [
   [-90, [188, 189, 195]],
   [-52, [248, 248, 250]],
@@ -109,7 +130,10 @@ const TENT: readonly (readonly [number, Colour])[] = [
 // The same, laid out flat to be read quickly: the angles, then the colours.
 const TENT_AT = Float64Array.from(TENT, ([at]) => at);
 const TENT_TONE = Float64Array.from(TENT.flatMap(([, tone]) => tone));
-const studio: Surroundings = (right, up, back, into) => {
+
+let activeMetallicEnv: MetallicEnv = 'default';
+
+const studioTent: Surroundings = (right, up, back, into) => {
   const dim = (1 - 0.17 * smooth(-0.2, 0.9, right)) * (1 - 0.3 * smooth(0.3, 1, back));
   // The tone changes with the angle through the tent's stops: find the first
   // stop at or past it, and mix that with the one before.
@@ -130,6 +154,84 @@ const studio: Surroundings = (right, up, back, into) => {
   into[0] = (TENT_TONE[a] + (TENT_TONE[b] - TENT_TONE[a]) * t) * dim;
   into[1] = (TENT_TONE[a + 1] + (TENT_TONE[b + 1] - TENT_TONE[a + 1]) * t) * dim;
   into[2] = (TENT_TONE[a + 2] + (TENT_TONE[b + 2] - TENT_TONE[a + 2]) * t) * dim;
+};
+
+// High-contrast dark studio HDRI matching the dark page stage: deep glossy studio walls
+// paired with crisp overhead-left key softbox & vertical rim strip lights so every 3D
+// facet and curved bevel reflects geometrically coherent chrome highlights.
+const studioDark: Surroundings = (right, up, back, into) => {
+  // Deep dark studio ambient with subtle upward dome gradient and front-left fill bounce.
+  const dome = 34 + 46 * smooth(-0.35, 0.85, up) * (1 - 0.28 * smooth(0.25, 1, back));
+  const floorBounce = 58 * smooth(-0.85, -0.25, up) * (1 - smooth(-0.22, -0.02, up)) * (0.65 + 0.35 * smooth(-0.4, 0.8, -right));
+  // Crisp dark studio horizon gap so curved bevels flash dramatic dark-to-bright transitions.
+  const horizonDip = 1 - 0.65 * smooth(-0.14, -0.05, up) * (1 - smooth(-0.04, 0.05, up));
+  // Primary front-left key softbox: sweeps smoothly across front-left facets (keeping
+  // dark printed logos clearly legible) while angled shadows stay deep obsidian chrome.
+  const keyBox = smooth(-0.98, -0.76, right) * (1 - smooth(0.06, 0.28, right))
+    * smooth(-0.34, -0.06, up) * (1 - smooth(0.56, 0.78, up))
+    * (0.50 + 0.50 * smooth(-0.2, 0.35, back));
+  // Controlled overhead ceiling softbox (gives sleek metallic gradient on top facets without whiteout).
+  const topStrip = smooth(0.58, 0.76, up) * (1 - smooth(0.92, 0.995, up))
+    * smooth(-0.58, -0.24, right) * (1 - smooth(0.32, 0.66, right));
+  // Right-side vertical studio fill strip for sleek rim separation on right-facing facets.
+  const rimStrip = smooth(0.38, 0.58, right) * (1 - smooth(0.86, 0.98, right))
+    * smooth(-0.42, -0.18, up) * (1 - smooth(0.45, 0.68, up))
+    * (0.55 + 0.45 * smooth(-0.3, 0.4, back));
+  // Lower-left subtle reflector bounce so downward facets stay legible glossy metal.
+  const card = smooth(-0.92, -0.62, right) * (1 - smooth(0.04, 0.26, right))
+    * smooth(-0.74, -0.46, up) * (1 - smooth(-0.22, -0.06, up));
+
+  const base = (dome + floorBounce) * horizonDip;
+  const lum = clamp(base + keyBox * 172 + topStrip * 108 + rimStrip * 165 + card * 105, 14, 248);
+  // Subtle cool-slate room tone in shadows, pure crisp studio white in softboxes.
+  const cool = (1 - clamp((lum - 85) / 160, 0, 1)) * 0.055;
+  into[0] = clamp(lum * (1 - cool * 0.8), 0, 255);
+  into[1] = clamp(lum * (1 - cool * 0.25), 0, 255);
+  into[2] = clamp(lum * (1 + cool * 0.85), 0, 255);
+};
+
+// High-key bright studio light-tent matching the light page stage: realistic pewter-silver
+// room ceiling & luminous white walls with crisp photographer's negative-fill horizon flags,
+// keeping bright silver & colored chrome clearly separated from the white page background.
+const studioLight: Surroundings = (right, up, back, into) => {
+  // Bright neutral studio walls (~208-226) tapering smoothly to a darker overhead room
+  // ceiling (~155-182, matching real chrome photographed on a white studio table).
+  const ceiling = smooth(0.24, 0.88, up);
+  let lum = (218 - 54 * ceiling) - 20 * smooth(0.28, 1, back) - 16 * smooth(-0.1, 0.85, right);
+  // Focused overhead studio key softbox strip (creates crisp specular sweep without washing out top).
+  const keyBox = smooth(-0.88, -0.62, right) * (1 - smooth(0.10, 0.36, right))
+    * smooth(-0.12, 0.12, up) * (1 - smooth(0.56, 0.78, up));
+  const ceilingLight = smooth(0.46, 0.62, up) * (1 - smooth(0.76, 0.90, up))
+    * smooth(-0.65, -0.35, right) * (1 - smooth(0.18, 0.48, right));
+  // Lower white table bounce underneath the cube.
+  const table = smooth(-0.85, -0.28, up) * (1 - smooth(-0.20, -0.05, up));
+  lum += keyBox * 36 + ceilingLight * 48 + table * 22;
+
+  // Crisp negative-fill horizon stripe (gives curved chrome bevels their unmistakable dark/white flash).
+  const horizonFlag = smooth(-0.15, -0.06, up) * (1 - smooth(-0.04, 0.05, up));
+  // Secondary camera-side negative-fill card for clean mirror depth on angled right facets.
+  const sideFlag = smooth(0.24, 0.44, right) * (1 - smooth(0.78, 0.92, right))
+    * smooth(-0.34, -0.14, up) * (1 - smooth(0.26, 0.46, up))
+    * (0.45 + 0.55 * smooth(-0.1, 0.45, back));
+  // Subtle dark studio skylight frame line on the upper ceiling.
+  const topFrame = smooth(0.66, 0.74, up) * (1 - smooth(0.77, 0.85, up));
+
+  lum *= 1 - 0.76 * horizonFlag;
+  lum *= 1 - 0.48 * sideFlag;
+  lum *= 1 - 0.32 * topFrame;
+  lum = clamp(lum, 34, 254);
+
+  // Clean platinum-silver tone (faintest cool overhead light, faintest warm tabletop bounce).
+  const warmHint = ceiling * 0.014;
+  into[0] = clamp(lum * (0.996 + warmHint), 0, 255);
+  into[1] = clamp(lum * 0.998, 0, 255);
+  into[2] = clamp(lum * (1.004 - warmHint), 0, 255);
+};
+
+const studio: Surroundings = (right, up, back, into) => {
+  if (activeMetallicEnv === 'dark') studioDark(right, up, back, into);
+  else if (activeMetallicEnv === 'light') studioLight(right, up, back, into);
+  else studioTent(right, up, back, into);
 };
 
 export const THEMES = {
@@ -724,6 +826,47 @@ function makeCssTexSlot(kind: SurfaceSlot): CssTexSlot {
   };
 }
 
+// One precomputed straight side (+ half of its adjacent rounded corner arcs)
+// around a regular plastic plate, used to render true 3D growing/stretching
+// clearcoat specular bevel highlights compatible with both solid and custom body paint.
+interface TileChamferSide {
+  readonly verts: Int32Array;   // vertex indices into tile.top tracing this side
+  readonly pts: Float64Array;   // 5 piece-local 3D sample points (t = 0, 0.25, 0.5, 0.75, 1)
+  readonly outs: Float64Array;  // 5 piece-local unit outward normals matching pts
+  readonly cut: number;         // 0 on a 90° shell edge, 1 along a cut groove
+}
+
+interface TileChamferGeom {
+  readonly sides: readonly TileChamferSide[];
+}
+
+interface ChamferGrad {
+  readonly fill: string;
+  readonly stops: CSSStyleDeclaration[];
+  readonly ends: SVGLength[];
+  readonly at: Int32Array;
+  readonly opacities: Int32Array; // quantized 0..255 per stop
+  tone: number;                   // 0 = '#fff' highlight, 1 = '#06080d' shadow
+}
+
+interface PlateChamferSideNode {
+  readonly grad: ChamferGrad;
+  readonly soft: SVGPathElement;
+  readonly core: SVGPathElement;
+  shown: boolean;
+}
+
+interface PlateChamferNode {
+  readonly group: SVGGElement;
+  readonly softGroup: SVGGElement;
+  readonly coreGroup: SVGGElement;
+  readonly clip: SVGClipPathElement;
+  readonly clipPoly: SVGPolygonElement;
+  readonly sides: PlateChamferSideNode[];
+  shown: boolean;
+  unitKey: number;
+}
+
 // The SVG for one raised tile, be it a plastic plate or a sticker.
 interface TileNode {
   under: SVGPolygonElement;   // its edge, seen from behind the face
@@ -738,7 +881,7 @@ interface TileNode {
   // The corners of its top and its base in order across the screen, as they
   // were when its edge was last drawn: they will be nearly so again.
   across: Int32Array | null;
-  reflection: Reflection | null;   // made the first time it is a mirror
+  reflection: Reflection | null;     // made the first time it is a mirror or glossy plastic crown
   // No plated piece is perfectly flat or perfectly seated, so as a mirror each
   // one leans a little its own way, and reflects a slightly different view.
   lean: Vec3;
@@ -751,7 +894,9 @@ interface TileNode {
   localFrame: StickerFrame | null;                      // 2D local bbox frame for non-linear CSS/SVG per-sticker inset
   insetArt: StickerInsetArt | null;                     // compiled per-sticker inset contours for current LinearGradientSpec
   edges: TileEdgeGeom | null;                           // lazily built piece-local perimeter edges for true 3D folded rims
-  tex: StickerTex | null;          // created lazily on first CSS/SVG pattern render
+  tex: StickerTex | null;                               // created lazily on first CSS/SVG pattern render
+  chamferGeom: TileChamferGeom | null;                  // lazily built 3D perimeter chamfer sides for regular-body clearcoat
+  chamfer: PlateChamferNode | null;                     // lazily built SVG clearcoat chamfer overlay for regular-body plates
 }
 
 // Clear die-cut vinyl film behind a mark.
@@ -1024,6 +1169,29 @@ export class Renderer {
   focal = 0;   // pixels per unit of slope from the eye; 0 until the page has a size
   showLogos = true;
   onPatternUpdate: ((refreshUi?: boolean) => void) | null = null;
+  onSurfaceChange: ((metallic: boolean) => void) | null = null;
+  onRender: (() => void) | null = null;
+  #roundedBevels = false;
+
+  get roundedBevels(): boolean { return this.#roundedBevels; }
+
+  setRoundedBevels(enabled: boolean): void {
+    if (this.#roundedBevels === enabled) return;
+    this.#roundedBevels = enabled;
+    if (!enabled && !this.isPlated) this.#hideBevels();
+    if (enabled) this.#hideChamfers();
+    this.#drawn.fill(null);
+  }
+
+  setMetallicEnv(env: MetallicEnv): void {
+    if (activeMetallicEnv === env) return;
+    activeMetallicEnv = env;
+    if (env === 'default') {
+      if (!this.isPlated) this.#hideBevels();
+      this.#hideChamfers();
+    }
+    this.#drawn.fill(null);
+  }
 
   readonly #svg: SVGSVGElement;
   readonly #puzzle: Puzzle;
@@ -1067,6 +1235,10 @@ export class Renderer {
   readonly #corners: Vec3[][];
   // The middle of each piece, in its own coordinates, to tumble it about.
   readonly #middles: Vec3[];
+  readonly #pieceRadii: Float64Array;
+  readonly #shadowMeshId = nextShadowMeshId++;
+  readonly #shadowTransforms: Float32Array;
+  #shadowBounds = { cx: 0, cy: 0, cz: 0, r: 2.6, active: false };
   // How solid each piece and the shadow were drawn last, so as to write only what changes.
   readonly #solid: number[];
   readonly #noninteractive: boolean[];
@@ -1139,6 +1311,16 @@ export class Renderer {
       return unique;
     });
     this.#middles = this.#corners.map((corners) => scale(corners.reduce(add), 1 / corners.length));
+    this.#pieceRadii = Float64Array.from(this.#corners, (corners, p) => {
+      const m = this.#middles[p];
+      let r = 0;
+      for (const v of corners) {
+        const d = Math.hypot(v[0] - m[0], v[1] - m[1], v[2] - m[2]);
+        if (d > r) r = d;
+      }
+      return r;
+    });
+    this.#shadowTransforms = new Float32Array(puzzle.pieces.length * 16);
     this.#maxRadius = Math.max(
       ...this.#corners.flatMap((cs) => cs.map((v) => Math.hypot(v[0], v[1], v[2]))),
     );
@@ -1236,6 +1418,7 @@ export class Renderer {
           under: part('rim', f), side: part('rim', f), top: part(name, f),
           mode: '', fill: '', sideRim: '', underRim: '', across: null, reflection: null, lean,
           pieceIndex: p, faceIndex: f, frames, rotFrames: null, insetGeom, insetFrame, localFrame, insetArt: null, edges: null, tex: null,
+          chamferGeom: null, chamfer: null,
         };
       };
       const faces = piece.faces.map((face, f): FaceNode => ({
@@ -1402,6 +1585,7 @@ export class Renderer {
       this.#svg.style.removeProperty('--logo-film-highlight');
       this.#svg.style.removeProperty('--logo-film-edge');
     }
+    this.onSurfaceChange?.(this.isPlated);
   }
 
   #hideBevels(): void {
@@ -1412,6 +1596,22 @@ export class Renderer {
           bevel.shown = false;
           show(bevel.polygon, false);
         }
+      }
+    }
+  }
+
+  #hideTileChamfer(tile: TileNode | null | undefined): void {
+    const ch = tile?.chamfer;
+    if (!ch || !ch.shown) return;
+    ch.shown = false;
+    show(ch.group, false);
+  }
+
+  #hideChamfers(): void {
+    for (const { faces } of this.#nodes) {
+      for (const node of faces) {
+        if (node.plate) this.#hideTileChamfer(node.plate);
+        if (node.sticker) this.#hideTileChamfer(node.sticker);
       }
     }
   }
@@ -2582,6 +2782,7 @@ export class Renderer {
   setTheme(name: ThemeName): void {
     this.#theme = name;
     this.#hideBevels();
+    if (this.isPlated) this.#hideChamfers();
     this.#syncCssPattern();
     this.#syncSurface();
   }
@@ -2600,7 +2801,10 @@ export class Renderer {
     this.#customKey = key;
     if (paintChanged) this.#customBuilt = buildCustomTheme(merged);
     if (this.#theme === 'custom') {
-      if (metallicChanged) this.#hideBevels();
+      if (metallicChanged) {
+        this.#hideBevels();
+        if (this.isPlated) this.#hideChamfers();
+      }
       this.#syncCssPattern();
       this.#syncSurface();
     }
@@ -2609,6 +2813,29 @@ export class Renderer {
   get viewHeight(): number { return this.#viewH; }
   get middles(): readonly Vec3[] { return this.#middles; }
   get corners(): readonly (readonly Vec3[])[] { return this.#corners; }
+  get shadowScene(): ShadowScene {
+    const pieces = this.#puzzle.pieces.length;
+    let opacity = pieces > 1 && this.#shadowBounds.active ? 1 : 0;
+    if (opacity > 0 && !this.isPlated && this.#theme === 'custom' && !this.#hasActivePlasticCss) {
+      const a = hexAlpha(this.#custom.plastic);
+      opacity = a < 0.35 ? 0 : a;
+    }
+    return {
+      meshId: this.#shadowMeshId,
+      puzzle: this.#puzzle,
+      focal: this.focal,
+      viewW: this.#viewW,
+      viewH: this.#viewH,
+      offsetY: this.offsetY,
+      transforms: this.#shadowTransforms,
+      pieceCount: pieces,
+      centerX: this.#shadowBounds.cx,
+      centerY: this.#shadowBounds.cy,
+      centerZ: this.#shadowBounds.cz,
+      radius: this.#shadowBounds.r,
+      opacity,
+    };
+  }
 
   resize(): void {
     const { width, height } = this.#svg.getBoundingClientRect();
@@ -2706,19 +2933,48 @@ export class Renderer {
     // each other's inner faces, and a painted finish leaves those out. A
     // plated one cannot: its pieces are not outlined, and it is the edges of
     // their inner faces that close the hairline seams between them.
-    const covered = 'mirror' in theme || staged || offset || explode ? null : this.#covered.find(axis, angles, eye);
+    const beveledPlastic = !('mirror' in theme) && this.#usesBeveledPlastic();
+    const covered = 'mirror' in theme || beveledPlastic || staged || offset || explode ? null : this.#covered.find(axis, angles, eye);
     this.#inked = this.#penned = 0;
     const drawnWith = `${this.#theme} ${this.#theme === 'custom' ? `${this.#customKey} ${this.#cssRevision}` : ''} ${this.focal} ${this.showLogos}`;
     if (drawnWith !== this.#drawnWith) {
       this.#drawnWith = drawnWith;
       this.#drawn.fill(null);
     }
+    const shadowTransforms = this.#shadowTransforms;
+    let sMinX = Infinity, sMaxX = -Infinity;
+    let sMinY = Infinity, sMaxY = -Infinity;
+    let sMinZ = Infinity, sMaxZ = -Infinity;
     pieces.forEach((piece, p) => {
       const { world, shift } = this.#placement(piece, p);
       // A piece is as solid as it is staged to be, and not drawn at all once
       // it comes so near the eye that it would be drawn inside out.
-      const near = add(mat3.apply(world, this.#middles[p]), shift)[2] > CAMERA - 3;
+      const mid = add(mat3.apply(world, this.#middles[p]), shift);
+      const near = mid[2] > CAMERA - 3;
       const solid = near ? 0 : staged?.[p]?.opacity ?? 1;
+      const baseOff = p * 16;
+      shadowTransforms[baseOff] = world[0];
+      shadowTransforms[baseOff + 1] = world[1];
+      shadowTransforms[baseOff + 2] = world[2];
+      shadowTransforms[baseOff + 3] = shift[0];
+      shadowTransforms[baseOff + 4] = world[3];
+      shadowTransforms[baseOff + 5] = world[4];
+      shadowTransforms[baseOff + 6] = world[5];
+      shadowTransforms[baseOff + 7] = shift[1];
+      shadowTransforms[baseOff + 8] = world[6];
+      shadowTransforms[baseOff + 9] = world[7];
+      shadowTransforms[baseOff + 10] = world[8];
+      shadowTransforms[baseOff + 11] = shift[2];
+      shadowTransforms[baseOff + 12] = solid;
+      if (solid > 0.25) {
+        const pr = this.#pieceRadii[p];
+        if (mid[0] - pr < sMinX) sMinX = mid[0] - pr;
+        if (mid[0] + pr > sMaxX) sMaxX = mid[0] + pr;
+        if (mid[1] - pr < sMinY) sMinY = mid[1] - pr;
+        if (mid[1] + pr > sMaxY) sMaxY = mid[1] + pr;
+        if (mid[2] - pr < sMinZ) sMinZ = mid[2] - pr;
+        if (mid[2] + pr > sMaxZ) sMaxZ = mid[2] + pr;
+      }
       const noninteractive = Boolean(staged?.[p]?.noninteractive);
       if (noninteractive !== this.#noninteractive[p]) {
         this.#noninteractive[p] = noninteractive;
@@ -2799,12 +3055,25 @@ export class Renderer {
           }
           if (showDecal) {
             const lit = Math.max(0, dot(mat3.apply(world, face.normal), LIGHT));
-            const screen: Projector = (v) => this.project(add(mat3.apply(world, v), shift));
+            const decalLift = beveledPlastic && face.bevelled.bevels.length > 0 ? this.#puzzle.bevelLift : 0;
+            const screen: Projector = decalLift !== 0
+              ? (v) => this.project(add(mat3.apply(world, add(v, scale(face.normal, decalLift))), shift))
+              : (v) => this.project(add(mat3.apply(world, v), shift));
             this.#layDecal(node.decal, face.decal, 'mirror' in theme, world, lit, screen);
           }
         }
       });
     });
+
+    this.#shadowBounds = sMinX <= sMaxX
+      ? {
+        cx: (sMinX + sMaxX) * 0.5,
+        cy: (sMinY + sMaxY) * 0.5,
+        cz: (sMinZ + sMaxZ) * 0.5,
+        r: Math.max(0.5, Math.hypot(sMaxX - sMinX, sMaxY - sMinY, sMaxZ - sMinZ) * 0.5 + 0.08),
+        active: true,
+      }
+      : { cx: 0, cy: 0, cz: 0, r: 2.6, active: false };
 
     this.#write();
 
@@ -2815,6 +3084,7 @@ export class Renderer {
     if (visible) {
       this.#updateShadow(shadowSamples, minH, apart, shade, shadowMorph, perPieceSamples);
     }
+    this.onRender?.();
   }
 
   #ensurePieceShadows(): SVGEllipseElement[] {
@@ -2995,13 +3265,849 @@ export class Renderer {
     }
   }
 
+  #plasticBaseRgb(): readonly [number, number, number] {
+    if (this.#theme === 'black') return [236, 235, 232];
+    if (this.#theme === 'white') return [18, 20, 25];
+    const p = hexToOklch(this.#custom.plastic);
+    if (p.l < 0.36) {
+      const [r, g, b] = oklchToRgb(Math.max(0.11, p.l * 0.72), p.c * 0.85, p.h);
+      return [r, g, b];
+    }
+    return oklchToRgb(p.l, p.c, p.h);
+  }
+
+  // Physically-based dielectric glossy ABS plastic shading for a surface point with
+  // 3D normal (nx, ny, nz), eye-to-point ray (rx, ry, rz), and groove occlusion `ao`.
+  // Produces deep jet-black flat plastic with crisp pure-white specular ribbons that
+  // physically grow, slide, and stretch across curved 3D bevels and rounded corners.
+  #shadeGlossyPlastic(
+    base: readonly [number, number, number],
+    nx: number, ny: number, nz: number,
+    rx: number, ry: number, rz: number,
+    ao: number, isLight: boolean, into: Float64Array,
+    flatCap = false,
+  ): void {
+    // View vector V = -r (pointing from surface toward camera).
+    const vx = -rx, vy = -ry, vz = -rz;
+    const rawNdv = nx * vx + ny * vy + nz * vz;
+    const ndv = Math.max(0, rawNdv);
+    const ndl = Math.max(0, nx * LIGHT[0] + ny * LIGHT[1] + nz * LIGHT[2]);
+    const ndl2 = Math.max(0, nx * RIM_LIGHT[0] + ny * RIM_LIGHT[1] + nz * RIM_LIGHT[2]);
+
+    // Back-face fade: normals turning edge-on or away from the camera (e.g. underside bevels
+    // or steep 82° groove walls) drop smoothly to 0 specular instead of flaring to fresnel=1.
+    const viewVis = flatCap ? 1 : smooth(0.05, 0.28, rawNdv);
+
+    // Reflected ray R = r - 2*(r·N)*N for real 3D studio softbox reflections.
+    const twice = 2 * (rx * nx + ry * ny + rz * nz);
+    const rrx = rx - nx * twice;
+    const rry = ry - ny * twice;
+    const rrz = rz - nz * twice;
+
+    // Single dominant overhead-left studio key softbox + overhead strip so rounded bevels
+    // stay directionally lit (one side of each groove lit, opposite side deep dark — never
+    // double-outlined on all 4 sides or glaring bright white along bottom underside edges).
+    const keyBox = smooth(-0.88, -0.52, rrx) * (1 - smooth(0.10, 0.38, rrx))
+      * smooth(0.16, 0.42, rry) * (1 - smooth(0.86, 0.98, rry))
+      * (0.35 + 0.65 * smooth(-0.20, 0.30, rrz));
+    const topStrip = smooth(0.60, 0.78, rry) * (1 - smooth(0.92, 0.995, rry))
+      * smooth(-0.68, -0.32, rrx) * (1 - smooth(0.24, 0.56, rrx));
+
+    // Tight GGX-like Blinn-Phong glossy lobes for crisp growing/stretching highlight cores.
+    let hx1 = LIGHT[0] + vx, hy1 = LIGHT[1] + vy, hz1 = LIGHT[2] + vz;
+    const inv1 = 1 / (Math.hypot(hx1, hy1, hz1) || 1);
+    hx1 *= inv1; hy1 *= inv1; hz1 *= inv1;
+    const ndh1 = Math.max(0, nx * hx1 + ny * hy1 + nz * hz1);
+
+    let hx2 = RIM_LIGHT[0] + vx, hy2 = RIM_LIGHT[1] + vy, hz2 = RIM_LIGHT[2] + vz;
+    const inv2 = 1 / (Math.hypot(hx2, hy2, hz2) || 1);
+    hx2 *= inv2; hy2 *= inv2; hz2 *= inv2;
+    const ndh2 = Math.max(0, nx * hx2 + ny * hy2 + nz * hz2);
+
+    const omv = 1 - ndv;
+    const omv2 = omv * omv;
+    const fresnel = 0.045 + 0.955 * omv2 * omv2;
+    const keyEnv = keyBox * 1.15 + topStrip * 0.68;
+
+    const specAo = ao * ao;
+    const envBoost = isLight ? 1.05 : 1.0;
+    let spec: number;
+    if (flatCap) {
+      // Keep flat regular plate tops & recessed groove walls rich & velvety (zero gray washout).
+      const flatFresnel = 0.014 + 0.22 * omv2 * omv2;
+      const flatLobe = Math.pow(ndh1, 56) * 0.075 + Math.pow(ndh2, 48) * 0.035;
+      spec = clamp(
+        (flatFresnel * (0.06 + keyEnv * 0.25) + flatLobe) * specAo * (isLight ? 0.95 : 0.85),
+        0,
+        0.13,
+      );
+    } else {
+      const keyMask = smooth(0.18, 0.56, ndl);
+      const rimMask = smooth(0.60, 0.90, ndl2) * 0.45;
+      const keySpec = (fresnel * (0.06 + keyEnv * 1.28)
+        + Math.pow(ndh1, 72) * 1.20
+        + Math.pow(ndh1, 20) * (0.28 + 0.35 * fresnel)) * keyMask;
+      const rimSpec = Math.pow(ndh2, 68) * 0.72 * rimMask;
+      spec = clamp(
+        (keySpec + rimSpec) * specAo * viewVis * envBoost,
+        0,
+        0.92,
+      );
+    }
+
+    // Diffuse ABS body lighting: pale/white plastics scatter high-albedo room bounce so
+    // shaded white ABS stays crisp white, while dark/black ABS absorbs bounce and stays deep jet-black.
+    const albedo = (base[0] * 0.2126 + base[1] * 0.7152 + base[2] * 0.0722) / 255;
+    const amb = (isLight ? 0.34 : 0.16) + albedo * (isLight ? 0.38 : 0.44);
+    const diff = (amb + (1 - amb) * (ndl * 0.88 + ndl2 * 0.16)) * (0.28 + 0.72 * ao);
+
+    // Energy-conserving dielectric composite: diffuse body + pure neutral white clearcoat specular.
+    const keepDiff = 1 - spec * (0.65 - 0.35 * albedo);
+    const white = spec * 255;
+    into[0] = clamp(base[0] * diff * keepDiff + white * (isLight ? 1.0 : 0.975), 0, 255);
+    into[1] = clamp(base[1] * diff * keepDiff + white * (isLight ? 1.0 : 0.99), 0, 255);
+    into[2] = clamp(base[2] * diff * keepDiff + white, 0, 255);
+  }
+
+  // Draw the molded rounded 3D ABS plastic body & curved bevel fillets for a painted face.
+  // Uses the exact 3D curved normal sweep (`turns`) on every edge strip and corner arc so
+  // specular highlights physically grow, slide, and stretch as the cube rotates.
+  #drawBeveledPlastic(
+    node: FaceNode, face: Face, world: Mat3, shift: Vec3,
+    nx: number, ny: number, nz: number, shown: boolean, isLight: boolean,
+  ): void {
+    const m0 = world[0], m1 = world[1], m2 = world[2];
+    const m3 = world[3], m4 = world[4], m5 = world[5];
+    const m6 = world[6], m7 = world[7], m8 = world[8];
+    const sx = shift[0], sy = shift[1], sz = shift[2];
+    const focal = this.focal, at = this.#at, spot = this.#spot, tone = this.#tone;
+    const base = this.#plasticBaseRgb();
+    const { bevelled: { top, bevels } } = face;
+    const plate = node.plate;
+
+    // Flat plastic crown (`bevelled.top`) with subtle 3-stop perspective dielectric reflection
+    // gradient so flat black plastic stays deep jet-black while corners connect seamlessly to bevels.
+    if (plate) {
+      this.#hideTileChamfer(plate);
+      const mode = shown ? 'mirror' : 'mirror-hidden';
+      if (mode !== plate.mode) {
+        plate.mode = mode;
+        show(plate.side, false);
+        show(plate.under, false);
+        show(plate.top, shown);
+      }
+      if (shown) {
+        const reflection = plate.reflection ??= this.#reflection('mirror', MIRROR_STOPS);
+        let low = 0, high = 0, lowVal = Infinity, highVal = -Infinity;
+        this.#outline(plate.top, top.length);
+        for (let i = 0, j = 0; i < top.length; i++, j += 3) {
+          const v = top[i];
+          const x = m0 * v[0] + m1 * v[1] + m2 * v[2] + sx;
+          const y = m3 * v[0] + m4 * v[1] + m5 * v[2] + sy;
+          const z = m6 * v[0] + m7 * v[1] + m8 * v[2] + sz;
+          at[j] = x; at[j + 1] = y; at[j + 2] = z;
+          // Sort gradient axis along reflected key-light alignment so perspective specular sweeps cleanly.
+          const depth = z - CAMERA;
+          const far = 1 / (Math.hypot(x, y, depth) || 1);
+          const dx = x * far, dy = y * far, dz = depth * far;
+          const twice = 2 * (dx * nx + dy * ny + dz * nz);
+          const rrx = dx - nx * twice, rry = dy - ny * twice, rrz = dz - nz * twice;
+          const score = rrx * LIGHT[0] + rry * LIGHT[1] + rrz * LIGHT[2];
+          if (score < lowVal) { lowVal = score; low = i; }
+          if (score > highVal) { highVal = score; high = i; }
+          const s = focal / (CAMERA - z);
+          this.#point(x * s, -y * s);
+        }
+        const l = low * 3, h = high * 3;
+        const sl = focal / (CAMERA - at[l + 2]), sh = focal / (CAMERA - at[h + 2]);
+        run(reflection, at[l] * sl, -at[l + 1] * sl, at[h] * sh, -at[h + 1] * sh);
+
+        const shadeAt = (stopIdx: number, px: number, py: number, pz: number): void => {
+          const dz = pz - CAMERA;
+          const inv = 1 / (Math.hypot(px, py, dz) || 1);
+          this.#shadeGlossyPlastic(base, nx, ny, nz, px * inv, py * inv, dz * inv, 1, isLight, tone, true);
+          tint(reflection, stopIdx, Math.round(tone[0]), Math.round(tone[1]), Math.round(tone[2]));
+        };
+        shadeAt(0, at[l], at[l + 1], at[l + 2]);
+        shadeAt(1, (at[l] + at[h]) * 0.5, (at[l + 1] + at[h + 1]) * 0.5, (at[l + 2] + at[h + 2]) * 0.5);
+        shadeAt(2, at[h], at[h + 1], at[h + 2]);
+        if (reflection.fill !== plate.fill) {
+          plate.fill = reflection.fill;
+          plate.top.setAttribute('fill', reflection.fill);
+        }
+      }
+    }
+
+    // Rounded molded ABS plastic bevel strips & corner arcs: 5-stop curved 3D normal gradients.
+    for (let k = 0; k < bevels.length; k++) {
+      const bevel = bevels[k], bnode = node.bevels[k];
+      const { quad, brow, foot, outward } = bevel;
+      const slope = bevel.normal;
+      const px = m0 * slope[0] + m1 * slope[1] + m2 * slope[2];
+      const py = m3 * slope[0] + m4 * slope[1] + m5 * slope[2];
+      const pz = m6 * slope[0] + m7 * slope[1] + m8 * slope[2];
+      const q = quad[0];
+      const fx = m0 * q[0] + m1 * q[1] + m2 * q[2] + sx;
+      const fy = m3 * q[0] + m4 * q[1] + m5 * q[2] + sy;
+      const fz = m6 * q[0] + m7 * q[1] + m8 * q[2] + sz;
+      const visible = px * (0 - fx) + py * (0 - fy) + pz * (CAMERA - fz) > 1e-6;
+      if (visible !== bnode.shown) {
+        bnode.shown = visible;
+        show(bnode.polygon, visible);
+      }
+      if (!visible) continue;
+
+      const corners = quad.length;
+      this.#outline(bnode.polygon, corners);
+      for (let i = 0, j = 0; i < corners; i++, j += 2) {
+        let x = fx, y = fy, z = fz;
+        if (i) {
+          const v = quad[i];
+          x = m0 * v[0] + m1 * v[1] + m2 * v[2] + sx;
+          y = m3 * v[0] + m4 * v[1] + m5 * v[2] + sy;
+          z = m6 * v[0] + m7 * v[1] + m8 * v[2] + sz;
+        }
+        const s = focal / (CAMERA - z);
+        spot[j] = x * s;
+        spot[j + 1] = -y * s;
+        this.#point(spot[j], spot[j + 1]);
+      }
+
+      const b0 = (corners - 1) * 2, b1 = (corners - 2) * 2, f1 = corners === 4 ? 2 : 0;
+      const bx = (spot[b0] + spot[b1]) / 2, by = (spot[b0 + 1] + spot[b1 + 1]) / 2;
+      const hx = (spot[0] + spot[f1]) / 2, hy = (spot[1] + spot[f1 + 1]) / 2;
+      const ax = spot[b1] - spot[b0], ay = spot[b1 + 1] - spot[b0 + 1], along = Math.hypot(ax, ay);
+      let gx = hx - bx, gy = hy - by;
+      if (along > 0.2) {
+        const ux = -ay / along, uy = ax / along;
+        const span = (hx - bx) * ux + (hy - by) * uy;
+        gx = ux * span;
+        gy = uy * span;
+      }
+
+      let rx = ((m0 * brow[0] + m1 * brow[1] + m2 * brow[2] + sx) + (m0 * foot[0] + m1 * foot[1] + m2 * foot[2] + sx)) * 0.5;
+      let ry = ((m3 * brow[0] + m4 * brow[1] + m5 * brow[2] + sy) + (m3 * foot[0] + m4 * foot[1] + m5 * foot[2] + sy)) * 0.5;
+      let rz = ((m6 * brow[0] + m7 * brow[1] + m8 * brow[2] + sz) + (m6 * foot[0] + m7 * foot[1] + m8 * foot[2] + sz)) * 0.5 - CAMERA;
+      const far = 1 / (Math.hypot(rx, ry, rz) || 1);
+      rx *= far; ry *= far; rz *= far;
+      const ox = m0 * outward[0] + m1 * outward[1] + m2 * outward[2];
+      const oy = m3 * outward[0] + m4 * outward[1] + m5 * outward[2];
+      const oz = m6 * outward[0] + m7 * outward[1] + m8 * outward[2];
+      const turns = bnode.turns;
+
+      if (gx * gx + gy * gy < 4) {
+        const c = turns[6], s = turns[7], ao = turns[8];
+        this.#shadeGlossyPlastic(base, nx * c + ox * s, ny * c + oy * s, nz * c + oz * s, rx, ry, rz, ao, isLight, tone);
+        const fill = rgb(Math.round(tone[0]), Math.round(tone[1]), Math.round(tone[2]));
+        if (fill !== bnode.fill) {
+          bnode.fill = fill;
+          bnode.polygon.setAttribute('fill', fill);
+        }
+        continue;
+      }
+
+      const reflection = bnode.reflection ??= this.#reflection('bevel', FILLET_STOPS);
+      run(reflection, bx, by, bx + gx, by + gy);
+      for (let i = 0; i < FILLET_STOPS.length; i++) {
+        const c = turns[i * 3], s = turns[i * 3 + 1], ao = turns[i * 3 + 2];
+        this.#shadeGlossyPlastic(base, nx * c + ox * s, ny * c + oy * s, nz * c + oz * s, rx, ry, rz, ao, isLight, tone);
+        tint(reflection, i, Math.round(tone[0]), Math.round(tone[1]), Math.round(tone[2]));
+      }
+      if (reflection.fill !== bnode.fill) {
+        bnode.fill = reflection.fill;
+        bnode.polygon.setAttribute('fill', reflection.fill);
+      }
+    }
+  }
+
+  #usesBeveledPlastic(): boolean {
+    if (!this.#roundedBevels) return false;
+    if (activeMetallicEnv === 'default') return false;
+    if (this.#hasActivePlasticCss) return false;
+    if (this.#theme === 'custom') {
+      if (this.#custom.plasticEdge) return false;
+      if (hexAlpha(this.#custom.plastic) < 0.995) return false;
+    }
+    return true;
+  }
+
+  #usesRegularPlateChamfer(): boolean {
+    if (activeMetallicEnv === 'default') return false;
+    if (this.#theme === 'custom' && !this.#hasActivePlasticCss && hexAlpha(this.#custom.plastic) < 0.45) {
+      return false;
+    }
+    return true;
+  }
+
+  #usesStickerChamfer(): boolean {
+    if (activeMetallicEnv === 'default') return false;
+    if (this.#theme === 'white') return false;
+    if (this.#theme === 'black') return true;
+    if (this.#hasActiveStickerCss || this.#hasActiveStickerInsetContour) return true;
+    if (hexAlpha(this.#custom.stickers) < 0.45) return false;
+    return hexToOklch(this.#custom.stickers).l < 0.72;
+  }
+
+  #usesStickerSheen(): boolean {
+    if (activeMetallicEnv === 'default') return false;
+    if (this.#theme === 'white') return false;
+    if (this.#hasActiveStickerCss || this.#hasActiveStickerInsetContour) return false;
+    if (this.#theme === 'black') return true;
+    if (hexAlpha(this.#custom.stickers) < 0.995) return false;
+    return hexToOklch(this.#custom.stickers).l < 0.74;
+  }
+
+  // Paint a continuous, finite-distance 3D studio softbox clearcoat sheen across opaque dark
+  // and colored vinyl stickers so specular reflections visibly glide, grow, and stretch across
+  // adjacent stickers on the same cube face as the puzzle rotates (while unlit faces stay deep).
+  #paintStickerSheen(
+    node: TileNode, tile: Tile, world: Mat3, shift: Vec3,
+    nx: number, ny: number, nz: number, lit: number, isLight: boolean,
+  ): void {
+    const top = tile.top;
+    const len = top.length;
+    if (len < 3) return;
+
+    const m0 = world[0], m1 = world[1], m2 = world[2];
+    const m3 = world[3], m4 = world[4], m5 = world[5];
+    const m6 = world[6], m7 = world[7], m8 = world[8];
+    const sx = shift[0], sy = shift[1], sz = shift[2];
+    const spots = this.#spots;
+
+    let baseR: number, baseG: number, baseB: number;
+    let sheenGain: number, sheenCap: number, fresWeight: number;
+    if (this.#theme === 'black') {
+      const l = (isLight ? 0.18 : 0.165) + 0.075 * lit;
+      [baseR, baseG, baseB] = oklchToRgb(l, 0.005 + 0.004 * lit, 264.5);
+      sheenGain = isLight ? 0.90 : 1.0;
+      sheenCap = 0.22;
+      fresWeight = 0.75;
+    } else {
+      const s = hexToOklch(this.#custom.stickers);
+      if (s.l < 0.38) {
+        const low = Math.max(0.08, s.l - 0.055);
+        const range = 0.085 + s.l * 0.13;
+        const l = low + range * lit;
+        [baseR, baseG, baseB] = oklchToRgb(l, chromaForLightness(s, l), s.h);
+        sheenGain = isLight ? 0.85 : 0.95;
+        sheenCap = 0.21;
+        fresWeight = 0.70;
+      } else {
+        const low = Math.max(0.18, s.l - 0.17);
+        const hi = Math.min(0.985, s.l + 0.11);
+        const l = low + (hi - low) * (0.18 + 0.82 * lit);
+        [baseR, baseG, baseB] = oklchToRgb(l, chromaForLightness(s, l), s.h);
+        const darkT = smooth(0.74, 0.36, s.l);
+        sheenGain = (0.30 + 0.35 * darkT) * (isLight ? 0.82 : 0.92);
+        sheenCap = 0.13;
+        fresWeight = 0.35;
+      }
+    }
+
+    const evalSpec = (px: number, py: number, pz: number): number => {
+      const vx = -px, vy = -py, vz = CAMERA - pz;
+      const invV = 1 / (Math.hypot(vx, vy, vz) || 1);
+      const ux = vx * invV, uy = vy * invV, uz = vz * invV;
+      const ndv = Math.max(0, nx * ux + ny * uy + nz * uz);
+      const omv = 1 - ndv;
+      const omv2 = omv * omv;
+      const fresnel = 0.03 + 0.97 * omv2 * omv2;
+
+      // 1. Overhead ceiling softbox (-1.8, +5.8, -0.8): localized satin sweep on top faces.
+      let l1x = -1.8 - px, l1y = 5.8 - py, l1z = -0.8 - pz;
+      const inv1 = 1 / (Math.hypot(l1x, l1y, l1z) || 1);
+      l1x *= inv1; l1y *= inv1; l1z *= inv1;
+      const ndl1 = Math.max(0, nx * l1x + ny * l1y + nz * l1z);
+      let h1x = l1x + ux, h1y = l1y + uy, h1z = l1z + uz;
+      const ih1 = 1 / (Math.hypot(h1x, h1y, h1z) || 1);
+      const ndh1 = Math.max(0, (nx * h1x + ny * h1y + nz * h1z) * ih1);
+
+      // 2. Front-left key softbox (-3.8, +2.4, +4.4): tight moving glare on front-left faces.
+      let l2x = -3.8 - px, l2y = 2.4 - py, l2z = 4.4 - pz;
+      const inv2 = 1 / (Math.hypot(l2x, l2y, l2z) || 1);
+      l2x *= inv2; l2y *= inv2; l2z *= inv2;
+      const ndl2 = Math.max(0, nx * l2x + ny * l2y + nz * l2z);
+      let h2x = l2x + ux, h2y = l2y + uy, h2z = l2z + uz;
+      const ih2 = 1 / (Math.hypot(h2x, h2y, h2z) || 1);
+      const ndh2 = Math.max(0, (nx * h2x + ny * h2y + nz * h2z) * ih2);
+
+      // 3. Subtle right studio fill card (+5.2, +1.2, +3.6): quiet secondary sheen on right faces.
+      let l3x = 5.2 - px, l3y = 1.2 - py, l3z = 3.6 - pz;
+      const inv3 = 1 / (Math.hypot(l3x, l3y, l3z) || 1);
+      l3x *= inv3; l3y *= inv3; l3z *= inv3;
+      const ndl3 = Math.max(0, nx * l3x + ny * l3y + nz * l3z);
+      let h3x = l3x + ux, h3y = l3y + uy, h3z = l3z + uz;
+      const ih3 = 1 / (Math.hypot(h3x, h3y, h3z) || 1);
+      const ndh3 = Math.max(0, (nx * h3x + ny * h3y + nz * h3z) * ih3);
+
+      const s1 = (Math.pow(ndh1, 22) * 0.14 + Math.pow(ndh1, 64) * 0.11) * smooth(0.12, 0.42, ndl1);
+      const s2 = (Math.pow(ndh2, 20) * 0.14 + Math.pow(ndh2, 58) * 0.11) * smooth(0.12, 0.42, ndl2);
+      const s3 = (Math.pow(ndh3, 26) * 0.08 + Math.pow(ndh3, 68) * 0.06) * smooth(0.16, 0.46, ndl3);
+      const fres = fresnel * (0.012 + 0.055 * Math.max(ndl1, ndl2, ndl3 * 0.5)) * fresWeight;
+      const dom = Math.max(s1, s2, s3);
+      const raw = (dom + (s1 + s2 + s3 - dom) * 0.30 + fres) * sheenGain;
+      // Soft-shoulder roll-off so direct key angles keep a smooth moving gradient and stay unmistakably black.
+      return sheenCap * (raw / (raw + sheenCap * 0.75));
+    };
+
+    let low = 0, high = 0;
+    let lowVal = Infinity, highVal = -Infinity;
+    let lowX = 0, lowY = 0, lowZ = 0;
+    let highX = 0, highY = 0, highZ = 0;
+    for (let i = 0; i < len; i++) {
+      const v = top[i];
+      const x = m0 * v[0] + m1 * v[1] + m2 * v[2] + sx;
+      const y = m3 * v[0] + m4 * v[1] + m5 * v[2] + sy;
+      const z = m6 * v[0] + m7 * v[1] + m8 * v[2] + sz;
+      const sp = evalSpec(x, y, z);
+      if (sp < lowVal) {
+        lowVal = sp; low = i;
+        lowX = x; lowY = y; lowZ = z;
+      }
+      if (sp > highVal) {
+        highVal = sp; high = i;
+        highX = x; highY = y; highZ = z;
+      }
+    }
+    if (high === low) {
+      high = (low + (len >> 1)) % len;
+      const v = top[high];
+      highX = m0 * v[0] + m1 * v[1] + m2 * v[2] + sx;
+      highY = m3 * v[0] + m4 * v[1] + m5 * v[2] + sy;
+      highZ = m6 * v[0] + m7 * v[1] + m8 * v[2] + sz;
+      highVal = evalSpec(highX, highY, highZ);
+    }
+
+    const reflection = node.reflection ??= this.#reflection('mirror', MIRROR_STOPS);
+    run(reflection, spots[low * 2], spots[low * 2 + 1], spots[high * 2], spots[high * 2 + 1]);
+
+    const midSpec = evalSpec((lowX + highX) * 0.5, (lowY + highY) * 0.5, (lowZ + highZ) * 0.5);
+    const writeStop = (idx: number, sp: number): void => {
+      const keep = 1 - sp * 0.42;
+      const r = Math.round(clamp(baseR * keep + sp * (isLight ? 252 : 244), 0, 255));
+      const g = Math.round(clamp(baseG * keep + sp * (isLight ? 253 : 248), 0, 255));
+      const b = Math.round(clamp(baseB * keep + sp * 255, 0, 255));
+      tint(reflection, idx, r, g, b);
+    };
+    writeStop(0, lowVal);
+    writeStop(1, midSpec);
+    writeStop(2, highVal);
+
+    if (reflection.fill !== node.fill) {
+      node.fill = reflection.fill;
+      node.top.setAttribute('fill', reflection.fill);
+    }
+  }
+
+  // Lazily precompute the logical perimeter sides of a regular plastic plate (each straight edge
+  // merged with half of its adjacent rounded corner arcs) so 5-stop 3D clearcoat chamfer highlights
+  // flow seamlessly across rounded corners with zero seams on BOTH solid and custom body paint.
+  #ensurePlateChamferGeom(node: TileNode, tile: Tile, face: Face): TileChamferGeom {
+    if (node.chamferGeom) return node.chamferGeom;
+    const edges = this.#ensureTileEdges(node, tile, face.normal);
+    const c = edges.count;
+    const top = tile.top;
+    if (c < 3 || top.length < 3) {
+      return (node.chamferGeom = { sides: [] });
+    }
+
+    // Smooth per-vertex outward normal (exact corner bisector at every corner midpoint!).
+    const vCount = top.length;
+    const vOx = new Float64Array(vCount);
+    const vOy = new Float64Array(vCount);
+    const vOz = new Float64Array(vCount);
+    for (let k = 0; k < c; k++) {
+      const a = edges.i0[k], b = edges.i1[k];
+      const ox = edges.ox[k], oy = edges.oy[k], oz = edges.oz[k];
+      vOx[a] += ox; vOy[a] += oy; vOz[a] += oz;
+      vOx[b] += ox; vOy[b] += oy; vOz[b] += oz;
+    }
+    for (let i = 0; i < vCount; i++) {
+      const len = Math.hypot(vOx[i], vOy[i], vOz[i]) || 1;
+      vOx[i] /= len; vOy[i] /= len; vOz[i] /= len;
+    }
+
+    let runStart = 0;
+    for (let k = 0; k < c; k++) {
+      if (edges.sideOf[k] !== edges.sideOf[(k + c - 1) % c]) {
+        runStart = k;
+        break;
+      }
+    }
+
+    const sides: TileChamferSide[] = [];
+    let step = 0;
+    while (step < c) {
+      const k0 = (runStart + step) % c;
+      const side = edges.sideOf[k0];
+      let cnt = 1;
+      let bestK = k0;
+      let bestLen = edges.len[k0];
+      while (step + cnt < c) {
+        const kn = (runStart + step + cnt) % c;
+        if (edges.sideOf[kn] !== side) break;
+        if (edges.len[kn] > bestLen) {
+          bestLen = edges.len[kn];
+          bestK = kn;
+        }
+        cnt++;
+      }
+
+      const verts = new Int32Array(cnt + 1);
+      for (let j = 0; j < cnt; j++) verts[j] = edges.i0[(runStart + step + j) % c];
+      verts[cnt] = edges.i1[(runStart + step + cnt - 1) % c];
+
+      const sIdx = verts[0];
+      const eIdx = verts[cnt];
+      const p0 = top[sIdx], p1 = top[eIdx];
+      const oxM = edges.ox[bestK], oyM = edges.oy[bestK], ozM = edges.oz[bestK];
+      const ox0 = vOx[sIdx], oy0 = vOy[sIdx], oz0 = vOz[sIdx];
+      const ox4 = vOx[eIdx], oy4 = vOy[eIdx], oz4 = vOz[eIdx];
+
+      // Subtle molded crown curvature along the straight side (0 -> 25% -> 50% -> 75% -> 100%)
+      // so specular ribbons physically ignite at a corner, grow, slide, and stretch across the edge.
+      let ox1 = oxM * 0.92 + ox0 * 0.30, oy1 = oyM * 0.92 + oy0 * 0.30, oz1 = ozM * 0.92 + oz0 * 0.30;
+      const l1 = Math.hypot(ox1, oy1, oz1) || 1;
+      ox1 /= l1; oy1 /= l1; oz1 /= l1;
+
+      let ox3 = oxM * 0.92 + ox4 * 0.30, oy3 = oyM * 0.92 + oy4 * 0.30, oz3 = ozM * 0.92 + oz4 * 0.30;
+      const l3 = Math.hypot(ox3, oy3, oz3) || 1;
+      ox3 /= l3; oy3 /= l3; oz3 /= l3;
+
+      const pts = new Float64Array(15);
+      const outs = new Float64Array(15);
+      const frac = [0, 0.25, 0.5, 0.75, 1];
+      const oxs = [ox0, ox1, oxM, ox3, ox4];
+      const oys = [oy0, oy1, oyM, oy3, oy4];
+      const ozs = [oz0, oz1, ozM, oz3, oz4];
+      for (let i = 0; i < 5; i++) {
+        const t = frac[i];
+        pts[i * 3] = p0[0] + (p1[0] - p0[0]) * t;
+        pts[i * 3 + 1] = p0[1] + (p1[1] - p0[1]) * t;
+        pts[i * 3 + 2] = p0[2] + (p1[2] - p0[2]) * t;
+        outs[i * 3] = oxs[i];
+        outs[i * 3 + 1] = oys[i];
+        outs[i * 3 + 2] = ozs[i];
+      }
+
+      let cut = 1;
+      for (const b of face.bevelled.bevels) {
+        if (oxM * b.outward[0] + oyM * b.outward[1] + ozM * b.outward[2] > 0.90) {
+          cut = b.cut;
+          break;
+        }
+      }
+
+      sides.push({ verts, pts, outs, cut });
+      step += cnt;
+    }
+
+    return (node.chamferGeom = { sides });
+  }
+
+  #ensureTileChamferNode(node: TileNode, sideCount: number, isSticker: boolean): PlateChamferNode {
+    if (node.chamfer) return node.chamfer;
+    const prefix = isSticker ? 'st' : 'pl';
+    const clipId = `${prefix}-ch-${node.pieceIndex}-${node.faceIndex}`;
+    const clip = el('clipPath', { id: clipId });
+    const clipPoly = el('polygon');
+    clip.append(clipPoly);
+    this.#gradients.append(clip);
+
+    const group = el('g', {
+      class: isSticker ? 'sticker-chamfer' : 'plate-chamfer',
+      'clip-path': `url(#${clipId})`,
+      'pointer-events': 'none',
+    });
+    const softGroup = el('g', {
+      fill: 'none',
+      'stroke-linecap': 'butt',
+      'stroke-linejoin': 'round',
+      'stroke-opacity': isSticker ? '0.28' : '0.30',
+    });
+    const coreGroup = el('g', {
+      fill: 'none',
+      'stroke-linecap': 'butt',
+      'stroke-linejoin': 'round',
+      'stroke-opacity': isSticker ? '0.76' : '0.78',
+    });
+
+    const sides: PlateChamferSideNode[] = [];
+    for (let s = 0; s < sideCount; s++) {
+      const gradId = `${prefix}-chg-${node.pieceIndex}-${node.faceIndex}-${s}`;
+      const gradient = el('linearGradient', {
+        id: gradId, gradientUnits: 'userSpaceOnUse', x1: 0, y1: 0, x2: 0, y2: 0,
+      });
+      const stops = FILLET_STOPS.map((offset) => el('stop', { offset, 'stop-color': '#fff', 'stop-opacity': '0' }));
+      gradient.append(...stops);
+      this.#gradients.append(gradient);
+
+      const fill = `url(#${gradId})`;
+      const grad: ChamferGrad = {
+        fill,
+        stops: stops.map((st) => st.style),
+        ends: [gradient.x1.baseVal, gradient.y1.baseVal, gradient.x2.baseVal, gradient.y2.baseVal],
+        at: new Int32Array(4).fill(-(2 ** 31)),
+        opacities: new Int32Array(5).fill(-1),
+        tone: 0,
+      };
+      const soft = el('path', { stroke: fill });
+      const core = el('path', { stroke: fill });
+      softGroup.append(soft);
+      coreGroup.append(core);
+      sides.push({ grad, soft, core, shown: true });
+    }
+
+    group.append(softGroup, coreGroup);
+    const anchor = node.tex ? node.tex.group : node.top;
+    anchor.after(group);
+
+    return (node.chamfer = { group, softGroup, coreGroup, clip, clipPoly, sides, shown: true, unitKey: -1 });
+  }
+
+  // Paint true 3D clearcoat specular bevel highlights (and sculpted shadow bevels on bright/painted
+  // bodies) right along the clipped outer crease of a regular plastic plate OR raised dark/colored
+  // vinyl sticker. Works cleanly over solid fills AND custom CSS/SVG patterns!
+  #paintTileChamfer(
+    node: TileNode, tile: Tile, face: Face, world: Mat3, shift: Vec3,
+    nx: number, ny: number, nz: number, isLight: boolean, isSticker = false,
+  ): void {
+    const geom = this.#ensurePlateChamferGeom(node, tile, face);
+    if (geom.sides.length === 0) {
+      this.#hideTileChamfer(node);
+      return;
+    }
+
+    const ch = this.#ensureTileChamferNode(node, geom.sides.length, isSticker);
+    const anchor = node.tex ? node.tex.group : node.top;
+    if (ch.group.previousSibling !== anchor) anchor.after(ch.group);
+    if (!ch.shown) {
+      ch.shown = true;
+      show(ch.group, true);
+    }
+
+    // Scale bevel lip width proportionally with on-screen cubie scale so 3×3, 5×5, and zoom stay crisp.
+    const unit = this.unit;
+    const unitKey = Math.round(unit * 4);
+    if (unitKey !== ch.unitKey) {
+      ch.unitKey = unitKey;
+      const softW = isSticker ? clamp(unit * 0.044, 1.8, 6.2) : clamp(unit * 0.062, 2.4, 8.8);
+      const coreW = isSticker ? clamp(unit * 0.018, 0.9, 2.8) : clamp(unit * 0.024, 1.1, 3.6);
+      ch.softGroup.setAttribute('stroke-width', softW.toFixed(2));
+      ch.coreGroup.setAttribute('stroke-width', coreW.toFixed(2));
+    }
+
+    // Clip pixel-accurately to `tile.top` using the already-projected screen coords in `this.#spots`.
+    const spots = this.#spots;
+    const topLen = tile.top.length;
+    this.#outline(ch.clipPoly, topLen);
+    for (let i = 0, j = 0; i < topLen; i++, j += 2) {
+      this.#point(spots[j], spots[j + 1]);
+    }
+
+    const m0 = world[0], m1 = world[1], m2 = world[2];
+    const m3 = world[3], m4 = world[4], m5 = world[5];
+    const m6 = world[6], m7 = world[7], m8 = world[8];
+    const sx = shift[0], sy = shift[1], sz = shift[2];
+
+    const base = this.#plasticBaseRgb();
+    const albedo = (base[0] * 0.2126 + base[1] * 0.7152 + base[2] * 0.0722) / 255;
+    const hasBodyPaint = !isSticker && this.#hasActivePlasticCss;
+    const isLightPlastic = !isSticker && !hasBodyPaint && albedo > 0.65;
+    const wantShadowBevel = !isSticker && (hasBodyPaint || albedo > 0.42);
+    const specGain = isSticker
+      ? (isLight ? 0.84 : 0.98)
+      : hasBodyPaint
+        ? (isLight ? 0.76 : 0.88)
+        : (isLightPlastic ? (isLight ? 0.78 : 0.92) : (isLight ? 0.82 : 0.94));
+
+    const specArr = this.#spot; // scratch float64[8]
+    const ndlArr = this.#tone;
+    const ndls = [0, 0, 0, 0, 0];
+
+    for (let s = 0; s < geom.sides.length; s++) {
+      const side = geom.sides[s];
+      const snode = ch.sides[s];
+      const verts = side.verts;
+      const v0 = verts[0], vLast = verts[verts.length - 1];
+      const x1 = spots[v0 * 2], y1 = spots[v0 * 2 + 1];
+      const x2 = spots[vLast * 2], y2 = spots[vLast * 2 + 1];
+      if ((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1) < 1.0) {
+        if (snode.shown) {
+          snode.shown = false;
+          show(snode.soft, false);
+          show(snode.core, false);
+        }
+        continue;
+      }
+
+      // Raised die-cut stickers sit proud above the plate (high exposure); recessed plate cut grooves
+      // stay noticeably softer than 90° outer shell ridges.
+      const ao = isSticker ? 0.90 : (side.cut > 0.5 ? 0.74 : 1.0);
+      const specAo = ao * ao;
+      let maxSpec = 0;
+      let minNdl = 1;
+      for (let i = 0, j = 0; i < 5; i++, j += 3) {
+        const px = m0 * side.pts[j] + m1 * side.pts[j + 1] + m2 * side.pts[j + 2] + sx;
+        const py = m3 * side.pts[j] + m4 * side.pts[j + 1] + m5 * side.pts[j + 2] + sy;
+        const pz = m6 * side.pts[j] + m7 * side.pts[j + 1] + m8 * side.pts[j + 2] + sz;
+        const ox = m0 * side.outs[j] + m1 * side.outs[j + 1] + m2 * side.outs[j + 2];
+        const oy = m3 * side.outs[j] + m4 * side.outs[j + 1] + m5 * side.outs[j + 2];
+        const oz = m6 * side.outs[j] + m7 * side.outs[j + 1] + m8 * side.outs[j + 2];
+
+        // 60° chamfer crease normal between flat face normal N and outward edge normal O,
+        // catching crisp single-sided studio highlights even on camera-facing faces.
+        let bx = nx * 0.500 + ox * 0.866;
+        let by = ny * 0.500 + oy * 0.866;
+        let bz = nz * 0.500 + oz * 0.866;
+        const blen = 1 / (Math.hypot(bx, by, bz) || 1);
+        bx *= blen; by *= blen; bz *= blen;
+
+        const dz = pz - CAMERA;
+        const invR = 1 / (Math.hypot(px, py, dz) || 1);
+        const rx = px * invR, ry = py * invR, rz = dz * invR;
+        const vx = -rx, vy = -ry, vz = -rz;
+
+        // Back-face cull chamfer normals turned edge-on or away from the camera so
+        // bottom/underside silhouette edges NEVER flare bright white through the cube.
+        const rawNdv = bx * vx + by * vy + bz * vz;
+        const ndl = Math.max(0, bx * LIGHT[0] + by * LIGHT[1] + bz * LIGHT[2]);
+        ndls[i] = ndl;
+        if (ndl < minNdl) minNdl = ndl;
+        if (rawNdv <= 0.06) {
+          specArr[i] = 0;
+          continue;
+        }
+        const viewVis = smooth(0.06, 0.30, rawNdv);
+        const ndv = rawNdv;
+
+        const twice = 2 * (rx * bx + ry * by + rz * bz);
+        const rrx = rx - bx * twice;
+        const rry = ry - by * twice;
+        const rrz = rz - bz * twice;
+
+        // Single dominant overhead-left studio key softbox so ONLY the light-facing side
+        // of each groove/sticker catches a glossy highlight while the opposite wall stays dark.
+        const keyBox = smooth(-0.88, -0.52, rrx) * (1 - smooth(0.10, 0.38, rrx))
+          * smooth(0.18, 0.44, rry) * (1 - smooth(0.86, 0.98, rry))
+          * (0.35 + 0.65 * smooth(-0.20, 0.30, rrz));
+        const topStrip = smooth(0.62, 0.80, rry) * (1 - smooth(0.93, 0.995, rry))
+          * smooth(-0.68, -0.32, rrx) * (1 - smooth(0.24, 0.56, rrx));
+
+        let hx1 = LIGHT[0] + vx, hy1 = LIGHT[1] + vy, hz1 = LIGHT[2] + vz;
+        const inv1 = 1 / (Math.hypot(hx1, hy1, hz1) || 1);
+        hx1 *= inv1; hy1 *= inv1; hz1 *= inv1;
+        const ndh1 = Math.max(0, bx * hx1 + by * hy1 + bz * hz1);
+
+        let hx2 = RIM_LIGHT[0] + vx, hy2 = RIM_LIGHT[1] + vy, hz2 = RIM_LIGHT[2] + vz;
+        const inv2 = 1 / (Math.hypot(hx2, hy2, hz2) || 1);
+        hx2 *= inv2; hy2 *= inv2; hz2 *= inv2;
+        const ndh2 = Math.max(0, bx * hx2 + by * hy2 + bz * hz2);
+        const ndl2 = Math.max(0, bx * RIM_LIGHT[0] + by * RIM_LIGHT[1] + bz * RIM_LIGHT[2]);
+
+        const omv = 1 - ndv;
+        const fresnel = 0.05 + 0.95 * omv * omv * omv;
+
+        const keyMask = smooth(0.20, 0.54, ndl);
+        const rimMask = smooth(0.62, 0.90, ndl2) * (isSticker ? 0.24 : (side.cut > 0.5 ? 0.16 : 0.72));
+
+        const keySpec = (fresnel * (0.08 + (keyBox * 1.18 + topStrip * 0.68))
+          + Math.pow(ndh1, 38) * 1.18
+          + Math.pow(ndh1, 14) * 0.38) * keyMask;
+        const rimSpec = Math.pow(ndh2, 64) * 0.62 * rimMask;
+
+        const rawSpec = (keySpec + rimSpec) * specAo * viewVis;
+        const sp = clamp((rawSpec - 0.10) * specGain, 0, isSticker ? 0.74 : 0.84);
+        specArr[i] = sp;
+        if (sp > maxSpec) maxSpec = sp;
+      }
+
+      // On bright white plastic bodies, light-catching edges flash pure white specular against
+      // studio-shaded white faces while shadow-turning edges carve crisp cool-slate bevels.
+      const shThreshold = isLightPlastic ? 0.70 : 0.44;
+      const useShadow = wantShadowBevel && (isLightPlastic
+        ? (maxSpec < 0.20 && minNdl < shThreshold)
+        : (maxSpec < 0.02 && minNdl < 0.42));
+      if (maxSpec < 0.015 && !useShadow) {
+        if (snode.shown) {
+          snode.shown = false;
+          show(snode.soft, false);
+          show(snode.core, false);
+        }
+        continue;
+      }
+
+      if (!snode.shown) {
+        snode.shown = true;
+        show(snode.soft, true);
+        show(snode.core, true);
+      }
+
+      const grad = snode.grad;
+      const endsAt = [x1, y1, x2, y2];
+      for (let e = 0; e < 4; e++) {
+        const val = endsAt[e];
+        const n = val < 0 ? -tenths(-val) : tenths(val);
+        if (n !== grad.at[e]) {
+          grad.at[e] = n;
+          grad.ends[e].value = n / 10;
+        }
+      }
+
+      const nextTone = useShadow ? 1 : 0;
+      if (nextTone !== grad.tone) {
+        grad.tone = nextTone;
+        const color = nextTone === 1 ? '#06080e' : '#fff';
+        for (let i = 0; i < 5; i++) grad.stops[i].stopColor = color;
+      }
+
+      const shScale = isLightPlastic
+        ? (side.cut > 0.5 ? 0.64 : 0.52) * (isLight ? 0.86 : 1.0)
+        : (side.cut > 0.5 ? 0.56 : 0.38) * (isLight ? 0.82 : 1.0);
+      const shCap = isLightPlastic ? 0.42 : 0.28;
+      for (let i = 0; i < 5; i++) {
+        const op = useShadow
+          ? clamp((shThreshold - ndls[i]) * shScale, 0, shCap)
+          : specArr[i];
+        const q = Math.round(op * 255);
+        if (q !== grad.opacities[i]) {
+          grad.opacities[i] = q;
+          grad.stops[i].stopOpacity = q === 0 ? '0' : (q / 255).toFixed(3);
+        }
+      }
+
+      // Build exact screen polyline path tracing this side & its adjacent corner half-arcs.
+      let d = `M${x1.toFixed(1)} ${y1.toFixed(1)}`;
+      for (let j = 1; j < verts.length; j++) {
+        const vi = verts[j] * 2;
+        d += `L${spots[vi].toFixed(1)} ${spots[vi + 1].toFixed(1)}`;
+      }
+      snode.soft.setAttribute('d', d);
+      snode.core.setAttribute('d', d);
+    }
+    void ndlArr;
+  }
+
+  // Darken or brighten a CSS fill color toward studio white for 3D dielectric clearcoat
+  // specular when the HTML-in-Canvas shader pipeline is active.
+  #mixClearcoat(fill: string, specPct: number, darkScale = 1): string {
+    if (!fill || fill === 'none') return fill;
+    let out = fill;
+    if (darkScale < 0.995) {
+      const keep = Math.round(clamp(darkScale, 0.15, 1) * 100);
+      out = `color-mix(in srgb, ${out} ${keep}%, #06070a)`;
+    }
+    if (specPct > 0.5) {
+      const pct = Math.min(82, Math.round(specPct));
+      out = `color-mix(in srgb, ${out}, #fff ${pct}%)`;
+    }
+    return out;
+  }
+
   // A painted face: the face itself, which only shows down in the grooves
-  // around its plate, then the plastic plate, then the sticker on that.
+  // around its plate, then the plastic plate (or true 3D rounded molded ABS bevels
+  // when the HTML-in-Canvas shader pipeline is active), then the sticker on that.
   // Returns whether the sticker, which carries any printed mark, is in view.
-  //
-  // Like a plated face it is written out in plain numbers, with nothing made
-  // to be thrown away: while the whole puzzle turns, every face is drawn every
-  // frame, and on a slow phone that has to fit in a few milliseconds.
   #drawPainted(node: FaceNode, face: Face, world: Mat3, shift: Vec3, theme: Painted): boolean {
     const m0 = world[0], m1 = world[1], m2 = world[2];
     const m3 = world[3], m4 = world[4], m5 = world[5];
@@ -3012,15 +4118,34 @@ export class Renderer {
     const ny = m3 * normal[0] + m4 * normal[1] + m5 * normal[2];
     const nz = m6 * normal[0] + m7 * normal[1] + m8 * normal[2];
 
-    // How far it is turned towards the eye, as its first corner sees it (more
-    // than 0: in view), and how brightly it is lit.
     const first = verts[0];
     const ex = 0 - (m0 * first[0] + m1 * first[1] + m2 * first[2] + sx);
     const ey = 0 - (m3 * first[0] + m4 * first[1] + m5 * first[2] + sy);
     const ez = CAMERA - (m6 * first[0] + m7 * first[1] + m8 * first[2] + sz);
     const away = 1 / (Math.hypot(ex, ey, ez) || 1);
-    const facing = nx * (ex * away) + ny * (ey * away) + nz * (ez * away);
-    const lit = Math.max(0, nx * LIGHT[0] + ny * LIGHT[1] + nz * LIGHT[2]);
+    const vx = ex * away, vy = ey * away, vz = ez * away;
+    const facing = nx * vx + ny * vy + nz * vz;
+    const rawLit = Math.max(0, nx * LIGHT[0] + ny * LIGHT[1] + nz * LIGHT[2]);
+
+    const env = activeMetallicEnv;
+    const isLight = env === 'light';
+    const beveled = this.#usesBeveledPlastic() && face.bevelled.bevels.length > 0;
+    // Keep regular-body faces at their full readable OKLCH directional contrast (so scrambled
+    // non-stickered cut faces & angled black planes stay distinct shades of charcoal/slate).
+    const lit = env === 'default' || !beveled
+      ? rawLit
+      : isLight
+        ? 0.18 + 0.82 * Math.pow(rawLit, 1.12)
+        : Math.pow(rawLit, 1.32);
+
+    const grooveDark = env === 'default'
+      ? 1
+      : beveled
+        ? (isLight ? 0.45 : 0.28)
+        : face.shell < 0
+          ? (isLight ? 0.82 : 0.72)
+          : (isLight ? 0.62 : 0.46);
+    const stickerEdgeDark = env === 'default' ? 1 : (isLight ? 0.86 : 0.80);
 
     const shown = facing > 1e-6;
     if (shown !== node.shown) {
@@ -3035,14 +4160,42 @@ export class Renderer {
         const s = focal / (CAMERA - (m6 * v[0] + m7 * v[1] + m8 * v[2] + sz));
         this.#point((m0 * v[0] + m1 * v[1] + m2 * v[2] + sx) * s, -(m3 * v[0] + m4 * v[1] + m5 * v[2] + sy) * s);
       }
-      const groove = theme.groove(lit);
-      if (groove !== node.fill) this.#paintBody(node, groove);
+      const groove = this.#mixClearcoat(theme.groove(lit), 0, grooveDark);
+      if (groove !== node.fill) this.#paintBody(node, groove, beveled ? 'none' : groove);
     }
 
-    if (node.plate && face.plate) {
+    if (beveled) {
+      this.#drawBeveledPlastic(node, face, world, shift, nx, ny, nz, shown, isLight);
+    } else if (node.plate && face.plate) {
+      for (let k = 0; k < node.bevels.length; k++) {
+        const bnode = node.bevels[k];
+        if (bnode.shown) {
+          bnode.shown = false;
+          show(bnode.polygon, false);
+        }
+      }
       const pRot = face.shell >= 0 ? (this.#custom.plasticFaceRot?.[face.shell] ?? 0) : 0;
-      this.#drawTile(
-        node.plate, face.plate, face.normal, face.shell < 0, facing, lit, theme.plastic, world, shift,
+      const isLightPlastic = env !== 'default' && !this.#hasActivePlasticCss
+        && (this.#theme === 'black' || (this.#theme === 'custom' && hexAlpha(this.#custom.plastic) >= 0.995 && hexToOklch(this.#custom.plastic).l >= 0.80));
+      const plateShades = env === 'default'
+        ? theme.plastic
+        : isLightPlastic
+          ? {
+            top: (l: number) => {
+              const floor = isLight ? 0.80 : 0.72;
+              return this.#mixClearcoat(theme.plastic.top(l), 0, floor + (1 - floor) * Math.pow(l, 0.82));
+            },
+            edge: (l: number) => {
+              const floor = isLight ? 0.72 : 0.60;
+              return this.#mixClearcoat(theme.plastic.edge(l), 0, floor + (0.92 - floor) * Math.pow(l, 0.85));
+            },
+          }
+          : {
+            top: theme.plastic.top,
+            edge: (l: number) => this.#mixClearcoat(theme.plastic.edge(l), 0, isLight ? 0.86 : 0.74),
+          };
+      const plateMode = this.#drawTile(
+        node.plate, face.plate, face.normal, face.shell < 0, facing, lit, plateShades, world, shift,
         this.#hasActivePlasticCss ? this.#plasticSlot : null,
         Boolean(this.#custom.plasticAlign),
         pRot,
@@ -3050,20 +4203,59 @@ export class Renderer {
         false,
         this.#theme === 'custom' ? (this.#custom.plasticEdge ?? null) : null,
       );
+      // On regular-body outer plates when the shader is active (roundedBevels off), keep
+      // the distinct directional OKLCH face shading on `plate.top` and layer true 3D
+      // growing/stretching clearcoat chamfer highlights along the clipped outer perimeter.
+      if (plateMode === 'front' && face.shell >= 0 && this.#usesRegularPlateChamfer()) {
+        this.#paintTileChamfer(node.plate, face.plate, face, world, shift, nx, ny, nz, isLight, false);
+      } else {
+        this.#hideTileChamfer(node.plate);
+      }
     }
+
     const stickerInsetContour = this.#hasActiveStickerInsetContour;
     const stickerInsetLocal = Boolean(this.#custom.stickerInset) && !stickerInsetContour && this.#hasActiveStickerCss;
     const sRot = face.shell >= 0 ? (this.#custom.stickerFaceRot?.[face.shell] ?? 0) : 0;
-    return !!node.sticker && !!face.sticker
+    // Lift the sticker flush onto the rounded bevel crown when true 3D plastic bevels are drawn.
+    const lift = beveled ? this.#puzzle.bevelLift : 0;
+    const stickerShift: Vec3 = lift !== 0
+      ? [sx + nx * lift, sy + ny * lift, sz + nz * lift]
+      : shift;
+    const isDarkSticker = this.#theme === 'black'
+      || (this.#theme === 'custom' && hexToOklch(this.#custom.stickers).l < 0.36);
+    const stickerOnLightPlastic = this.#theme === 'black'
+      || (this.#theme === 'custom' && hexToOklch(this.#custom.plastic).l >= 0.80);
+    const useStickerSheen = this.#usesStickerSheen();
+    const stickerShades = env === 'default'
+      ? theme.stickers
+      : {
+        top: theme.stickers.top,
+        edge: (l: number) => this.#mixClearcoat(
+          theme.stickers.edge(l),
+          isDarkSticker && !stickerOnLightPlastic ? 10 : 0,
+          isDarkSticker && stickerOnLightPlastic ? (isLight ? 0.74 : 0.64) : (isDarkSticker ? 0.9 : stickerEdgeDark),
+        ),
+      };
+    const stickerShown = !!node.sticker && !!face.sticker
       && this.#drawTile(
-        node.sticker, face.sticker, face.normal, false, facing, lit, theme.stickers, world, shift,
+        node.sticker, face.sticker, face.normal, false, facing, lit, stickerShades, world, stickerShift,
         this.#hasActiveStickerCss ? this.#stickerSlot : null,
         Boolean(this.#custom.stickerAlign),
         sRot,
         stickerInsetContour,
         stickerInsetLocal,
         this.#theme === 'custom' ? (this.#custom.stickerEdge ?? null) : null,
+        useStickerSheen,
       ) === 'front';
+    if (stickerShown && node.sticker && face.sticker && useStickerSheen) {
+      this.#paintStickerSheen(node.sticker, face.sticker, world, stickerShift, nx, ny, nz, lit, isLight);
+    }
+    if (stickerShown && node.sticker && face.sticker && this.#usesStickerChamfer()) {
+      this.#paintTileChamfer(node.sticker, face.sticker, face, world, stickerShift, nx, ny, nz, isLight, true);
+    } else if (node.sticker) {
+      this.#hideTileChamfer(node.sticker);
+    }
+    return stickerShown;
   }
 
   // Return the UV frame for an outer tile, lazily rotating `q` clockwise 90° turns
@@ -3117,6 +4309,7 @@ export class Renderer {
     node: TileNode, tile: Tile, faceNormal: Vec3, flat: boolean, facing: number, lit: number, shades: { top: Shade; edge: Shade },
     world: Mat3, shift: Vec3, texSlot: CssTexSlot | null, aligned: boolean, faceRot: number,
     insetContour: boolean, insetLocal: boolean, edge: SurfaceEdge,
+    deferTopFill = false,
   ): TileMode {
     const mode: TileMode = facing > 1e-6 ? 'front' : !flat && facing > -RIM_LIMIT ? 'back' : 'hidden';
     const wantTexMode: TileTexMode | null = insetContour && node.insetFrame && node.insetArt
@@ -3255,10 +4448,12 @@ export class Renderer {
     if (mode === 'front') {
       // Transparent sticker patterns/gradients and folded textured rims let the
       // top pattern sit cleanly with zero solid-color bleed while keeping hit-testing.
-      const fill = (transparentTex || (useTex && useTexRim)) ? 'transparent' : shades.top(lit);
-      if (fill !== node.fill) {
-        node.fill = fill;
-        node.top.setAttribute('fill', fill);
+      if (!deferTopFill) {
+        const fill = (transparentTex || (useTex && useTexRim)) ? 'transparent' : shades.top(lit);
+        if (fill !== node.fill) {
+          node.fill = fill;
+          node.top.setAttribute('fill', fill);
+        }
       }
       if (tex && frame && useTex) {
         tex.content.setAttribute(
@@ -3291,8 +4486,18 @@ export class Renderer {
           }
           let shadeFill = '#000';
           let shadeAlpha = 0;
-          if (lit < 0.72) shadeAlpha = ((0.72 - lit) / 0.72) * 0.34;
-          else if (lit > 0.78) {
+          const isShadedBodyTex = activeMetallicEnv !== 'default' && texSlot?.kind === 'plastic';
+          if (isShadedBodyTex) {
+            // Stronger sculptural 3D studio face lighting on custom body paint (no milky washout).
+            const maxShadow = activeMetallicEnv === 'light' ? 0.38 : 0.48;
+            if (lit < 0.78) shadeAlpha = ((0.78 - lit) / 0.78) * maxShadow;
+            else if (lit > 0.84) {
+              shadeFill = '#fff';
+              shadeAlpha = ((lit - 0.84) / 0.16) * 0.045;
+            }
+          } else if (lit < 0.72) {
+            shadeAlpha = ((0.72 - lit) / 0.72) * 0.34;
+          } else if (lit > 0.78) {
             shadeFill = '#fff';
             shadeAlpha = ((lit - 0.78) / 0.22) * 0.09;
           }
@@ -3598,14 +4803,40 @@ export class Renderer {
             this.#point(px, py);
           }
 
-          // Real 3D Lambertian directional lighting per sidewall.
+          // Real 3D Lambertian + dielectric glossy specular lighting per sidewall
+          // (lets folded custom body paint catch crisp stretching white specular highlights on lit walls!).
           const wox = m0 * lox + m1 * loy + m2 * loz;
           const woy = m3 * lox + m4 * loy + m5 * loz;
           const woz = m6 * lox + m7 * loy + m8 * loz;
           const wallLit = Math.max(0, wox * LIGHT[0] + woy * LIGHT[1] + woz * LIGHT[2]);
-          const darkAlpha = wallLit < 0.84
-            ? 0.05 + ((0.84 - wallLit) / 0.84) * 0.39
+          const env = activeMetallicEnv;
+          let darkAlpha = wallLit < 0.84
+            ? 0.05 + ((0.84 - wallLit) / 0.84) * (env === 'dark' ? 0.52 : 0.39)
             : 0.05 * (1 - (wallLit - 0.84) / 0.16);
+          let specAlpha = 0;
+          if (env !== 'default' && !transparentTex) {
+            const wmx = m0 * emxArr[anchor] + m1 * emyArr[anchor] + m2 * emzArr[anchor] + sx;
+            const wmy = m3 * emxArr[anchor] + m4 * emyArr[anchor] + m5 * emzArr[anchor] + sy;
+            const wmz = m6 * emxArr[anchor] + m7 * emyArr[anchor] + m8 * emzArr[anchor] + sz;
+            const invW = 1 / (Math.hypot(-wmx, -wmy, CAMERA - wmz) || 1);
+            const wvx = -wmx * invW, wvy = -wmy * invW, wvz = (CAMERA - wmz) * invW;
+            let hx1 = LIGHT[0] + wvx, hy1 = LIGHT[1] + wvy, hz1 = LIGHT[2] + wvz;
+            const inv1 = 1 / (Math.hypot(hx1, hy1, hz1) || 1);
+            hx1 *= inv1; hy1 *= inv1; hz1 *= inv1;
+            const ndh1 = Math.max(0, wox * hx1 + woy * hy1 + woz * hz1);
+            let hx2 = RIM_LIGHT[0] + wvx, hy2 = RIM_LIGHT[1] + wvy, hz2 = RIM_LIGHT[2] + wvz;
+            const inv2 = 1 / (Math.hypot(hx2, hy2, hz2) || 1);
+            hx2 *= inv2; hy2 *= inv2; hz2 *= inv2;
+            const ndh2 = Math.max(0, wox * hx2 + woy * hy2 + woz * hz2);
+            const ndv = Math.max(0, wox * wvx + woy * wvy + woz * wvz);
+            const f = 1 - ndv;
+            const fresnel = 0.05 + 0.95 * f * f * f;
+            const spec = Math.pow(ndh1, 28) * 0.42 + Math.pow(ndh2, 26) * 0.20 + fresnel * wallLit * 0.18;
+            if (spec > 0.12) {
+              specAlpha = clamp((spec - 0.10) * 0.46, 0, 0.28);
+              darkAlpha = 0;
+            }
+          }
 
           if (transparentTex) {
             const filter = `brightness(${(1 - darkAlpha).toFixed(3)})`;
@@ -3622,10 +4853,12 @@ export class Renderer {
               wall.filter = '';
               wall.group.style.filter = '';
             }
-            const shadeOp = darkAlpha < 0.005 ? '0' : darkAlpha.toFixed(3);
-            if (wall.shadeFill !== '#000') {
-              wall.shadeFill = '#000';
-              wall.shade.setAttribute('fill', '#000');
+            const nextFill = specAlpha > 0.005 ? '#fff' : '#000';
+            const nextAlpha = specAlpha > 0.005 ? specAlpha : darkAlpha;
+            const shadeOp = nextAlpha < 0.005 ? '0' : nextAlpha.toFixed(3);
+            if (wall.shadeFill !== nextFill) {
+              wall.shadeFill = nextFill;
+              wall.shade.setAttribute('fill', nextFill);
             }
             if (shadeOp !== wall.shadeOp) {
               wall.shadeOp = shadeOp;
@@ -4046,6 +5279,7 @@ export class Renderer {
       show(node.tex.group, false);
     }
     this.#hideTileTexRim(node.tex?.rim);
+    this.#hideTileChamfer(node);
     return 'hidden';
   }
 

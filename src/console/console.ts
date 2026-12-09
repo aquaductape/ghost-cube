@@ -13,23 +13,6 @@ import type { ThemeName } from '../renderer';
 import { approach, centred, indented, pathOf, plain, pointed, print, rasterise, roomFor, ruled, stamp } from './ascii';
 import type { Glyph, Hit, Line, Note, Pointer } from './ascii';
 
-declare global {
-  interface String {
-    multiply(count: number): string;
-  }
-}
-
-// Non-enumerable Cuber convenience so `'rdRD'.multiply(6)` works in DevTools.
-if (!('multiply' in String.prototype)) {
-  Object.defineProperty(String.prototype, 'multiply', {
-    value(this: string, count: number): string {
-      return this.repeat(Math.max(0, Math.floor(count)));
-    },
-    configurable: true,
-    writable: true,
-  });
-}
-
 // ───── Types & constants ─────
 
 export interface Facing {
@@ -538,29 +521,6 @@ function drawnFace(
       }),
     ];
   });
-}
-
-// ───── Welcome banner ─────
-
-// What to print once, when the page loads: the commands and the credit.
-export function welcome(): void {
-  print(['', ...indented([
-    plain('GHOST CUBE', 'font-weight:700;letter-spacing:0.14em;'),
-    plain('Solved by shape alone — scriptable here:', 'opacity:0.75;'),
-    plain(''),
-    plain("  cube.twist( 'rdRD'.multiply( 6 ))"),
-    plain('  cube.inspect()  cube.front.inspect()'),
-    plain('  cube.front.northEast.inspect()'),
-    plain('  cube.shuffle()  cube.shift()'),
-    plain('  cube.rewind()   cube.toggleLogo()'),
-    plain('  cube.color(...) cube.colors.inspect()'),
-    plain('  cube.celebrate()  cube.playOpening()'),
-    plain("  cube.setSize('2x2x3' | '3x3x2' | '4x4' | '5x5' | ...)  cube.share()"),
-    plain(''),
-    plain('────────────────────────────────────────', 'opacity:0.35;'),
-    plain('Inspired by Cuber · https://iamthecu.be/', 'opacity:0.8;'),
-    plain('by Stewart Smith and Mark Lundin', 'opacity:0.8;'),
-  ]), '']);
 }
 
 // ───── Public inspector objects (CubeletView & SliceView) ─────
