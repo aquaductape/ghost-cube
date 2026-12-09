@@ -19,6 +19,7 @@ import { CELEBRATE_ECHOES, CELEBRATE_SECONDS, celebrateAt } from './sequences/ce
 import { CubeletView, SliceView, inspectCube } from './console/console';
 import type { Facing, FacingFrame } from './console/console';
 import { randomStateScramble, solveGhostCube } from './puzzles/solver';
+import { prepareResetSolver, requestResetSolution } from './puzzles/reset-solver-client';
 import type { BreakController, BreakInit, BreakSimulation } from './physics/break-loader';
 import { getBreakPhysics, loadBreakPhysics } from './physics/break-loader';
 import { getGhost2x2x3, loadGhost2x2x3 } from './puzzles/ghost2x2x3-loader';
@@ -76,7 +77,7 @@ type Queued =
   | { kind: 'shift' }
   | { kind: 'shuffle' }
   | { kind: 'undo' }
-  | { kind: 'rewind'; resetView: boolean }
+  | { kind: 'rewind'; resetView: boolean; solution?: Twist[]; solving?: boolean }
   | { kind: 'back'; twist: Twist; pace: number }   // a turn of a reset, played as a shuffle's, in `pace` of its time
   | { kind: 'home' };                 // the end of a reset: the view and size back home
 
@@ -688,6 +689,7 @@ export class GhostCube extends EventTarget {
     this.#wasSolved = false;
     this.#dirty = true;
     this.#emit('change', { solved: false });
+    if (this.puzzle.is3x3) prepareResetSolver();
     return true;
   }
   get cubelets(): CubeletView[] {
@@ -1550,7 +1552,32 @@ export class GhostCube extends EventTarget {
     this.#changed('scramble');
   }
 
-  #startRewind(now: number, resetView: boolean): void {
+  #prepareRewind(item: Extract<Queued, { kind: 'rewind' }>): boolean {
+    if (item.solving) return false;
+    if (item.solution || !this.puzzle.is3x3 || this.puzzle.isSolved()) return true;
+    const all = [...this.#earlier, ...this.history];
+    if (all.length && all.filter(isLayerTurn).length <= REWIND_SOLVE_AFTER) return true;
+
+    // Keep this item at the head of the queue until its solution is ready.
+    // Reset, size changes, and interrupting rewinds can discard the item.
+    const pending = requestResetSolution(this.puzzle);
+    if (!pending) {
+      item.solution = solveGhostCube(this.puzzle);
+      return true;
+    }
+    item.solving = true;
+    void pending.then((solution) => {
+      if (this.#queue[0] !== item) return;
+      item.solution = solution;
+      item.solving = false;
+    }, () => {
+      // The worker client disables a failed worker. The next tick uses the local solver.
+      if (this.#queue[0] === item) item.solving = false;
+    });
+    return false;
+  }
+
+  #startRewind(now: number, resetView: boolean, solution?: Twist[]): void {
     this.#clearShuffle();
     const all = [...this.#earlier, ...this.history];
     this.history.length = 0;
@@ -1561,14 +1588,11 @@ export class GhostCube extends EventTarget {
       this.#changed('reset');
       return;
     }
-    const turnCount = all.filter(isLayerTurn).length;
     let moves: Twist[];
-    if (this.puzzle.is3x3 && (turnCount > REWIND_SOLVE_AFTER || !all.length)) {
-      // Past REWIND_SOLVE_AFTER turns on 3×3: compute a Ghost Cube super-cube
-      // solution instead of rewinding every move in history.
+    if (solution) {
       moves = [];
       if (!this.puzzle.aligned) moves.push(this.#shiftTwist());
-      moves.push(...solveGhostCube(this.puzzle));
+      moves.push(...solution);
       moves.push({ axis: 1, signs: this.puzzle.outerSigns(-1, -1), viewSign: 1, angle: -this.puzzle.ghost });
     } else {
       const relevant = resetView ? all.filter((tw) => tw.signs.some(Boolean)) : all;
@@ -1590,15 +1614,16 @@ export class GhostCube extends EventTarget {
 
   // Start playing the next thing in the queue.
   #next(now: number): void {
-    const item = this.#queue.shift();
-    if (!item) return;
+    const item = this.#queue[0];
+    if (!item || (item.kind === 'rewind' && !this.#prepareRewind(item))) return;
+    this.#queue.shift();
     let twist: Twist, fast = false, scramble = false, undo = false, pace = 1;
     switch (item.kind) {
       case 'shuffle':
         this.#startShuffle();
         return;
       case 'rewind':
-        this.#startRewind(now, item.resetView);
+        this.#startRewind(now, item.resetView, item.solution);
         return;
       case 'back':
         twist = item.twist;
@@ -1673,6 +1698,8 @@ export class GhostCube extends EventTarget {
   #finish(active: Active, record: Twist[] | null, source: MoveSource): void {
     const { signs, angle } = active;
     this.#commitTwist(active, record);
+    // Start the cold solver off-thread while the player is building a history.
+    if (record && this.puzzle.is3x3 && isLayerTurn(active)) prepareResetSolver();
     // Count deliberate manual layer turns (excluding pure whole-cube rotations
     // and layer-offset shifts) toward detecting a genuine hand scramble.
     if (source === 'player' && !this.flair && signs.some(Boolean) && Math.abs(angle) >= QUARTER - 0.1) {

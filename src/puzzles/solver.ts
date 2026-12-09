@@ -11,7 +11,11 @@
 
 import { QUARTER, mat3 } from '../math';
 import type { Mat3, Vec3 } from '../math';
-import type { Pair, Puzzle } from './puzzle';
+import type { Pair, Piece, Puzzle } from './puzzle';
+
+export interface SolverPuzzle {
+  readonly pieces: readonly Pick<Piece, 'type' | 'home' | 'pos' | 'rot'>[];
+}
 
 export interface SolverTwist {
   axis: number;
@@ -86,7 +90,7 @@ function centerOri(face: number, rot: Mat3): number {
   return 0;
 }
 
-function readPuzzle(puzzle: Puzzle): Cubie {
+function readPuzzle(puzzle: SolverPuzzle): Cubie {
   const cp = new Uint8Array(8), co = new Uint8Array(8);
   const ep = new Uint8Array(12), eo = new Uint8Array(12);
   const cent = new Uint8Array(6);
@@ -587,10 +591,14 @@ function centerFixTwists(table: CenterTable, code: number): SolverTwist[] {
   return out;
 }
 
+export function prepareSolverTables(): void {
+  getTables();
+}
+
 // Solve the current puzzle state (excluding ghost offset) into a short sequence
 // of mechanism-space twists that puts every piece home with identity rotation
 // (all corners, edges, and all 6 Ghost Cube center orientations).
-export function solveGhostCube(puzzle: Puzzle, timeBudgetMs = 40): SolverTwist[] {
+export function solveGhostCube(puzzle: SolverPuzzle, timeBudgetMs = 40): SolverTwist[] {
   return solveCubie(readPuzzle(puzzle), timeBudgetMs);
 }
 
