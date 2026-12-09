@@ -7,7 +7,8 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "typecheck": "tsc",
-    "test:safari": "node tests/safari-input.mjs"
+    "test:safari": "node tests/safari-input.mjs",
+    "build:rapier": "node wasm/rapier/build.mjs"
   },
   "devDependencies": {
     "@solidjs/diagnostics": "^2.0.5",
@@ -21,7 +22,6 @@
     "vite": "^8.4.1"
   },
   "dependencies": {
-    "@dimforge/rapier3d": "0.21.0",
     "@solidjs/web": "^2.0.5",
     "@use-gesture/vanilla": "^10.3.1",
     "solid-js": "^2.0.5"
