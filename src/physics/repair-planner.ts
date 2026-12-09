@@ -1,5 +1,6 @@
 import { add, clamp, distSq3, dot, ease, length, mat3, normalize, scale, sub } from '../math';
 import type { Vec3 } from '../math';
+import type { PrepareRepairContacts } from './repair-contacts';
 import { appendClearanceRecovery } from './repair-clearance';
 import { evalPieceRot, REPAIR_FPS } from './repair-plan';
 import type { RepairPiecePlan, RepairPlan, RepairPlanInput } from './repair-plan';
@@ -9,6 +10,16 @@ const REPAIR_DOCK_FRAMES = 5;       // smooth 83ms final seat-in glide from tigh
 const REPAIR_STILL_FRAMES = 24;     // let short pauses resolve before recovering a blocked assembly
 const REPAIR_CLEARANCE_MAX_SEC = 5.5;
 
+const AXIS_PROJECTION_STRIDE = 5;
+interface SatProjections {
+  vertsA: readonly Vec3[];
+  vertsB: readonly Vec3[];
+  // Each axis stores [x, y, z, maximum positive overlap, maximum negative overlap].
+  axes: number[];
+  complete: boolean;
+  separatingAxis: number;
+}
+
 // Exact 3D Separating Axis Theorem (faces + unique edge cross products) for two
 // convex polyhedra in Studio World Space, taking centered local vertices + world
 // centers so callers never allocate translated world-vertex arrays. Returns the
@@ -17,10 +28,17 @@ function satSeparation(
   vertsA: readonly Vec3[], normalsA: readonly Vec3[], edgesA: readonly Vec3[], centerA: Vec3,
   vertsB: readonly Vec3[], normalsB: readonly Vec3[], edgesB: readonly Vec3[], centerB: Vec3,
   margin: number,
+  projections?: SatProjections,
 ): Vec3 | null {
   const cdx = centerB[0] - centerA[0];
   const cdy = centerB[1] - centerA[1];
   const cdz = centerB[2] - centerA[2];
+  // Recheck the last separating axis before projecting either hull again.
+  if (projections && projections.separatingAxis >= 0) {
+    const { axes, separatingAxis: axis } = projections;
+    const offset = cdx * axes[axis] + cdy * axes[axis + 1] + cdz * axes[axis + 2];
+    if (axes[axis + 3] + offset + margin <= 0 || axes[axis + 4] - offset + margin <= 0) return null;
+  }
   const cLenSq = cdx * cdx + cdy * cdy + cdz * cdz;
   const nA = vertsA.length;
   const nB = vertsB.length;
@@ -52,7 +70,42 @@ function satSeparation(
   let bx = 0, by = 0, bz = 0;
   let hasBest = false;
 
+  const testProjection = (nx: number, ny: number, nz: number, extentPos: number, extentNeg: number): boolean => {
+    const dOff = cdx * nx + cdy * ny + cdz * nz;
+    const pushPos = extentPos + dOff + margin;
+    const pushNeg = extentNeg - dOff + margin;
+    if (pushPos <= 0 || pushNeg <= 0) return false;
+    const ov = pushPos <= pushNeg ? pushPos : pushNeg;
+    if (ov < minOv) {
+      minOv = ov;
+      const sign = pushPos <= pushNeg ? 1 : -1;
+      bx = nx * sign;
+      by = ny * sign;
+      bz = nz * sign;
+      hasBest = true;
+    }
+    return true;
+  };
+  // Projected intervals depend only on the two oriented shapes. Keep the
+  // tested prefix in the original axis order so the first MTV tie still wins.
+  let evaluated = 0;
+  if (projections) {
+    const { axes } = projections;
+    evaluated = axes.length / AXIS_PROJECTION_STRIDE;
+    for (let axis = 0; axis < axes.length; axis += AXIS_PROJECTION_STRIDE) {
+      if (!testProjection(axes[axis], axes[axis + 1], axes[axis + 2], axes[axis + 3], axes[axis + 4])) {
+        projections.separatingAxis = axis;
+        return null;
+      }
+    }
+    if (projections.complete) return hasBest ? [bx * minOv, by * minOv, bz * minOv] : null;
+  }
+
   const testUnitAxis = (nx: number, ny: number, nz: number): boolean => {
+    if (evaluated > 0) {
+      evaluated--;
+      return true;
+    }
     let minA = Infinity, maxA = -Infinity;
     for (let i = 0; i < nA; i++) {
       const v = vertsA[i];
@@ -67,20 +120,14 @@ function satSeparation(
       if (p < minB) minB = p;
       if (p > maxB) maxB = p;
     }
-    const dOff = cdx * nx + cdy * ny + cdz * nz;
-    const pushPos = maxB - minA + dOff + margin;
-    const pushNeg = maxA - minB - dOff + margin;
-    if (pushPos <= 0 || pushNeg <= 0) return false;
-    const ov = pushPos <= pushNeg ? pushPos : pushNeg;
-    if (ov < minOv) {
-      minOv = ov;
-      const sign = pushPos <= pushNeg ? 1 : -1;
-      bx = nx * sign;
-      by = ny * sign;
-      bz = nz * sign;
-      hasBest = true;
+    const extentPos = maxB - minA;
+    const extentNeg = maxA - minB;
+    const overlap = testProjection(nx, ny, nz, extentPos, extentNeg);
+    if (projections) {
+      if (!overlap) projections.separatingAxis = projections.axes.length;
+      projections.axes.push(nx, ny, nz, extentPos, extentNeg);
     }
-    return true;
+    return overlap;
   };
 
   for (let i = 0; i < normalsA.length; i++) {
@@ -104,6 +151,7 @@ function satSeparation(
       if (!testUnitAxis(ax * inv, ay * inv, az * inv)) return null;
     }
   }
+  if (projections) projections.complete = true;
   return hasBest ? [bx * minOv, by * minOv, bz * minOv] : null;
 }
 
@@ -111,7 +159,7 @@ function satSeparation(
 // then roll out the paths with collision resolution for the cubies in motion.
 export function planRepair({
   pieces: initialPieces, targetCentersS, targetRotsS, mechDirsS, layerAxesS, floorY, compact,
-}: RepairPlanInput): RepairPlan {
+}: RepairPlanInput, prepareContacts?: PrepareRepairContacts): RepairPlan {
   const pieces = initialPieces.map((piece, i) => ({
     ...piece,
     repairOrder: i,
@@ -554,10 +602,13 @@ export function planRepair({
   const curWNorms: Vec3[][] = new Array(n);
   const curWEdges: Vec3[][] = new Array(n);
   const curMinLocY = new Float64Array(n);
+  const hullRotation = new Float64Array(n).fill(NaN);
 
   const refreshHull = (i: number) => {
     const p = pieces[i];
     const u = rotU[i];
+    if (u === hullRotation[i]) return;
+    hullRotation[i] = u;
     if (u <= 0) {
       curLocV[i] = sLocalVerts[i];
       curWNorms[i] = sNormals[i];
@@ -774,6 +825,19 @@ export function planRepair({
     return d;
   };
 
+  // Contacts repeatedly compare the same oriented hulls while the solver
+  // slides their centers. A changed rotation gives the hull a new vertex array.
+  const projectionPairs = n > 26 ? new Array<SatProjections | undefined>(n * n) : null;
+  const contactProjections = (pair: number, a: Vec3[], b: Vec3[]): SatProjections | undefined => {
+    if (!projectionPairs) return;
+    const cached = projectionPairs[pair];
+    if (cached?.vertsA === a && cached.vertsB === b) return cached;
+    const result = { vertsA: a, vertsB: b, axes: [], complete: false, separatingAxis: -1 };
+    projectionPairs[pair] = result;
+    return result;
+  };
+
+  const sweepContacts = prepareContacts?.(pieces.map((piece) => piece.radius), forwardOrder, dockCentersS);
   const layerWaveStart = [1, -1, -1];
   let totalFrames = 1;
   let stillFrames = 0;
@@ -1099,6 +1163,11 @@ export function planRepair({
     //    neither rubble nor climbers can ever be pinned between a seated piece
     //    and the floor; sleeping rubble stays 100% frozen!).
     const resolveSatPasses = (maxPasses: number) => {
+      if (sweepContacts) {
+        sweepContacts(maxPasses, repairFloorY, curLocV, curWNorms, curWEdges, curMinLocY, state, inPlace, woke, pos, vel, prereqs);
+        return;
+      }
+
       let dirty = new Uint8Array(n).fill(1);
       for (let pass = 0; pass < maxPasses; pass++) {
         let anyHit = false;
@@ -1137,7 +1206,7 @@ export function planRepair({
             const mtv = satSeparation(
               curLocV[a], curWNorms[a], curWEdges[a], pos[a],
               curLocV[b], curWNorms[b], curWEdges[b], pos[b],
-              margin,
+              margin, contactProjections(ra * n + rb, curLocV[a], curLocV[b]),
             );
             if (!mtv) continue;
             anyHit = true;

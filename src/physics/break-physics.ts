@@ -40,6 +40,7 @@ const PLATFORM_RIM_T = 0.14;
 const PLATFORM_UP_CUTOFF = 0.08;   // cos(~85°): inverted/vertical platform releases all pieces
 
 const REPAIR_COMPACT_MS = 380;      // quick settle when 0 pieces fell off the platform
+const REPAIR_COMPACT_STAGGER_MS = 150;
 const SHADOW_MORPH_BREAK_SEC = 0.45;
 
 // Rapier 16-bit collision group bitmasks: (membership << 16) | filter.
@@ -281,7 +282,7 @@ export class BreakSimulation {
     const toBreakStudio = mat3.mul(viewToStudio, toBreakView);
     const strainSign = Math.sign(init.strainAngle) || 1;
 
-    // 1. Create exact convex-hull dynamic rigid bodies for all 26 cubies in Studio Space.
+    // 1. Create exact convex-hull dynamic rigid bodies for all cubies in Studio Space.
     const pieces: PieceBody[] = [];
     const allVertsStudio: Vec3[] = [];
     let minStudioY = Infinity;
@@ -289,8 +290,10 @@ export class BreakSimulation {
     init.puzzle.pieces.forEach((piece, p) => {
       const layerRot = mat3.rotation(AXES[1], init.puzzle.baseAngle(1, piece.pos[1]));
       const layerToStudio = mat3.mul(toBreakStudio, layerRot);
-      let rotS = mat3.mul(layerToStudio, piece.rot);
-      let shiftS = init.explode ? mat3.apply(layerToStudio, scale(piece.pos, init.explode)) : ([0, 0, 0] as Vec3);
+      const rotS = mat3.mul(layerToStudio, piece.rot);
+      const shiftS: Vec3 = init.explode
+        ? mat3.apply(layerToStudio, init.puzzle.spreadOffset(piece.pos, init.explode))
+        : [0, 0, 0];
 
       const middle = init.middles[p];
       const w = init.strainWeights[p] ?? 0;
@@ -838,7 +841,9 @@ export class BreakSimulation {
       const layerView = mat3.mul(toView, layerRot);
       const layerStudio = mat3.mul(studioFromCam, layerView);
       const targetWorld = mat3.mul(layerView, piece.rot);
-      const baseShift = this.#explode ? mat3.apply(layerView, scale(piece.pos, this.#explode)) : ([0, 0, 0] as Vec3);
+      const baseShift: Vec3 = this.#explode
+        ? mat3.apply(layerView, this.#puzzle.spreadOffset(piece.pos, this.#explode))
+        : [0, 0, 0];
       const targetCenterView = add(mat3.apply(targetWorld, p.middle), baseShift);
       const mechDirView = mat3.apply(layerView, piece.pos);
       targetWorldsView[i] = targetWorld;
@@ -907,10 +912,12 @@ export class BreakSimulation {
     if (this.#repairCompact) {
       const done = elapsed >= REPAIR_COMPACT_MS;
       const uAll = clamp(elapsed / REPAIR_COMPACT_MS, 0, 1);
+      // Fit every cubie into the fixed stagger window, including the last one.
+      const stagger = Math.min(6, REPAIR_COMPACT_STAGGER_MS / Math.max(1, n - 1));
       this.#shadowMorph = done ? 0 : this.#repairMorphStart * (1 - ease.smooth(uAll));
       const staged: Staged[] = this.#pieces.map((p, i) => {
-        const delay = p.repairOrder * 6;
-        const u = done ? 1 : ease.smooth(clamp((elapsed - delay) / (REPAIR_COMPACT_MS - 150), 0, 1));
+        const delay = p.repairOrder * stagger;
+        const u = done ? 1 : ease.smooth(clamp((elapsed - delay) / (REPAIR_COMPACT_MS - REPAIR_COMPACT_STAGGER_MS), 0, 1));
         const pos = add(p.repairStartPosS, scale(sub(targetCentersS[i], p.repairStartPosS), u));
         return this.#stageRepairPiece(p, camFromStudio, pos, evalPieceRot(p, u));
       });

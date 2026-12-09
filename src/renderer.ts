@@ -4093,13 +4093,7 @@ export class Renderer {
     const layer = layerView[piece.pos[axis] + radii[axis]];
     const spread = part ? part.spread : explode;
     let world = mat3.mul(layer, piece.rot);
-    let shift = spread
-      ? mat3.apply(layer, [
-          radii[0] ? (piece.pos[0] * spread) / radii[0] : 0,
-          radii[1] ? (piece.pos[1] * spread) / radii[1] : 0,
-          radii[2] ? (piece.pos[2] * spread) / radii[2] : 0,
-        ])
-      : NONE;
+    let shift = spread ? mat3.apply(layer, this.#puzzle.spreadOffset(piece.pos, spread)) : NONE;
     if (part?.tumble) {
       // Turned about its own middle: turn it about the puzzle's, then carry
       // it back to where its middle was.

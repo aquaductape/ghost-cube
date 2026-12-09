@@ -19,7 +19,7 @@ import { CELEBRATE_ECHOES, CELEBRATE_SECONDS, celebrateAt } from './sequences/ce
 import { CubeletView, SliceView, inspectCube } from './console/console';
 import type { Facing, FacingFrame } from './console/console';
 import { randomStateScramble, solveGhostCube } from './puzzles/solver';
-import type { BreakController, BreakSimulation } from './physics/break-loader';
+import type { BreakController, BreakInit, BreakSimulation } from './physics/break-loader';
 import { getBreakPhysics, loadBreakPhysics } from './physics/break-loader';
 import { getGhost2x2x3, loadGhost2x2x3 } from './puzzles/ghost2x2x3-loader';
 import { getGhost4x4, loadGhost4x4 } from './puzzles/ghost4x4-loader';
@@ -186,6 +186,7 @@ interface Strain {
   releaseAngle: number;
 }
 
+const MAX_PHYSICS_CUBE_SIZE = 7;
 const STRAIN_MAX = 5.5 * DEG;
 const STRAIN_SHIFT = 0.055;
 const BREAK_MIN_RAW = 0.24;        // rad along blocked axis (~50-75px) before breaking stress starts
@@ -1262,17 +1263,23 @@ export class GhostCube extends EventTarget {
     this.moveDrag(drag);
   }
 
+  get #usesBreakPhysics(): boolean {
+    const { isCuboid, size } = this.puzzle;
+    return !isCuboid && size >= 2 && size <= MAX_PHYSICS_CUBE_SIZE;
+  }
+
   #triggerBreak(): void {
     const strain = this.#strain;
     if (!strain || this.#broken) return;
-    const isCustomSize = !this.puzzle.is3x3;
-    const bareMod = !isCustomSize
-      ? null
-      : this.puzzle.isCuboid
-        ? getGhost2x2x3()
-        : (this.puzzle.size % 2 === 0 ? getGhost4x4() : getGhost5x5());
-    const mod3 = isCustomSize ? null : getBreakPhysics();
-    if (isCustomSize ? !bareMod : !mod3) return;
+    let createSimulation: ((init: BreakInit) => BreakController) | undefined;
+    if (this.#usesBreakPhysics) {
+      createSimulation = getBreakPhysics()?.createBreakSimulation;
+    } else {
+      const { isCuboid, size } = this.puzzle;
+      const bare = isCuboid ? getGhost2x2x3() : size % 2 === 0 ? getGhost4x4() : getGhost5x5();
+      createSimulation = bare?.createBareMinimumBreak;
+    }
+    if (!createSimulation) return;
     const snapView = Math.abs(strain.angle) > 1e-5
       ? this.#turned(this.view, strain.axis, strain.angle * 0.18)
       : this.view;
@@ -1296,9 +1303,7 @@ export class GhostCube extends EventTarget {
       middles: this.renderer.middles,
       corners: this.renderer.corners,
     };
-    this.#broken = isCustomSize
-      ? bareMod!.createBareMinimumBreak(init)
-      : mod3!.createBreakSimulation(init);
+    this.#broken = createSimulation(init);
     this.#emit('strain', { active: false });
     this.#emit('broken');
     this.#dirty = true;
@@ -1881,24 +1886,28 @@ export class GhostCube extends EventTarget {
       } else if (load < BREAK_MIN_RAW * 0.8) {
         strain.stress = Math.max(0, strain.stress - dt * BREAK_DECAY_RATE);
       }
-      if (strain.stress >= 0.15 && !strain.preloadRequested) {
+      const usesBreakPhysics = this.#usesBreakPhysics;
+      if (usesBreakPhysics && strain.stress >= 0.15 && !strain.preloadRequested) {
         strain.preloadRequested = true;
-        if (this.puzzle.is3x3) void loadBreakPhysics();
+        // Retry on break if preloading fails.
+        void loadBreakPhysics().catch(() => {});
       }
       if (strain.stress >= 1) {
-        if (!this.puzzle.is3x3) {
-          this.#triggerBreak();
-          return;
-        }
-        if (getBreakPhysics()) {
+        if (!usesBreakPhysics || getBreakPhysics()) {
           this.#triggerBreak();
           return;
         }
         if (!this.#breakLoading) {
           this.#breakLoading = true;
+          const pendingStrain = strain;
           void loadBreakPhysics().then(() => {
             this.#breakLoading = false;
-            if (this.#strain?.dragging && this.#strain.stress >= 1) this.#triggerBreak();
+            if (this.#strain === pendingStrain && pendingStrain.dragging && pendingStrain.stress >= 1) this.#triggerBreak();
+          }, (error: unknown) => {
+            this.#breakLoading = false;
+            if (this.#strain !== pendingStrain) return;
+            this.endDrag();
+            console.warn('Could not load cube break physics.', error);
           });
         }
       }
