@@ -84,7 +84,7 @@ const NumInput: VoidComponent<NumInputProps> = (props) => {
       type="number"
       min={props.min}
       max={props.max}
-      step={props.step ?? 1}
+      step="any"
       value={fmt(props.value)}
       aria-label={props.ariaLabel}
       class="pe-num w-[54px] h-[26px] px-[6px] border border-line rounded-[7px] bg-raised text-ink font-mono text-[0.78rem] leading-none text-right tabular-nums focus:outline-2 focus:outline-accent focus:-outline-offset-1"
@@ -1165,14 +1165,22 @@ export const PatternEditor: VoidComponent<PatternEditorProps> = (props) => {
                 <Show when={layer().kind === 'radial'}>
                   <button
                     type="button"
-                    title="Toggle radial circle / ellipse"
+                    title="Cycle radial shape / explicit 50% 50% size"
                     class={CHIP_CLS}
                     onClick={() => mutate((d) => {
                       const l = d.layers[safeLayerIdx()];
-                      l.shape = l.shape === 'circle' ? 'ellipse' : 'circle';
+                      if (l.radialSize) {
+                        l.radialSize = undefined;
+                        l.shape = 'circle';
+                      } else if (l.shape === 'circle') {
+                        l.shape = 'ellipse';
+                      } else {
+                        l.shape = 'ellipse';
+                        l.radialSize = '50% 50%';
+                      }
                     })}
                   >
-                    {layer().shape === 'circle' ? 'Circle' : 'Ellipse'}
+                    {layer().radialSize ?? (layer().shape === 'circle' ? 'Circle' : 'Ellipse')}
                   </button>
                 </Show>
 

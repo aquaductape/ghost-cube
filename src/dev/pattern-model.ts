@@ -24,6 +24,7 @@ export interface PatternLayer {
   visible: boolean;
   angle: number;
   shape: 'circle' | 'ellipse';
+  radialSize?: string;     // optional explicit radial size (e.g. '50% 50%')
   originX: number;
   originY: number;
   originUnit: '%' | 'px';
@@ -80,6 +81,9 @@ export function layerGradientCss(layer: PatternLayer): string {
   if (layer.kind === 'radial') {
     const atDefault = layer.originUnit === '%' && Math.abs(layer.originX - 50) < 1e-3 && Math.abs(layer.originY - 50) < 1e-3;
     const atPart = atDefault ? '' : ` at ${fmt(layer.originX)}${layer.originUnit} ${fmt(layer.originY)}${layer.originUnit}`;
+    if (layer.radialSize) {
+      return `${fn}(${layer.radialSize}${atPart}, ${stops})`;
+    }
     const head = layer.shape === 'ellipse' && !atPart ? '' : `${layer.shape}${atPart}, `;
     return `${fn}(${head}${stops})`;
   }
@@ -225,6 +229,30 @@ const s = (color: string, pos: number, unit: StopUnit = '%'): PatternStop => ({
   unit,
 });
 
+const concentricRingsStops = (): PatternStop[] => [
+  s('#f7d2a1', 0),
+  s('#f7d2a1', 5.4),
+  s('#05057e', 5.6),
+  s('#05057e', 15.4),
+  s('#f7d2a1', 15.6),
+  s('#f7d2a1', 25.4),
+  s('#05057e', 25.6),
+  s('#05057e', 35.4),
+  s('#f7d2a1', 35.6),
+  s('#f7d2a1', 45.4),
+  s('#05057e', 45.6),
+  s('#05057e', 55.4),
+  s('#f7d2a1', 55.6),
+  s('#f7d2a1', 65.4),
+  s('#05057e', 65.6),
+  s('#05057e', 75.4),
+  s('#f7d2a1', 75.6),
+  s('#f7d2a1', 85.4),
+  s('#05057e', 85.6),
+  s('#05057e', 95.4),
+  s('transparent', 95.6),
+];
+
 export const PATTERN_PRESETS: readonly PatternPreset[] = [
   {
     name: 'Diamond Grid',
@@ -331,6 +359,53 @@ export const PATTERN_PRESETS: readonly PatternPreset[] = [
           originX: 50,
           originY: 100,
           stops: [s('#162238', 28), s('#4cc9f0', 28), s('#4cc9f0', 38), s('transparent', 38)],
+        }),
+      ],
+    },
+  },
+  {
+    name: 'Concentric Rings',
+    group: 'css-pattern',
+    model: {
+      baseColor: '#f7d2a1',
+      baseTransparent: false,
+      tileW: 150,
+      tileH: 150,
+      squareLock: true,
+      layers: [
+        makeLayer({
+          kind: 'radial',
+          shape: 'ellipse',
+          radialSize: '50% 50%',
+          originX: 100,
+          originY: 0,
+          stops: concentricRingsStops(),
+        }),
+        makeLayer({
+          kind: 'radial',
+          shape: 'ellipse',
+          radialSize: '50% 50%',
+          originX: 0,
+          originY: 100,
+          stops: concentricRingsStops(),
+        }),
+        makeLayer({
+          kind: 'radial',
+          shape: 'ellipse',
+          radialSize: '50% 50%',
+          originX: 50,
+          originY: 50,
+          stops: concentricRingsStops(),
+        }),
+        makeLayer({
+          kind: 'radial',
+          shape: 'ellipse',
+          radialSize: '50% 50%',
+          originX: 50,
+          originY: 50,
+          offsetX: 0.5,
+          offsetY: 0.5,
+          stops: concentricRingsStops(),
         }),
       ],
     },

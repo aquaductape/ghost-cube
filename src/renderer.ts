@@ -1618,54 +1618,117 @@ export class Renderer {
     return { imported, animPatterns, artNode, canBleed };
   }
 
+  // Target raster density for baked pure-vector patterns/SVGs (6 px per SVG unit:
+  // 1440×1440 across the 240×240 face, 2016×2016 across the [-48, 288] bleed box)
+  // so zoomed-in Retina views stay crisp without <pattern> tile downsampling.
+  static readonly #BAKE_SCALE = 6;
+  static readonly #BAKE_BLEED = 48;
+  static readonly #MAX_BAKE_DIM = 2048;
+
+  #loadSvgBlobImage(svgMarkup: string): Promise<HTMLImageElement | null> {
+    return new Promise((resolve) => {
+      const svgBlobUrl = URL.createObjectURL(new Blob([svgMarkup], { type: 'image/svg+xml;charset=utf-8' }));
+      const img = new Image();
+      img.onload = () => {
+        URL.revokeObjectURL(svgBlobUrl);
+        resolve(img);
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(svgBlobUrl);
+        resolve(null);
+      };
+      img.src = svgBlobUrl;
+    });
+  }
+
+  #commitBakedArtImage(
+    slot: CssTexSlot,
+    bakeId: number,
+    canvas: HTMLCanvasElement,
+    origin: number,
+    span: number,
+    canBleed: boolean,
+    preserveArtOpacity: boolean,
+  ): void {
+    canvas.toBlob((blob) => {
+      if (!blob || bakeId !== slot.bakeId || !this.#isSlotActive(slot)) return;
+      const pngUrl = URL.createObjectURL(blob);
+      // Pre-decode the PNG into browser memory cache before swapping the live
+      // art node so there is zero blank flash on swap.
+      const pre = new Image();
+      pre.onload = () => {
+        if (bakeId !== slot.bakeId || !this.#isSlotActive(slot)) {
+          URL.revokeObjectURL(pngUrl);
+          return;
+        }
+        for (const old of slot.bakedUrls) URL.revokeObjectURL(old);
+        slot.bakedUrls = [pngUrl];
+        const bakedImg = el('image', {
+          href: pngUrl,
+          x: origin,
+          y: origin,
+          width: span,
+          height: span,
+          preserveAspectRatio: 'none',
+        });
+        const art = slot.artNode ?? el('g', { id: slot.artId });
+        art.removeAttribute('style');
+        if (!preserveArtOpacity) art.removeAttribute('opacity');
+        art.replaceChildren(bakedImg);
+        for (const node of slot.nodes) {
+          if (node !== art) node.remove();
+        }
+        if (!art.parentNode) this.#gradients.append(art);
+        slot.nodes = [art];
+        slot.artNode = art;
+        slot.animPatterns = [];
+        slot.canBleed = canBleed;
+        this.#cssRevision++;
+        this.#drawn.fill(null);
+        this.onPatternUpdate?.(false);
+      };
+      pre.onerror = () => { URL.revokeObjectURL(pngUrl); };
+      pre.src = pngUrl;
+    }, 'image/png');
+  }
+
   // Bake heavy pure-vector SVG artwork (e.g. smooth conic gradients with hundreds
-  // of wedges) once to a 2x Retina 512×512 PNG texture so all 54 tiles share
+  // of wedges) once to a Hi-DPI 6x (1440×1440) PNG texture so all tiles share
   // a single GPU-accelerated <image> instead of cloning thousands of shadow DOM nodes.
   #bakeHeavySvg(slot: CssTexSlot, fullSvg: string, bakeId: number): void {
     if (typeof URL === 'undefined' || typeof Blob === 'undefined' || typeof document === 'undefined') return;
-    const svgBlobUrl = URL.createObjectURL(new Blob([fullSvg], { type: 'image/svg+xml;charset=utf-8' }));
-    const img = new Image();
-    img.onload = () => {
-      URL.revokeObjectURL(svgBlobUrl);
-      if (bakeId !== slot.bakeId || !this.#isSlotActive(slot)) return;
-      const dim = 512;
+    const dim = Math.min(Renderer.#MAX_BAKE_DIM, STICKER_TEX_SIZE * Renderer.#BAKE_SCALE);
+    // Explicitly stamp root SVG pixel dimensions so Safari/WebKit rasterizes at
+    // full `dim × dim` instead of the logical `240 × 240` user-unit size.
+    const doc = new DOMParser().parseFromString(fullSvg, 'image/svg+xml');
+    const root = doc.documentElement;
+    let sizedSvg = fullSvg;
+    if (!root.querySelector('parsererror') && root.localName === 'svg') {
+      if (!root.getAttribute('viewBox')) {
+        root.setAttribute('viewBox', `0 0 ${STICKER_TEX_SIZE} ${STICKER_TEX_SIZE}`);
+      }
+      root.setAttribute('width', String(dim));
+      root.setAttribute('height', String(dim));
+      sizedSvg = new XMLSerializer().serializeToString(root);
+    }
+    void this.#loadSvgBlobImage(sizedSvg).then((img) => {
+      if (!img || bakeId !== slot.bakeId || !this.#isSlotActive(slot)) return;
       const canvas = document.createElement('canvas');
       canvas.width = dim;
       canvas.height = dim;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
       ctx.drawImage(img, 0, 0, dim, dim);
-      canvas.toBlob((blob) => {
-        if (!blob || bakeId !== slot.bakeId || !this.#isSlotActive(slot)) return;
-        const pngUrl = URL.createObjectURL(blob);
-        for (const old of slot.bakedUrls) URL.revokeObjectURL(old);
-        slot.bakedUrls = [pngUrl];
-        for (const node of slot.nodes) node.remove();
-        const art = el('g', { id: slot.artId });
-        art.append(el('image', {
-          href: pngUrl,
-          width: STICKER_TEX_SIZE,
-          height: STICKER_TEX_SIZE,
-          preserveAspectRatio: 'none',
-        }));
-        this.#gradients.append(art);
-        slot.nodes = [art];
-        slot.animPatterns = [];
-        slot.canBleed = false;
-        this.#cssRevision++;
-        this.#drawn.fill(null);
-        this.onPatternUpdate?.(false);
-      }, 'image/png');
-    };
-    img.onerror = () => { URL.revokeObjectURL(svgBlobUrl); };
-    img.src = svgBlobUrl;
+      this.#commitBakedArtImage(slot, bakeId, canvas, 0, STICKER_TEX_SIZE, false, false);
+    });
   }
 
-  // Raster-bake complex pure-vector repeating <pattern> tiles (e.g. multi-layer
-  // multi-stop radial gradients or dense conic tiles) once to a Hi-DPI 4x PNG
-  // <image> inside each <pattern>. Preserves infinite 2D tiling (`canBleed = true`,
-  // exact 1:1 true folds) while turning hundreds of gradient evaluations per frame
-  // into a single GPU-cached texture fetch.
+  // Raster-bake complex pure-vector repeating <pattern> artwork (e.g. multi-layer
+  // multi-stop radial gradients or dense conic tiles) at 6x density directly into
+  // a single composite PNG <image> covering the full bleed box (`[-48, 288]`).
+  // Compositing tiles on <canvas> eliminates live SVG <pattern> indirection so
+  // Safari/WebKit never downsamples tiles to pattern-local coordinates while
+  // preserving exact 1:1 `canBleed` folds and single-texture GPU speed.
   #bakeComplexPatterns(slot: CssTexSlot, fullSvg: string, bakeId: number): void {
     if (typeof URL === 'undefined' || typeof Blob === 'undefined' || typeof document === 'undefined') return;
     const doc = new DOMParser().parseFromString(fullSvg, 'image/svg+xml');
@@ -1677,14 +1740,63 @@ export class Renderer {
 
     const serializer = new XMLSerializer();
     const sharedDefsParts: string[] = [];
-    const sourcePatterns: Element[] = [];
+    const sourcePatterns = new Map<string, Element>();
     for (const child of [...defsEl.children]) {
-      if (child.localName === 'pattern') sourcePatterns.push(child);
-      else sharedDefsParts.push(serializer.serializeToString(child));
+      if (child.localName === 'pattern') {
+        const id = child.getAttribute('id');
+        if (id && !child.querySelector('image, foreignObject')) {
+          sourcePatterns.set(id, child);
+        } else {
+          sharedDefsParts.push(serializer.serializeToString(child));
+        }
+      } else {
+        sharedDefsParts.push(serializer.serializeToString(child));
+      }
     }
-    if (!sourcePatterns.length) return;
+    if (!sourcePatterns.size) return;
     const sharedDefsXml = sharedDefsParts.join('\n');
 
+    const artEl = [...root.children].find((c) => c.localName !== 'defs');
+    const canComposite = Boolean(
+      artEl
+      && artEl.children.length > 0
+      && !artEl.getAttribute('transform')
+      && !artEl.getAttribute('clip-path')
+      && !artEl.getAttribute('mask')
+      && !artEl.getAttribute('filter')
+      && [...sourcePatterns.values()].every((pat) => {
+        const units = pat.getAttribute('patternUnits');
+        const w = parseFloat(pat.getAttribute('width') ?? '0');
+        const h = parseFloat(pat.getAttribute('height') ?? '0');
+        return (!units || units === 'userSpaceOnUse')
+          && !pat.getAttribute('patternTransform')
+          && !pat.getAttribute('viewBox')
+          && w > 0 && h > 0;
+      })
+      && [...artEl.children].every((ch) => {
+        const fill = (ch.getAttribute('fill') ?? '').trim();
+        const m = /^url\(#([^)]+)\)$/.exec(fill);
+        if (ch.localName === 'rect' && m && sourcePatterns.has(m[1])) {
+          return !ch.getAttribute('transform')
+            && !ch.getAttribute('clip-path')
+            && !ch.getAttribute('mask')
+            && !ch.getAttribute('filter');
+        }
+        const xml = serializer.serializeToString(ch);
+        for (const patId of sourcePatterns.keys()) {
+          if (xml.includes(`#${patId}`)) return false;
+        }
+        return true;
+      }),
+    );
+
+    if (canComposite && artEl) {
+      void this.#bakeCompositePatternArt(slot, artEl, sourcePatterns, sharedDefsXml, serializer, bakeId);
+      return;
+    }
+
+    // Fallback for raw <svg> with nested <pattern> references: bake each <pattern>
+    // tile at 6x and scale back via patternTransform so browsers allocate a Hi-DPI tile.
     const liveById = new Map<string, Element>();
     for (const node of slot.nodes) {
       if (node.localName === 'pattern') {
@@ -1693,17 +1805,17 @@ export class Renderer {
       }
     }
 
-    for (const pat of sourcePatterns) {
-      const id = pat.getAttribute('id');
-      if (!id || pat.querySelector('image, foreignObject')) continue;
+    for (const [id, pat] of sourcePatterns) {
       const livePat = liveById.get(id);
       if (!livePat) continue;
+      const px = parseFloat(pat.getAttribute('x') ?? '0') || 0;
+      const py = parseFloat(pat.getAttribute('y') ?? '0') || 0;
       const w = parseFloat(pat.getAttribute('width') ?? '0');
       const h = parseFloat(pat.getAttribute('height') ?? '0');
       if (!(w > 0 && h > 0)) continue;
 
       const maxDim = Math.max(w, h, 1);
-      const targetMax = clamp(Math.round(maxDim * 4), 256, 768);
+      const targetMax = clamp(Math.round(maxDim * Renderer.#BAKE_SCALE), 512, 1536);
       const cw = Math.max(1, Math.round((w / maxDim) * targetMax));
       const ch = Math.max(1, Math.round((h / maxDim) * targetMax));
       const innerXml = [...pat.children].map((chNode) => serializer.serializeToString(chNode)).join('\n');
@@ -1714,11 +1826,8 @@ export class Renderer {
         '</svg>',
       ].join('\n');
 
-      const svgBlobUrl = URL.createObjectURL(new Blob([tileSvg], { type: 'image/svg+xml;charset=utf-8' }));
-      const img = new Image();
-      img.onload = () => {
-        URL.revokeObjectURL(svgBlobUrl);
-        if (bakeId !== slot.bakeId || !this.#isSlotActive(slot)) return;
+      void this.#loadSvgBlobImage(tileSvg).then((img) => {
+        if (!img || bakeId !== slot.bakeId || !this.#isSlotActive(slot)) return;
         const canvas = document.createElement('canvas');
         canvas.width = cw;
         canvas.height = ch;
@@ -1728,8 +1837,6 @@ export class Renderer {
         canvas.toBlob((blob) => {
           if (!blob || bakeId !== slot.bakeId || !this.#isSlotActive(slot)) return;
           const pngUrl = URL.createObjectURL(blob);
-          // Pre-decode the PNG into browser memory cache before swapping the live
-          // <pattern> children so there is zero blank flash on swap.
           const pre = new Image();
           pre.onload = () => {
             if (bakeId !== slot.bakeId || !this.#isSlotActive(slot)) {
@@ -1737,10 +1844,17 @@ export class Renderer {
               return;
             }
             slot.bakedUrls.push(pngUrl);
+            const origTransform = pat.getAttribute('patternTransform');
+            const scaleTransform = `translate(${px} ${py}) scale(${w / cw} ${h / ch})`;
+            livePat.setAttribute('x', '0');
+            livePat.setAttribute('y', '0');
+            livePat.setAttribute('width', String(cw));
+            livePat.setAttribute('height', String(ch));
+            livePat.setAttribute('patternTransform', origTransform ? `${origTransform} ${scaleTransform}` : scaleTransform);
             livePat.replaceChildren(el('image', {
               href: pngUrl,
-              width: w,
-              height: h,
+              width: cw,
+              height: ch,
               preserveAspectRatio: 'none',
             }));
             this.#cssRevision++;
@@ -1750,10 +1864,181 @@ export class Renderer {
           pre.onerror = () => { URL.revokeObjectURL(pngUrl); };
           pre.src = pngUrl;
         }, 'image/png');
-      };
-      img.onerror = () => { URL.revokeObjectURL(svgBlobUrl); };
-      img.src = svgBlobUrl;
+      });
     }
+  }
+
+  async #bakeCompositePatternArt(
+    slot: CssTexSlot,
+    artEl: Element,
+    sourcePatterns: Map<string, Element>,
+    sharedDefsXml: string,
+    serializer: XMLSerializer,
+    bakeId: number,
+  ): Promise<void> {
+    const canBleed = slot.canBleed;
+    const bleed = canBleed ? Renderer.#BAKE_BLEED : 0;
+    const origin = -bleed;
+    const span = STICKER_TEX_SIZE + bleed * 2;
+    const scale = Renderer.#BAKE_SCALE;
+    const dim = span * scale;
+
+    // 1. Rasterize each unique <pattern> tile from pure vectors (zero <pattern>
+    //    wrapper) at exact `scale` px/unit so every browser renders full detail.
+    interface BakedTile {
+      canvas: HTMLCanvasElement;
+      px: number;
+      py: number;
+      w: number;
+      h: number;
+      cw: number;
+      ch: number;
+    }
+    const bakedTiles = new Map<string, BakedTile>();
+    const tileTasks: Promise<void>[] = [];
+    for (const [id, pat] of sourcePatterns) {
+      const px = parseFloat(pat.getAttribute('x') ?? '0') || 0;
+      const py = parseFloat(pat.getAttribute('y') ?? '0') || 0;
+      const w = parseFloat(pat.getAttribute('width') ?? '0');
+      const h = parseFloat(pat.getAttribute('height') ?? '0');
+      const rawW = w * scale;
+      const rawH = h * scale;
+      const down = Math.max(1, rawW / Renderer.#MAX_BAKE_DIM, rawH / Renderer.#MAX_BAKE_DIM);
+      const cw = Math.max(1, Math.round(rawW / down));
+      const ch = Math.max(1, Math.round(rawH / down));
+      const innerXml = [...pat.children].map((chNode) => serializer.serializeToString(chNode)).join('\n');
+      const tileSvg = [
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${cw}" height="${ch}" viewBox="0 0 ${w} ${h}">`,
+        sharedDefsXml ? `<defs>${sharedDefsXml}</defs>` : '',
+        innerXml,
+        '</svg>',
+      ].join('\n');
+      tileTasks.push(this.#loadSvgBlobImage(tileSvg).then((img) => {
+        if (!img) return;
+        const tileCanvas = document.createElement('canvas');
+        tileCanvas.width = cw;
+        tileCanvas.height = ch;
+        const tctx = tileCanvas.getContext('2d');
+        if (!tctx) return;
+        tctx.drawImage(img, 0, 0, cw, ch);
+        bakedTiles.set(id, { canvas: tileCanvas, px, py, w, h, cw, ch });
+      }));
+    }
+    await Promise.all(tileTasks);
+    if (bakeId !== slot.bakeId || !this.#isSlotActive(slot)) return;
+    if (bakedTiles.size !== sourcePatterns.size) return;
+
+    // 2. Composite every layer of `artEl` in painter order onto one `dim × dim` canvas.
+    const canvas = document.createElement('canvas');
+    canvas.width = dim;
+    canvas.height = dim;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const blendFromStyle = (style: string | null): GlobalCompositeOperation => {
+      if (!style) return 'source-over';
+      const m = /mix-blend-mode\s*:\s*([a-z-]+)/i.exec(style);
+      const mode = m?.[1]?.toLowerCase();
+      if (!mode || mode === 'normal') return 'source-over';
+      return mode as GlobalCompositeOperation;
+    };
+
+    const rectBounds = (rect: Element): [number, number, number, number] => {
+      const rx = parseFloat(rect.getAttribute('x') ?? '0') || 0;
+      const ry = parseFloat(rect.getAttribute('y') ?? '0') || 0;
+      const rw = parseFloat(rect.getAttribute('width') ?? String(STICKER_TEX_SIZE)) || 0;
+      const rh = parseFloat(rect.getAttribute('height') ?? String(STICKER_TEX_SIZE)) || 0;
+      if (
+        canBleed
+        && Math.abs(rx) <= 0.5
+        && Math.abs(ry) <= 0.5
+        && rw >= STICKER_TEX_SIZE - 0.5
+        && rh >= STICKER_TEX_SIZE - 0.5
+      ) {
+        return [origin, origin, span, span];
+      }
+      return [rx, ry, rw, rh];
+    };
+
+    for (const ch of [...artEl.children]) {
+      const fill = (ch.getAttribute('fill') ?? '').trim();
+      const patMatch = ch.localName === 'rect' ? /^url\(#([^)]+)\)$/.exec(fill) : null;
+      const tile = patMatch ? bakedTiles.get(patMatch[1]) : undefined;
+      const blend = blendFromStyle(ch.getAttribute('style'));
+      const elemOp = parseFloat(ch.getAttribute('opacity') ?? '1');
+      const fillOp = parseFloat(ch.getAttribute('fill-opacity') ?? '1');
+      const alpha = (Number.isFinite(elemOp) ? elemOp : 1) * (Number.isFinite(fillOp) ? fillOp : 1);
+
+      if (tile) {
+        const [rx, ry, rw, rh] = rectBounds(ch);
+        const cp = ctx.createPattern(tile.canvas, 'repeat');
+        if (!cp) return;
+        if (typeof DOMMatrix !== 'undefined' && typeof cp.setTransform === 'function') {
+          cp.setTransform(
+            new DOMMatrix()
+              .translate((tile.px - origin) * scale, (tile.py - origin) * scale)
+              .scale((tile.w * scale) / tile.cw, (tile.h * scale) / tile.ch),
+          );
+        }
+        ctx.save();
+        ctx.globalCompositeOperation = blend;
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = cp;
+        ctx.fillRect((rx - origin) * scale, (ry - origin) * scale, rw * scale, rh * scale);
+        ctx.restore();
+        continue;
+      }
+
+      if (
+        ch.localName === 'rect'
+        && fill
+        && fill !== 'none'
+        && !fill.includes('url(')
+        && !ch.getAttribute('transform')
+        && !ch.getAttribute('clip-path')
+        && !ch.getAttribute('mask')
+        && !ch.getAttribute('filter')
+      ) {
+        const [rx, ry, rw, rh] = rectBounds(ch);
+        ctx.save();
+        ctx.globalCompositeOperation = blend;
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = fill;
+        ctx.fillRect((rx - origin) * scale, (ry - origin) * scale, rw * scale, rh * scale);
+        ctx.restore();
+        continue;
+      }
+
+      // Non-pattern vector layer (e.g. untiled gradient or conic wedge group).
+      const clone = ch.cloneNode(true) as Element;
+      if (clone.localName === 'rect' && canBleed) {
+        const [rx, ry, rw, rh] = rectBounds(clone);
+        clone.setAttribute('x', String(rx));
+        clone.setAttribute('y', String(ry));
+        clone.setAttribute('width', String(rw));
+        clone.setAttribute('height', String(rh));
+      }
+      if (blend !== 'source-over') {
+        const cleaned = (clone.getAttribute('style') ?? '').replace(/mix-blend-mode\s*:\s*[^;]+;?/gi, '').trim();
+        if (cleaned) clone.setAttribute('style', cleaned);
+        else clone.removeAttribute('style');
+      }
+      const layerSvg = [
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${dim}" height="${dim}" viewBox="${origin} ${origin} ${span} ${span}">`,
+        sharedDefsXml ? `<defs>${sharedDefsXml}</defs>` : '',
+        serializer.serializeToString(clone),
+        '</svg>',
+      ].join('\n');
+      const layerImg = await this.#loadSvgBlobImage(layerSvg);
+      if (bakeId !== slot.bakeId || !this.#isSlotActive(slot)) return;
+      if (!layerImg) return;
+      ctx.save();
+      ctx.globalCompositeOperation = blend;
+      ctx.drawImage(layerImg, 0, 0, dim, dim);
+      ctx.restore();
+    }
+
+    this.#commitBakedArtImage(slot, bakeId, canvas, origin, span, canBleed, true);
   }
 
   #compileCssSlot(slot: CssTexSlot, cssText: string, force = false): void {
@@ -1797,7 +2082,7 @@ export class Renderer {
     const useDirectClone = this.#texInstanceMode === 'clone'
       || (this.#texInstanceMode === 'auto' && hasForeignObject);
     // Count vector primitives; heavy pure-vector SVGs (e.g. smooth conic gradients)
-    // mount a lightweight preview immediately and swap to a baked 512×512 PNG texture.
+    // mount a lightweight preview immediately and swap to a baked 6x PNG texture.
     // Skip baking for direct-cloned or <foreignObject> SVGs.
     const shapeMatches = result.svg.match(/<(?:polygon|path|circle|ellipse|rect|polyline|line)\b/gi);
     const heavyVector = !useDirectClone && !hasForeignObject && (shapeMatches?.length ?? 0) > 40 && result.imageUrls.length === 0;
