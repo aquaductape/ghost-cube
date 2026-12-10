@@ -1,7 +1,7 @@
 // Live HTML / CSS / JS -> Combined HTML Sticker Lab (dev-only page).
 // Outputs a single HTML snippet with <style>, <script>, optional <link rel="stylesheet">,
-// and optional <meta name="ghost-sticker"> settings ready to paste into
-// Ghost Cube -> Colors -> Stickers (Chrome HTML-in-Canvas).
+// optional external <script src>, and optional <meta name="ghost-sticker"> settings
+// ready to paste into Ghost Cube -> Colors -> Stickers (Chrome HTML-in-Canvas).
 
 import { For, Show, createEffect, createMemo, createSignal, onSettled } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
@@ -19,6 +19,7 @@ import {
   hasModuleImports,
   mountHtmlStickerIntoShadow,
   normalizeHtmlStickerSettings,
+  parseExternalJsUrls,
   parseHtmlStickerSettings,
   runHtmlStickerScripts,
 } from '../textures/html-sticker-compat';
@@ -91,6 +92,7 @@ interface StickerPreset {
   readonly css: string;
   readonly js: string;
   readonly externalCss?: string;
+  readonly externalJs?: string;
   readonly settings?: Partial<HtmlStickerSettings>;
 }
 
@@ -618,6 +620,7 @@ export function combineStickerHtml(
   js: string,
   settings: HtmlStickerSettings = DEFAULT_HTML_STICKER_SETTINGS,
   externalCss = '',
+  externalJs = '',
 ): string {
   const parts: string[] = [];
   const metaTag = formatHtmlStickerMeta(settings);
@@ -637,6 +640,10 @@ export function combineStickerHtml(
   if (trimmedHtml) {
     parts.push(trimmedHtml);
   }
+  for (const ext of parseExternalJsUrls(externalJs)) {
+    const typeAttr = ext.isModule ? ' type="module"' : '';
+    parts.push(`<script${typeAttr} src="${escapeAttr(ext.src)}"></script>`);
+  }
   if (trimmedJs) {
     const tag = hasModuleImports(trimmedJs) ? '<script type="module">' : '<script>';
     parts.push(`${tag}\n${escapeClosingTag(trimmedJs, 'script')}\n</script>`);
@@ -649,6 +656,7 @@ function splitCombinedHtml(raw: string): {
   css: string;
   js: string;
   externalCss: string;
+  externalJs: string;
   settings: HtmlStickerSettings;
 } {
   const settings = parseHtmlStickerSettings(raw);
@@ -657,6 +665,7 @@ function splitCombinedHtml(raw: string): {
   const styles: string[] = [];
   const scripts: string[] = [];
   const links: string[] = [];
+  const extScripts: string[] = [];
 
   for (const el of [...tpl.content.querySelectorAll('meta[name="ghost-sticker"]')]) {
     el.remove();
@@ -672,8 +681,14 @@ function splitCombinedHtml(raw: string): {
     el.remove();
   }
   for (const el of [...tpl.content.querySelectorAll('script')]) {
-    const text = el.textContent?.trim();
-    if (!el.src && text) scripts.push(text);
+    const rawSrc = el.getAttribute('src')?.trim();
+    if (rawSrc) {
+      const type = (el.getAttribute('type') ?? '').trim().toLowerCase();
+      extScripts.push(type === 'module' ? `<script type="module" src="${escapeAttr(rawSrc)}"></script>` : rawSrc);
+    } else {
+      const text = el.textContent?.trim();
+      if (text) scripts.push(text);
+    }
     el.remove();
   }
   return {
@@ -681,6 +696,7 @@ function splitCombinedHtml(raw: string): {
     css: styles.join('\n\n'),
     js: scripts.join('\n\n'),
     externalCss: links.join('\n'),
+    externalJs: extScripts.join('\n'),
     settings,
   };
 }
@@ -692,6 +708,7 @@ interface SavedStickerItem {
   readonly css: string;
   readonly js: string;
   readonly externalCss: string;
+  readonly externalJs: string;
   readonly settings: HtmlStickerSettings;
   readonly createdAt: number;
   readonly updatedAt: number;
@@ -702,6 +719,7 @@ interface SavedLabDraft {
   css: string;
   js: string;
   externalCss: string;
+  externalJs: string;
   presetId: string | null;
   savedId: string | null;
   settings: HtmlStickerSettings;
@@ -728,6 +746,7 @@ function normalizeCollectionItem(raw: unknown): SavedStickerItem | null {
     css: typeof r.css === 'string' ? r.css : '',
     js: typeof r.js === 'string' ? r.js : '',
     externalCss: typeof r.externalCss === 'string' ? r.externalCss : '',
+    externalJs: typeof r.externalJs === 'string' ? r.externalJs : '',
     settings: normalizeHtmlStickerSettings(r.settings),
     createdAt,
     updatedAt,
@@ -788,6 +807,7 @@ function loadDraft(): SavedLabDraft {
           css: parsed.css,
           js: parsed.js,
           externalCss: typeof parsed.externalCss === 'string' ? parsed.externalCss : '',
+          externalJs: typeof parsed.externalJs === 'string' ? parsed.externalJs : '',
           presetId: typeof parsed.presetId === 'string' ? parsed.presetId : null,
           savedId: typeof parsed.savedId === 'string' ? parsed.savedId : null,
           settings: normalizeHtmlStickerSettings(parsed.settings),
@@ -801,6 +821,7 @@ function loadDraft(): SavedLabDraft {
     css: first.css,
     js: first.js,
     externalCss: first.externalCss ?? '',
+    externalJs: first.externalJs ?? '',
     presetId: first.id,
     savedId: null,
     settings: normalizeHtmlStickerSettings(first.settings),
@@ -838,7 +859,9 @@ export const HtmlStickerLab: VoidComponent = () => {
   const [css, setCss] = createSignal(initial.css);
   const [js, setJs] = createSignal(initial.js);
   const [externalCss, setExternalCss] = createSignal(initial.externalCss);
+  const [externalJs, setExternalJs] = createSignal(initial.externalJs);
   const [debouncedJs, setDebouncedJs] = createSignal(initial.js);
+  const [debouncedExternalJs, setDebouncedExternalJs] = createSignal(initial.externalJs);
   const [activePresetId, setActivePresetId] = createSignal<string | null>(initial.presetId);
   const [settings, setSettings] = createSignal<HtmlStickerSettings>(initial.settings);
 
@@ -882,7 +905,9 @@ export const HtmlStickerLab: VoidComponent = () => {
   });
 
   const saveToCollection = (forceNew = false): void => {
-    const hasContent = Boolean(html().trim() || css().trim() || js().trim() || externalCss().trim());
+    const hasContent = Boolean(
+      html().trim() || css().trim() || js().trim() || externalCss().trim() || externalJs().trim(),
+    );
     if (!hasContent) return;
     const now = Date.now();
     const existing = forceNew ? null : activeSavedItem();
@@ -895,6 +920,7 @@ export const HtmlStickerLab: VoidComponent = () => {
       css: css(),
       js: js(),
       externalCss: externalCss(),
+      externalJs: externalJs(),
       settings: normalizeHtmlStickerSettings(settings()),
       createdAt: existing ? existing.createdAt : now,
       updatedAt: now,
@@ -911,6 +937,7 @@ export const HtmlStickerLab: VoidComponent = () => {
 
   const loadSavedItem = (item: SavedStickerItem): void => {
     clearTimeout(jsDebounceTimer);
+    clearTimeout(extJsDebounceTimer);
     setMenuOpenId(null);
     setRenamingId(null);
     setActivePresetId(null);
@@ -920,9 +947,12 @@ export const HtmlStickerLab: VoidComponent = () => {
     setCss(item.css);
     setJs(item.js);
     setExternalCss(item.externalCss);
+    setExternalJs(item.externalJs);
     if (item.externalCss.trim()) setExtCssOpen(true);
+    if (item.externalJs.trim()) setExtJsOpen(true);
     setSettings(normalizeHtmlStickerSettings(item.settings));
     setDebouncedJs(item.js);
+    setDebouncedExternalJs(item.externalJs);
     setRunRev((r) => r + 1);
   };
 
@@ -934,6 +964,7 @@ export const HtmlStickerLab: VoidComponent = () => {
       css: css(),
       js: js(),
       externalCss: externalCss(),
+      externalJs: externalJs(),
       settings: normalizeHtmlStickerSettings(settings()),
       updatedAt: now,
     };
@@ -1039,6 +1070,7 @@ export const HtmlStickerLab: VoidComponent = () => {
   const [importOpen, setImportOpen] = createSignal(false);
   const [importText, setImportText] = createSignal('');
   const [extCssOpen, setExtCssOpen] = createSignal(Boolean(initial.externalCss.trim()));
+  const [extJsOpen, setExtJsOpen] = createSignal(Boolean(initial.externalJs.trim()));
 
   const htmlInCanvasSupported = isHtmlInCanvasSupported();
 
@@ -1072,13 +1104,16 @@ export const HtmlStickerLab: VoidComponent = () => {
     setScheme(next);
   };
 
-  // Combined output HTML with <meta>, <link>, <style>, HTML, and <script>
-  const combinedOutput = createMemo(() => combineStickerHtml(html(), css(), js(), settings(), externalCss()));
+  // Combined output HTML with <meta>, <link>, <style>, HTML, external <script src>, and inline <script>
+  const combinedOutput = createMemo(() =>
+    combineStickerHtml(html(), css(), js(), settings(), externalCss(), externalJs()),
+  );
   const recognizedAsHtml = createMemo(() => {
     const out = combinedOutput();
     return !out || isHtmlMarkup(out);
   });
   const externalCssCount = createMemo(() => parseExternalCssUrls(externalCss()).length);
+  const externalJsCount = createMemo(() => parseExternalJsUrls(externalJs()).length);
   const scaleRatioLabel = createMemo(() => {
     const vp = settings().viewport;
     return `${vp}×${vp} → ${STICKER_TEX_SIZE}px (${(STICKER_TEX_SIZE / vp).toFixed(2)}×)`;
@@ -1091,6 +1126,7 @@ export const HtmlStickerLab: VoidComponent = () => {
       css: css(),
       js: js(),
       externalCss: externalCss(),
+      externalJs: externalJs(),
       presetId: activePresetId(),
       savedId: activeSavedId(),
       settings: settings(),
@@ -1104,6 +1140,7 @@ export const HtmlStickerLab: VoidComponent = () => {
 
   // Debounce JS execution while typing when autoRun is enabled
   let jsDebounceTimer: number | undefined;
+  let extJsDebounceTimer: number | undefined;
   createEffect(
     () => ({ code: js(), auto: autoRun() }),
     ({ code, auto }) => {
@@ -1112,6 +1149,16 @@ export const HtmlStickerLab: VoidComponent = () => {
       jsDebounceTimer = window.setTimeout(() => {
         setDebouncedJs(code);
       }, 280);
+    },
+  );
+  createEffect(
+    () => ({ urls: externalJs(), auto: autoRun() }),
+    ({ urls, auto }) => {
+      clearTimeout(extJsDebounceTimer);
+      if (!auto) return;
+      extJsDebounceTimer = window.setTimeout(() => {
+        setDebouncedExternalJs(urls);
+      }, 450);
     },
   );
 
@@ -1157,6 +1204,7 @@ export const HtmlStickerLab: VoidComponent = () => {
     cssCode: string,
     jsCode: string,
     extCss: string,
+    extJs: string,
     cfg: HtmlStickerSettings,
   ): void => {
     if (!previewHostEl) return;
@@ -1185,10 +1233,13 @@ export const HtmlStickerLab: VoidComponent = () => {
     previewMo = new MutationObserver(() => bumpPaint());
     previewMo.observe(shadow, { subtree: true, childList: true, attributes: true, characterData: true });
 
+    const extScripts = parseExternalJsUrls(extJs);
     const trimmedJs = jsCode.trim();
-    if (!trimmedJs) return;
+    const inlineScripts = trimmedJs ? [trimmedJs] : [];
+    if (extScripts.length === 0 && inlineScripts.length === 0) return;
 
-    disposePreviewScripts = runHtmlStickerScripts(shadow, mounted, [trimmedJs], {
+    disposePreviewScripts = runHtmlStickerScripts(shadow, mounted, inlineScripts, {
+      externalScripts: extScripts,
       onRequestPaint: bumpPaint,
       onError: (err) => {
         setRuntimeError(err instanceof Error ? err.message : String(err));
@@ -1208,11 +1259,12 @@ export const HtmlStickerLab: VoidComponent = () => {
       c: css(),
       j: debouncedJs(),
       e: externalCss(),
+      ej: debouncedExternalJs(),
       sk: previewSettingsKey(),
       rev: runRev(),
     }),
-    ({ h, c, j, e }) => {
-      renderPreview(h, c, j, e, settings());
+    ({ h, c, j, e, ej }) => {
+      renderPreview(h, c, j, e, ej, settings());
     },
   );
 
@@ -1239,6 +1291,7 @@ export const HtmlStickerLab: VoidComponent = () => {
       clearTimeout(copyTimer);
       clearTimeout(saveFeedbackTimer);
       clearTimeout(jsDebounceTimer);
+      clearTimeout(extJsDebounceTimer);
       cleanupPreviewRuntime();
       previewCanvas?.dispose();
     };
@@ -1246,21 +1299,30 @@ export const HtmlStickerLab: VoidComponent = () => {
 
   const applyPreset = (preset: StickerPreset): void => {
     clearTimeout(jsDebounceTimer);
+    clearTimeout(extJsDebounceTimer);
     setActivePresetId(preset.id);
     setActiveSavedId(null);
     setSaveName('');
     setHtml(preset.html);
     setCss(preset.css);
     setJs(preset.js);
-    setExternalCss(preset.externalCss ?? '');
+    const extCss = preset.externalCss ?? '';
+    const extJs = preset.externalJs ?? '';
+    setExternalCss(extCss);
+    setExternalJs(extJs);
+    if (extCss.trim()) setExtCssOpen(true);
+    if (extJs.trim()) setExtJsOpen(true);
     setSettings(normalizeHtmlStickerSettings(preset.settings));
     setDebouncedJs(preset.js);
+    setDebouncedExternalJs(extJs);
     setRunRev((r) => r + 1);
   };
 
   const triggerManualRun = (): void => {
     clearTimeout(jsDebounceTimer);
+    clearTimeout(extJsDebounceTimer);
     setDebouncedJs(js());
+    setDebouncedExternalJs(externalJs());
     setRunRev((r) => r + 1);
   };
 
@@ -1269,14 +1331,18 @@ export const HtmlStickerLab: VoidComponent = () => {
     if (!raw) return;
     const parts = splitCombinedHtml(raw);
     clearTimeout(jsDebounceTimer);
+    clearTimeout(extJsDebounceTimer);
     setActivePresetId(null);
     setHtml(parts.html);
     setCss(parts.css);
     setJs(parts.js);
     setExternalCss(parts.externalCss);
+    setExternalJs(parts.externalJs);
     if (parts.externalCss) setExtCssOpen(true);
+    if (parts.externalJs) setExtJsOpen(true);
     setSettings(parts.settings);
     setDebouncedJs(parts.js);
+    setDebouncedExternalJs(parts.externalJs);
     setRunRev((r) => r + 1);
     setImportOpen(false);
     setImportText('');
@@ -1341,11 +1407,21 @@ export const HtmlStickerLab: VoidComponent = () => {
             <div class="flex flex-wrap items-center gap-[6px]">
               <button
                 type="button"
+                id="lab-ext-css-btn"
                 aria-pressed={ariaBool(extCssOpen())}
                 class={ACTION_BTN_CLS}
                 onClick={() => setExtCssOpen((v) => !v)}
               >
                 External CSS{externalCssCount() > 0 ? ` (${externalCssCount()})` : ''}
+              </button>
+              <button
+                type="button"
+                id="lab-ext-js-btn"
+                aria-pressed={ariaBool(extJsOpen())}
+                class={ACTION_BTN_CLS}
+                onClick={() => setExtJsOpen((v) => !v)}
+              >
+                External JS{externalJsCount() > 0 ? ` (${externalJsCount()})` : ''}
               </button>
               <button
                 type="button"
@@ -1360,6 +1436,7 @@ export const HtmlStickerLab: VoidComponent = () => {
                 class={ACTION_BTN_CLS}
                 onClick={() => {
                   clearTimeout(jsDebounceTimer);
+                  clearTimeout(extJsDebounceTimer);
                   setActivePresetId(null);
                   setActiveSavedId(null);
                   setSaveName('');
@@ -1367,8 +1444,10 @@ export const HtmlStickerLab: VoidComponent = () => {
                   setCss('');
                   setJs('');
                   setExternalCss('');
+                  setExternalJs('');
                   setSettings({ ...DEFAULT_HTML_STICKER_SETTINGS });
                   setDebouncedJs('');
+                  setDebouncedExternalJs('');
                   setRunRev((r) => r + 1);
                 }}
               >
@@ -1407,7 +1486,7 @@ export const HtmlStickerLab: VoidComponent = () => {
                   id="lab-save-btn"
                   data-copied={saveFeedback() ? 'true' : undefined}
                   class={ACTION_BTN_CLS}
-                  disabled={!html().trim() && !css().trim() && !js().trim() && !externalCss().trim()}
+                  disabled={!html().trim() && !css().trim() && !js().trim() && !externalCss().trim() && !externalJs().trim()}
                   onClick={() => saveToCollection(false)}
                 >
                   {saveFeedback() ?? (activeSavedItem() ? 'Update' : 'Save')}
@@ -1481,7 +1560,14 @@ export const HtmlStickerLab: VoidComponent = () => {
                     const isActive = () => activeSavedId() === item.id;
                     const isMenuOpen = () => menuOpenId() === item.id;
                     const isRenaming = () => renamingId() === item.id;
-                    const itemOutput = () => combineStickerHtml(item.html, item.css, item.js, item.settings, item.externalCss);
+                    const itemOutput = () => combineStickerHtml(
+                      item.html,
+                      item.css,
+                      item.js,
+                      item.settings,
+                      item.externalCss,
+                      item.externalJs,
+                    );
                     const metaLabel = () => {
                       const tags: string[] = [`${item.settings.viewport}px`];
                       if (item.settings.fit === 'body') tags.push('body');
@@ -1775,6 +1861,48 @@ export const HtmlStickerLab: VoidComponent = () => {
                 placeholder="https://fonts.googleapis.com/css2?family=Inter:wght@400;700&display=swap"
                 value={externalCss()}
                 onInput={(e) => setExternalCss(e.currentTarget.value)}
+                class="w-full p-[9px] rounded-[8px] border border-line bg-surface text-ink font-mono text-[12px] leading-[1.45] resize-y outline-none focus:border-accent"
+              />
+            </div>
+          </Show>
+
+          <Show when={extJsOpen()}>
+            <div class="mb-[12px] p-[12px] rounded-[10px] border border-line bg-well grid gap-[6px]">
+              <div class="flex flex-wrap items-center justify-between gap-[8px]">
+                <label for="lab-ext-js-input" class="text-[0.78rem] font-semibold text-muted">
+                  External Script URLs (one per line — emitted as <code>&lt;script src=&quot;...&quot;&gt;</code>; accepts URLs or <code>&lt;script&gt;</code> tags)
+                </label>
+                <Show when={externalJs().trim().length > 0}>
+                  <button
+                    type="button"
+                    class="border-0 bg-transparent p-0 text-muted hover:text-ink cursor-pointer text-[0.74rem]"
+                    onClick={() => {
+                      clearTimeout(extJsDebounceTimer);
+                      setActivePresetId(null);
+                      setExternalJs('');
+                      setDebouncedExternalJs('');
+                    }}
+                  >
+                    Clear URLs
+                  </button>
+                </Show>
+              </div>
+              <textarea
+                id="lab-ext-js-input"
+                rows="2"
+                spellcheck="false"
+                placeholder={'https://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/gsap.min.js\nhttps://cdnjs.cloudflare.com/ajax/libs/gsap/3.12.5/ScrollTrigger.min.js'}
+                value={externalJs()}
+                onInput={(e) => {
+                  setActivePresetId(null);
+                  setExternalJs(e.currentTarget.value);
+                }}
+                onBlur={() => {
+                  if (autoRun() && debouncedExternalJs() !== externalJs()) {
+                    clearTimeout(extJsDebounceTimer);
+                    setDebouncedExternalJs(externalJs());
+                  }
+                }}
                 class="w-full p-[9px] rounded-[8px] border border-line bg-surface text-ink font-mono text-[12px] leading-[1.45] resize-y outline-none focus:border-accent"
               />
             </div>

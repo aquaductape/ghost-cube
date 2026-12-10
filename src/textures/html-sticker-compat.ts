@@ -524,9 +524,51 @@ function stripScriptsAndHandlers(container: ParentNode): void {
   }
 }
 
+export interface ExternalStickerScript {
+  readonly src: string;
+  readonly isModule: boolean;
+}
+
+export function parseExternalJsUrls(raw: string): ExternalStickerScript[] {
+  const out: ExternalStickerScript[] = [];
+  const seen = new Set<string>();
+  const add = (src: string, isModule: boolean): void => {
+    const clean = src.trim().replace(/&amp;/gi, '&');
+    if (!/^(?:https?:\/\/|\/\/|\/|\.)/i.test(clean)) return;
+    if (/^\/\//.test(clean) && !/^\/\/[^\s/]+\./.test(clean)) return;
+    const key = `${isModule ? 'm' : 'c'}:${clean}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ src: clean, isModule });
+  };
+
+  // Preserve declaration order across bare URL lines and single-/multi-line <script> tags.
+  const tokenRe = /<script\b([^>]*)>(?:[\s\S]*?<\/script\s*>)?|([^\r\n<]+)/gi;
+  for (const m of raw.matchAll(tokenRe)) {
+    if (m[1] !== undefined) {
+      const attrs = m[1];
+      const srcMatch = /\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(attrs);
+      const src = srcMatch?.[1] ?? srcMatch?.[2] ?? srcMatch?.[3];
+      if (!src) continue;
+      const isModule = /\btype\s*=\s*(?:"module"|'module'|module\b)/i.test(attrs);
+      add(src, isModule);
+    } else if (m[2] !== undefined) {
+      const line = m[2].trim();
+      if (!line) continue;
+      if (/^module:\s*/i.test(line)) {
+        add(line.replace(/^module:\s*/i, ''), true);
+      } else {
+        add(line, false);
+      }
+    }
+  }
+  return out;
+}
+
 export interface MountedHtmlSticker {
   readonly settings: HtmlStickerSettings;
   readonly scripts: readonly string[];
+  readonly externalScripts: readonly ExternalStickerScript[];
   readonly headEl: HTMLElement;
   readonly viewportEl: HTMLElement;
   readonly htmlEl: HTMLElement;
@@ -596,9 +638,18 @@ export function mountHtmlStickerIntoShadow(
   }
 
   const scripts: string[] = [];
+  const externalScripts: ExternalStickerScript[] = [];
   if (options.allowScripts) {
     for (const sc of [...template.content.querySelectorAll('script')]) {
-      if (!sc.src && sc.textContent) scripts.push(sc.textContent);
+      const rawSrc = sc.getAttribute('src')?.trim();
+      if (rawSrc) {
+        if (/^(?:https?:\/\/|\/\/|\/|\.)/i.test(rawSrc) && (!/^\/\//.test(rawSrc) || /^\/\/[^\s/]+\./.test(rawSrc))) {
+          const type = (sc.getAttribute('type') ?? '').trim().toLowerCase();
+          externalScripts.push({ src: rawSrc, isModule: type === 'module' });
+        }
+      } else if (sc.textContent?.trim()) {
+        scripts.push(sc.textContent);
+      }
       sc.remove();
     }
   } else {
@@ -688,7 +739,7 @@ export function mountHtmlStickerIntoShadow(
     });
   }
 
-  return { settings, scripts, headEl, viewportEl, htmlEl, rootEl, disposeProperties };
+  return { settings, scripts, externalScripts, headEl, viewportEl, htmlEl, rootEl, disposeProperties };
 }
 
 /**
@@ -1342,11 +1393,126 @@ function adaptImportedModule(
   return out;
 }
 
+const externalScriptCache = new Map<string, Promise<void>>();
+
+function loadExternalScript(ext: ExternalStickerScript): Promise<void> {
+  let absUrl = ext.src;
+  try {
+    absUrl = new URL(ext.src, window.location.href).href;
+  } catch {
+    return Promise.reject(new Error(`Invalid external script URL: ${ext.src}`));
+  }
+
+  if (ext.isModule) {
+    return import(/* @vite-ignore */ absUrl).then(() => undefined);
+  }
+
+  const existing = externalScriptCache.get(absUrl);
+  if (existing) return existing;
+
+  const req = new Promise<void>((resolve, reject) => {
+    const el = document.createElement('script');
+    el.src = absUrl;
+    el.async = false;
+    el.dataset.ghostStickerExtJs = absUrl;
+    el.addEventListener('load', () => resolve(), { once: true });
+    el.addEventListener('error', () => {
+      externalScriptCache.delete(absUrl);
+      el.remove();
+      reject(new Error(`Failed to load external script: ${ext.src}`));
+    }, { once: true });
+    document.head.append(el);
+  });
+  externalScriptCache.set(absUrl, req);
+  return req;
+}
+
+function stripJsStringsAndComments(code: string): string {
+  let out = '';
+  let i = 0;
+  while (i < code.length) {
+    const ch = code[i];
+    if (ch === "'" || ch === '"') { i = skipJsString(code, i) + 1; out += ' '; continue; }
+    if (ch === '`') { i = skipJsTemplate(code, i) + 1; out += ' '; continue; }
+    if (ch === '/' && code[i + 1] === '/') {
+      const nl = code.indexOf('\n', i + 2);
+      i = nl === -1 ? code.length : nl + 1;
+      out += '\n';
+      continue;
+    }
+    if (ch === '/' && code[i + 1] === '*') {
+      const end = code.indexOf('*/', i + 2);
+      i = end === -1 ? code.length : end + 2;
+      out += ' ';
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function declaresIdentifier(strippedCode: string, ident: string): boolean {
+  return new RegExp(
+    `\\b(?:const|let|var|function|class)\\s+(?:\\{[^}]*\\b${ident}\\b|\\[[^\\]]*\\b${ident}\\b|${ident}\\b)`,
+  ).test(strippedCode);
+}
+
+function buildAdaptedGlobalOverrides(
+  shadow: ShadowRoot,
+  mounted: MountedHtmlSticker,
+  cleanups: (() => void)[],
+  onMutate: () => void,
+  beforeHeadStyles: Set<HTMLStyleElement>,
+): Record<string, unknown> {
+  const win = window as unknown as Record<string, unknown>;
+  const globals: Record<string, unknown> = {};
+  const adapted = adaptImportedModule(
+    {
+      gsap: win.gsap,
+      ScrollTrigger: win.ScrollTrigger,
+      Draggable: win.Draggable,
+      Pane: win.Pane,
+    },
+    shadow,
+    mounted,
+    cleanups,
+    onMutate,
+    beforeHeadStyles,
+  );
+  if (adapted.gsap && adapted.gsap !== win.gsap) globals.gsap = adapted.gsap;
+  if (adapted.ScrollTrigger && adapted.ScrollTrigger !== win.ScrollTrigger) {
+    globals.ScrollTrigger = adapted.ScrollTrigger;
+  }
+  if (adapted.Draggable && adapted.Draggable !== win.Draggable) {
+    globals.Draggable = adapted.Draggable;
+  }
+  if (adapted.Pane && adapted.Pane !== win.Pane) {
+    globals.Pane = adapted.Pane;
+  }
+  // Also adapt Tweakpane v3 UMD namespace (`window.Tweakpane.Pane`).
+  const tp = win.Tweakpane as Record<string, unknown> | undefined;
+  if (tp && typeof tp === 'object' && typeof tp.Pane === 'function') {
+    const adaptedTp = adaptImportedModule({ Pane: tp.Pane }, shadow, mounted, cleanups, onMutate, beforeHeadStyles);
+    if (adaptedTp.Pane && adaptedTp.Pane !== tp.Pane) {
+      globals.Tweakpane = new Proxy(tp, {
+        get(target, prop, receiver) {
+          if (prop === 'Pane') return adaptedTp.Pane;
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    }
+  }
+  return globals;
+}
+
 export interface RunStickerScriptsOptions {
   readonly onRequestPaint: () => void;
   readonly onError?: (err: unknown) => void;
   /** Measure the sticker with its canvas projection temporarily removed. */
   readonly measureFlat?: (measure: () => DOMRect) => DOMRect;
+  /** External scripts to load sequentially before running inline scripts (defaults to `mounted.externalScripts`). */
+  readonly externalScripts?: readonly ExternalStickerScript[];
 }
 
 function readStickerClientRect(element: Element, viewport: HTMLElement): DOMRect {
@@ -1364,9 +1530,10 @@ function readStickerClientRect(element: Element, viewport: HTMLElement): DOMRect
 }
 
 /**
- * Execute extracted HTML sticker scripts (supporting static ES `import` statements
- * and top-level `await`) scoped to the ShadowRoot with tracked timers, library
- * adapters (Tweakpane, GSAP, ScrollTrigger), and full abort/cleanup on teardown.
+ * Execute extracted HTML sticker scripts (supporting external `<script src>`,
+ * static ES `import` statements, and top-level `await`) scoped to the ShadowRoot
+ * with tracked timers, library adapters (Tweakpane, GSAP, ScrollTrigger, Draggable),
+ * and full abort/cleanup on teardown.
  */
 export function runHtmlStickerScripts(
   shadow: ShadowRoot,
@@ -1374,7 +1541,8 @@ export function runHtmlStickerScripts(
   scripts: readonly string[],
   options: RunStickerScriptsOptions,
 ): () => void {
-  if (scripts.length === 0) return () => {};
+  const externalScripts = options.externalScripts ?? mounted.externalScripts;
+  if (scripts.length === 0 && externalScripts.length === 0) return () => {};
 
   let disposed = false;
   const intervals = new Set<number>();
@@ -1449,14 +1617,15 @@ export function runHtmlStickerScripts(
   };
 
   const scopedDoc = createScopedStickerDocument(shadow, mounted);
-  const scopedWin = createScopedStickerWindow(scopedDoc, mounted.settings, {
+  const windowOverrides: Record<string, unknown> = {
     setInterval: trackedSetInterval,
     clearInterval: trackedClearInterval,
     setTimeout: trackedSetTimeout,
     clearTimeout: trackedClearTimeout,
     requestAnimationFrame: trackedRaf,
     cancelAnimationFrame: trackedCancelRaf,
-  });
+  };
+  const scopedWin = createScopedStickerWindow(scopedDoc, mounted.settings, windowOverrides);
 
   const beforeHeadStyles = new Set<HTMLStyleElement>(document.head.querySelectorAll('style'));
 
@@ -1475,56 +1644,97 @@ export function runHtmlStickerScripts(
     return options.measureFlat ? options.measureFlat(measure) : measure();
   };
 
-  for (const rawCode of scripts) {
-    try {
-      const { code, hasImports } = rewriteModuleImports(rawCode, mounted.settings.mapViewportUnits);
-      const needsAsync = hasImports || /\bawait\b/.test(code);
-      const Ctor = needsAsync ? AsyncFunctionCtor : Function;
-      const fn = new Ctor(
-        'document',
-        'window',
-        'self',
-        'root',
-        'requestPaint',
-        '__import',
-        '__stickerClientRect',
-        'setInterval',
-        'clearInterval',
-        'setTimeout',
-        'clearTimeout',
-        'requestAnimationFrame',
-        'cancelAnimationFrame',
-        code,
-      ) as (...args: unknown[]) => unknown;
-      const res = fn(
-        scopedDoc,
-        scopedWin,
-        scopedWin,
-        shadow,
-        options.onRequestPaint,
-        dynamicImport,
-        readClientRect,
-        trackedSetInterval,
-        trackedClearInterval,
-        trackedSetTimeout,
-        trackedClearTimeout,
-        trackedRaf,
-        trackedCancelRaf,
-      );
-      if (res && typeof (res as Promise<unknown>).then === 'function') {
-        void (res as Promise<unknown>).then(
-          () => {
-            if (!disposed) {
-              syncInjectedHeadStyles(beforeHeadStyles, mounted);
-              options.onRequestPaint();
+  const runInlineScripts = (adaptedGlobals?: Record<string, unknown>): void => {
+    const globalEntries = adaptedGlobals ? Object.entries(adaptedGlobals) : [];
+    for (const rawCode of scripts) {
+      if (disposed) return;
+      try {
+        const { code, hasImports } = rewriteModuleImports(rawCode, mounted.settings.mapViewportUnits);
+        const needsAsync = hasImports || /\bawait\b/.test(code);
+        const Ctor = needsAsync ? AsyncFunctionCtor : Function;
+        const paramNames = [
+          'document',
+          'window',
+          'self',
+          'root',
+          'requestPaint',
+          '__import',
+          '__stickerClientRect',
+          'setInterval',
+          'clearInterval',
+          'setTimeout',
+          'clearTimeout',
+          'requestAnimationFrame',
+          'cancelAnimationFrame',
+        ];
+        const paramValues: unknown[] = [
+          scopedDoc,
+          scopedWin,
+          scopedWin,
+          shadow,
+          options.onRequestPaint,
+          dynamicImport,
+          readClientRect,
+          trackedSetInterval,
+          trackedClearInterval,
+          trackedSetTimeout,
+          trackedClearTimeout,
+          trackedRaf,
+          trackedCancelRaf,
+        ];
+        if (globalEntries.length > 0) {
+          const stripped = stripJsStringsAndComments(code);
+          for (const [name, value] of globalEntries) {
+            if (!declaresIdentifier(stripped, name)) {
+              paramNames.push(name);
+              paramValues.push(value);
             }
-          },
-          reportError,
-        );
+          }
+        }
+        const fn = new Ctor(...paramNames, code) as (...args: unknown[]) => unknown;
+        const res = fn(...paramValues);
+        if (res && typeof (res as Promise<unknown>).then === 'function') {
+          void (res as Promise<unknown>).then(
+            () => {
+              if (!disposed) {
+                syncInjectedHeadStyles(beforeHeadStyles, mounted);
+                options.onRequestPaint();
+              }
+            },
+            reportError,
+          );
+        }
+      } catch (err) {
+        reportError(err);
       }
-    } catch (err) {
-      reportError(err);
     }
+  };
+
+  if (externalScripts.length === 0) {
+    runInlineScripts();
+  } else {
+    void (async () => {
+      try {
+        for (const ext of externalScripts) {
+          if (disposed) return;
+          await loadExternalScript(ext);
+        }
+        if (disposed) return;
+        syncInjectedHeadStyles(beforeHeadStyles, mounted);
+        const adaptedGlobals = buildAdaptedGlobalOverrides(
+          shadow,
+          mounted,
+          cleanups,
+          options.onRequestPaint,
+          beforeHeadStyles,
+        );
+        Object.assign(windowOverrides, adaptedGlobals);
+        runInlineScripts(adaptedGlobals);
+        if (!disposed) options.onRequestPaint();
+      } catch (err) {
+        reportError(err);
+      }
+    })();
   }
 
   return () => {

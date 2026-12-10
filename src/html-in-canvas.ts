@@ -459,7 +459,7 @@ export function attachHtmlInCanvas(
     htmlMo = new MutationObserver(() => markHtmlDirty());
     htmlMo.observe(shadow, { subtree: true, childList: true, attributes: true, characterData: true });
 
-    if (mounted.scripts.length > 0) {
+    if (mounted.scripts.length > 0 || mounted.externalScripts.length > 0) {
       disposeHtmlScripts = runHtmlStickerScripts(shadow, mounted, mounted.scripts, {
         onRequestPaint: markHtmlDirty,
         measureFlat: measureFlatHtml,
