@@ -60,6 +60,8 @@ export interface HtmlInCanvasController {
   syncMetallic(metallic: boolean): void;
   allowHtmlScripts(html: string): void;
   inheritScriptTrust(prevHtml: string, nextHtml: string): void;
+  getHtmlStickerSnapshot(): HTMLCanvasElement | null;
+  onHtmlSnapshot(listener: () => void): () => void;
   requestPaint(): void;
 }
 
@@ -159,6 +161,19 @@ export function attachHtmlInCanvas(
   let lastHtmlScene: HtmlStickerScene | null = null;
   let activeStickerKey: string | null = null;
   const trustedScriptHtml = new Set<string>();
+  const snapshotListeners = new Set<() => void>();
+  let snapshotNotifyQueued = false;
+
+  const notifySnapshotListeners = (): void => {
+    if (snapshotListeners.size === 0 || snapshotNotifyQueued) return;
+    snapshotNotifyQueued = true;
+    queueMicrotask(() => {
+      snapshotNotifyQueued = false;
+      for (const fn of snapshotListeners) {
+        try { fn(); } catch { /* ignore */ }
+      }
+    });
+  };
 
   const syncEnv = (): void => {
     const nextEnv: MetallicEnv = active && shaderEnabled && !shaderFailed
@@ -449,6 +464,7 @@ export function attachHtmlInCanvas(
 
     for (let i = draws.length - 1; i >= 0; i--) {
       const d = draws[i];
+      if (d.isBack || d.poly.length < 6) continue;
       if (vx < d.minX || vx > d.maxX || vy < d.minY || vy > d.maxY) continue;
       if (!pointInPoly(vx, vy, d.poly)) continue;
       let occluded = false;
@@ -661,18 +677,22 @@ export function attachHtmlInCanvas(
       htmlCacheCtx.drawImage(canvas, 0, 0, w, h, 0, 0, w, h);
       htmlSnapshotDirty = false;
       htmlCacheReady = true;
+      notifySnapshotListeners();
     }
     return htmlCacheCanvas;
   };
 
   const drawHtmlStickers = (scene: HtmlStickerScene, snapshot: HTMLCanvasElement | null): void => {
     if (!canvas || !ctx || !htmlHost || !scene.html || !scene.viewW || !scene.viewH) return;
-    const scaleX = canvas.width / scene.viewW;
-    const scaleY = canvas.height / scene.viewH;
+    const cv = canvas;
+    const c2d = ctx;
+    const host = htmlHost;
+    const scaleX = cv.width / scene.viewW;
+    const scaleY = cv.height / scene.viewH;
     // `drawElementImage` renders the element at its physical device-pixel bitmap size
     // (`getElementImageDefaultSize`, e.g. 480×480 on 2× Retina), so divide the 2×2 linear
     // transform by the element's device-pixel ratio to map 240×240 CSS px 1:1 onto the face.
-    const defSize = canvas.getElementImageDefaultSize?.(htmlHost);
+    const defSize = cv.getElementImageDefaultSize?.(host);
     const elemScaleX = defSize && defSize.width > 0 ? defSize.width / STICKER_TEX_SIZE : scaleX;
     const elemScaleY = defSize && defSize.height > 0 ? defSize.height / STICKER_TEX_SIZE : scaleY;
     const uxScale = scaleX / elemScaleX;
@@ -684,13 +704,88 @@ export function attachHtmlInCanvas(
     const { draws, occluders } = scene;
     let activeDraw: HtmlStickerDraw | null = null;
 
+    const clipOutPoly = (op: Float32Array): void => {
+      c2d.beginPath();
+      c2d.rect(0, 0, cv.width, cv.height);
+      c2d.moveTo((op[0] + ox) * scaleX, (op[1] + oy) * scaleY);
+      for (let m = 2; m < op.length; m += 2) {
+        c2d.lineTo((op[m] + ox) * scaleX, (op[m + 1] + oy) * scaleY);
+      }
+      c2d.closePath();
+      c2d.clip('evenodd');
+    };
+
+    const blitSticker = (a: number, b: number, c: number, dMat: number, e: number, f: number): void => {
+      c2d.setTransform(
+        a * uxScale, b * uyScale,
+        c * vxScale, dMat * vyScale,
+        (e + ox) * scaleX, (f + oy) * scaleY,
+      );
+      if (snapshot) {
+        c2d.drawImage(snapshot, 0, 0);
+      } else {
+        c2d.drawElementImage(host, 0, 0, { preserveElementGeometry: true });
+      }
+    };
+
     for (let i = 0; i < draws.length; i++) {
       const d = draws[i];
-      if (activeStickerKey && `${d.pieceIndex}:${d.faceIndex}` === activeStickerKey) {
+      if (!d.isBack && activeStickerKey && `${d.pieceIndex}:${d.faceIndex}` === activeStickerKey) {
         activeDraw = d;
       }
+
+      // Draw folded 3D sidewalls first so the top polygon cleanly seals the crease tuck.
+      const walls = d.walls;
+      if (walls && walls.length > 0) {
+        for (let wi = 0; wi < walls.length; wi++) {
+          const w = walls[wi];
+          const wp = w.poly;
+          if (wp.length < 6) continue;
+          ctx.save();
+          if (d.opacity < 0.999) ctx.globalAlpha = d.opacity;
+
+          ctx.beginPath();
+          ctx.moveTo((wp[0] + ox) * scaleX, (wp[1] + oy) * scaleY);
+          for (let j = 2; j < wp.length; j += 2) {
+            ctx.lineTo((wp[j] + ox) * scaleX, (wp[j + 1] + oy) * scaleY);
+          }
+          ctx.closePath();
+          ctx.clip();
+
+          // Mask out closer pieces (and for back-peeking rims, own piece's plastic body hull).
+          for (let k = occluders.length - 1; k >= 0; k--) {
+            const occ = occluders[k];
+            if (occ.orderIndex < d.orderIndex) break;
+            if (occ.orderIndex === d.orderIndex) {
+              if (d.isBack && occ.bodyPoly && occ.bodyPoly.length >= 6) {
+                clipOutPoly(occ.bodyPoly);
+              }
+              break;
+            }
+            if (occ.maxX < w.minX || occ.minX > w.maxX || occ.maxY < w.minY || occ.minY > w.maxY) continue;
+            if (occ.poly.length >= 6) clipOutPoly(occ.poly);
+          }
+
+          blitSticker(w.a, w.b, w.c, w.d, w.e, w.f);
+
+          if (w.shadeAlpha > 0.005) {
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.fillStyle = w.shadeFill === '#fff'
+              ? `rgba(255,255,255,${w.shadeAlpha.toFixed(3)})`
+              : `rgba(0,0,0,${w.shadeAlpha.toFixed(3)})`;
+            ctx.fillRect(
+              (w.minX + ox) * scaleX - 1,
+              (w.minY + oy) * scaleY - 1,
+              (w.maxX - w.minX) * scaleX + 2,
+              (w.maxY - w.minY) * scaleY + 2,
+            );
+          }
+          ctx.restore();
+        }
+      }
+
       const poly = d.poly;
-      if (poly.length < 6) continue;
+      if (d.isBack || poly.length < 6) continue;
 
       ctx.save();
       if (d.opacity < 0.999) ctx.globalAlpha = d.opacity;
@@ -711,29 +806,11 @@ export function attachHtmlInCanvas(
         const occ = occluders[k];
         if (occ.orderIndex <= d.orderIndex) break;
         if (occ.maxX < d.minX || occ.minX > d.maxX || occ.maxY < d.minY || occ.minY > d.maxY) continue;
-        const op = occ.poly;
-        if (op.length < 6) continue;
-        ctx.beginPath();
-        ctx.rect(0, 0, canvas.width, canvas.height);
-        ctx.moveTo((op[0] + ox) * scaleX, (op[1] + oy) * scaleY);
-        for (let m = 2; m < op.length; m += 2) {
-          ctx.lineTo((op[m] + ox) * scaleX, (op[m + 1] + oy) * scaleY);
-        }
-        ctx.closePath();
-        ctx.clip('evenodd');
+        if (occ.poly.length >= 6) clipOutPoly(occ.poly);
       }
 
       // Clone the single live HTML element onto this sticker using its exact 2D affine UV matrix.
-      ctx.setTransform(
-        d.a * uxScale, d.b * uyScale,
-        d.c * vxScale, d.d * vyScale,
-        (d.e + ox) * scaleX, (d.f + oy) * scaleY,
-      );
-      if (snapshot) {
-        ctx.drawImage(snapshot, 0, 0);
-      } else {
-        ctx.drawElementImage(htmlHost, 0, 0, { preserveElementGeometry: true });
-      }
+      blitSticker(d.a, d.b, d.c, d.d, d.e, d.f);
 
       // Apply subtle directional 3D face shading matching the rest of the cube.
       if (d.lit < 0.72 || d.lit > 0.78) {
@@ -979,6 +1056,15 @@ export function attachHtmlInCanvas(
       if (prev && next && trustedScriptHtml.has(prev)) {
         trustedScriptHtml.add(next);
       }
+    },
+    getHtmlStickerSnapshot(): HTMLCanvasElement | null {
+      if (htmlCacheReady && htmlCacheCanvas && htmlHost) return htmlCacheCanvas;
+      if (active && htmlHost) requestPaint();
+      return null;
+    },
+    onHtmlSnapshot(listener: () => void): () => void {
+      snapshotListeners.add(listener);
+      return () => { snapshotListeners.delete(listener); };
     },
     requestPaint,
   };

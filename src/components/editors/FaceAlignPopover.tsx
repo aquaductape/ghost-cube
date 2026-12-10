@@ -6,8 +6,9 @@
 import { Show, createEffect, createMemo, useContext } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
 import { hexAlpha, stripHexAlpha } from '../../textures/color';
-import { getCssToSvg, loadCssToSvg } from '../../textures/css-svg-loader';
+import { getCssToSvg, isHtmlMarkup, loadCssToSvg } from '../../textures/css-svg-loader';
 import type { ImageSize } from '../../textures/css-svg-loader';
+import { parseHtmlStickerSettings } from '../../textures/html-sticker-compat';
 import { dot } from '../../math';
 import type { Vec2, Vec3 } from '../../math';
 import type { Puzzle } from '../../puzzles/puzzle';
@@ -53,12 +54,22 @@ const KOCIEMBA_FACES: readonly KociembaFaceSpec[] = [
   { shell: 2, code: 'F', name: 'Front', ka: S,  kb: 0,   kc: 0,   kd: S,  ke: X0 + S,          kf: Y0,      mirrorX: false, mirrorY: false },
 ];
 
+interface FaceFitBounds {
+  readonly cx: number;
+  readonly cy: number;
+  readonly sx: number;
+  readonly sy: number;
+}
+
 interface FaceGeometry {
   readonly shell: number;
   readonly border: string;
   readonly center: Vec2;
   readonly plates: readonly string[];
   readonly stickers: readonly string[];
+  readonly stickerPolys: readonly (readonly Vec2[])[];
+  readonly bodyFit: FaceFitBounds;
+  readonly stickerFit: FaceFitBounds;
 }
 
 const GEOM_CACHE = new WeakMap<Puzzle, readonly FaceGeometry[]>();
@@ -75,22 +86,21 @@ function formatPoints(pts: readonly Vec2[]): string {
   return pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
 }
 
-function projectPolyToFace(
+function projectPolyPts(
   verts: readonly Vec3[],
   puzzle: Puzzle,
   piece: Puzzle['pieces'][number],
   uv: { across: Vec3; down: Vec3 },
   spec: KociembaFaceSpec,
-): string {
+): Vec2[] {
   const halfU = Math.abs(dot(uv.across, puzzle.shellHalf));
   const halfV = Math.abs(dot(uv.down, puzzle.shellHalf));
-  const pts: Vec2[] = verts.map((v) => {
+  return verts.map((v) => {
     const p = puzzle.toShellPoint(piece, v);
     const u = (dot(p, uv.across) + halfU) / (halfU * 2);
     const w = (dot(p, uv.down) + halfV) / (halfV * 2);
     return mapPoint(spec, u, w);
   });
-  return formatPoints(pts);
 }
 
 function getKociembaGeometry(puzzle: Puzzle): readonly FaceGeometry[] {
@@ -99,6 +109,15 @@ function getKociembaGeometry(puzzle: Puzzle): readonly FaceGeometry[] {
 
   const platesByShell: string[][] = Array.from({ length: 6 }, () => []);
   const stickersByShell: string[][] = Array.from({ length: 6 }, () => []);
+  const stickerPolysByShell: Vec2[][][] = Array.from({ length: 6 }, () => []);
+  const minU = new Float64Array(6).fill(Infinity);
+  const maxU = new Float64Array(6).fill(-Infinity);
+  const minW = new Float64Array(6).fill(Infinity);
+  const maxW = new Float64Array(6).fill(-Infinity);
+  const minUc = new Float64Array(6).fill(Infinity);
+  const maxUc = new Float64Array(6).fill(-Infinity);
+  const minWc = new Float64Array(6).fill(Infinity);
+  const maxWc = new Float64Array(6).fill(-Infinity);
   const specByShell = new Map(KOCIEMBA_FACES.map((f) => [f.shell, f]));
 
   for (const piece of puzzle.pieces) {
@@ -106,30 +125,90 @@ function getKociembaGeometry(puzzle: Puzzle): readonly FaceGeometry[] {
       if (face.shell < 0) continue;
       const spec = specByShell.get(face.shell);
       if (!spec) continue;
-      const uv = SHELL_UV_UPRIGHT[face.shell];
-      if (face.plate) platesByShell[face.shell].push(projectPolyToFace(face.plate.top, puzzle, piece, uv, spec));
-      if (face.sticker) stickersByShell[face.shell].push(projectPolyToFace(face.sticker.top, puzzle, piece, uv, spec));
+      const s = face.shell;
+      const uv = SHELL_UV_UPRIGHT[s];
+      if (face.plate) {
+        platesByShell[s].push(formatPoints(projectPolyPts(face.plate.top, puzzle, piece, uv, spec)));
+      }
+      if (face.sticker) {
+        const halfU = Math.abs(dot(uv.across, puzzle.shellHalf));
+        const halfV = Math.abs(dot(uv.down, puzzle.shellHalf));
+        const pts: Vec2[] = face.sticker.top.map((v) => {
+          const p = puzzle.toShellPoint(piece, v);
+          const uc = dot(p, uv.across);
+          const wc = dot(p, uv.down);
+          const u = (uc + halfU) / (halfU * 2);
+          const w = (wc + halfV) / (halfV * 2);
+          if (u < minU[s]) minU[s] = u;
+          if (u > maxU[s]) maxU[s] = u;
+          if (w < minW[s]) minW[s] = w;
+          if (w > maxW[s]) maxW[s] = w;
+          if (uc < minUc[s]) minUc[s] = uc;
+          if (uc > maxUc[s]) maxUc[s] = uc;
+          if (wc < minWc[s]) minWc[s] = wc;
+          if (wc > maxWc[s]) maxWc[s] = wc;
+          return mapPoint(spec, u, w);
+        });
+        stickersByShell[s].push(formatPoints(pts));
+        stickerPolysByShell[s].push(pts);
+      }
     }
   }
 
-  const geoms = KOCIEMBA_FACES.map((spec): FaceGeometry => ({
-    shell: spec.shell,
-    border: formatPoints([
-      mapPoint(spec, 0, 0),
-      mapPoint(spec, 1, 0),
-      mapPoint(spec, 1, 1),
-      mapPoint(spec, 0, 1),
-    ]),
-    center: mapPoint(spec, 0.5, 0.5),
-    plates: platesByShell[spec.shell],
-    stickers: stickersByShell[spec.shell],
-  }));
+  const geoms = KOCIEMBA_FACES.map((spec): FaceGeometry => {
+    const s = spec.shell;
+    const uv = SHELL_UV_UPRIGHT[s];
+    const halfU = Math.abs(dot(uv.across, puzzle.shellHalf));
+    const halfV = Math.abs(dot(uv.down, puzzle.shellHalf));
+    const faceSpan = Math.max(halfU, halfV) * 2;
+    const bodyFit: FaceFitBounds = {
+      cx: 0.5,
+      cy: 0.5,
+      sx: faceSpan / (halfU * 2),
+      sy: faceSpan / (halfV * 2),
+    };
+    const hasStickerBounds = minU[s] < maxU[s] && minW[s] < maxW[s];
+    const stickerSpan = hasStickerBounds ? Math.max(maxUc[s] - minUc[s], maxWc[s] - minWc[s]) : faceSpan;
+    const stickerFit: FaceFitBounds = hasStickerBounds
+      ? {
+        cx: (minU[s] + maxU[s]) * 0.5,
+        cy: (minW[s] + maxW[s]) * 0.5,
+        sx: stickerSpan / (halfU * 2),
+        sy: stickerSpan / (halfV * 2),
+      }
+      : bodyFit;
+    return {
+      shell: s,
+      border: formatPoints([
+        mapPoint(spec, 0, 0),
+        mapPoint(spec, 1, 0),
+        mapPoint(spec, 1, 1),
+        mapPoint(spec, 0, 1),
+      ]),
+      center: mapPoint(spec, 0.5, 0.5),
+      plates: platesByShell[s],
+      stickers: stickersByShell[s],
+      stickerPolys: stickerPolysByShell[s],
+      bodyFit,
+      stickerFit,
+    };
+  });
   GEOM_CACHE.set(puzzle, geoms);
   return geoms;
 }
 
-function faceTexMatrix(spec: KociembaFaceSpec, aligned: boolean, rot: number): string {
-  const inv = 1 / STICKER_TEX_SIZE;
+const UNIT_FIT: FaceFitBounds = { cx: 0.5, cy: 0.5, sx: 1, sy: 1 };
+
+function faceTexMatrixCoeffs(
+  spec: KociembaFaceSpec,
+  aligned: boolean,
+  rot: number,
+  texW: number,
+  texH: number,
+  fit: FaceFitBounds = UNIT_FIT,
+): readonly [number, number, number, number, number, number] {
+  const invW = 1 / texW;
+  const invH = 1 / texH;
   const mx = aligned && spec.mirrorX ? -1 : 1;
   const my = aligned && spec.mirrorY ? -1 : 1;
   const q = ((rot % 4) + 4) % 4;
@@ -139,19 +218,25 @@ function faceTexMatrix(spec: KociembaFaceSpec, aligned: boolean, rot: number): s
   else if (q === 2) { r00 = -1; r01 = 0; r10 = 0; r11 = -1; }
   else if (q === 3) { r00 = 0; r01 = 1; r10 = -1; r11 = 0; }
 
-  const m00 = r00 * mx * inv;
-  const m01 = r01 * my * inv;
-  const m10 = r10 * mx * inv;
-  const m11 = r11 * my * inv;
-  const tx = 0.5 - 0.5 * (r00 * mx + r01 * my);
-  const ty = 0.5 - 0.5 * (r10 * mx + r11 * my);
+  const m00 = fit.sx * r00 * mx * invW;
+  const m01 = fit.sx * r01 * my * invH;
+  const m10 = fit.sy * r10 * mx * invW;
+  const m11 = fit.sy * r11 * my * invH;
+  const tx = fit.cx - 0.5 * fit.sx * (r00 * mx + r01 * my);
+  const ty = fit.cy - 0.5 * fit.sy * (r10 * mx + r11 * my);
 
-  const a = spec.ka * m00 + spec.kc * m10;
-  const b = spec.kb * m00 + spec.kd * m10;
-  const c = spec.ka * m01 + spec.kc * m11;
-  const d = spec.kb * m01 + spec.kd * m11;
-  const e = spec.ka * tx + spec.kc * ty + spec.ke;
-  const f = spec.kb * tx + spec.kd * ty + spec.kf;
+  return [
+    spec.ka * m00 + spec.kc * m10,
+    spec.kb * m00 + spec.kd * m10,
+    spec.ka * m01 + spec.kc * m11,
+    spec.kb * m01 + spec.kd * m11,
+    spec.ka * tx + spec.kc * ty + spec.ke,
+    spec.kb * tx + spec.kd * ty + spec.kf,
+  ];
+}
+
+function faceTexMatrix(spec: KociembaFaceSpec, aligned: boolean, rot: number): string {
+  const [a, b, c, d, e, f] = faceTexMatrixCoeffs(spec, aligned, rot, STICKER_TEX_SIZE, STICKER_TEX_SIZE);
   return `matrix(${a.toFixed(5)} ${b.toFixed(5)} ${c.toFixed(5)} ${d.toFixed(5)} ${e.toFixed(2)} ${f.toFixed(2)})`;
 }
 
@@ -268,7 +353,8 @@ export const FaceAlignPopover: VoidComponent<FaceAlignPopoverProps> = (props) =>
     () => {
       void theme.patternRevision();
       return {
-        target: props.target,
+        stickersMode: isStickers(),
+        curRot: rot(),
         stickers: theme.custom.stickers,
         plastic: theme.custom.plastic,
         metallic: theme.custom.metallic,
@@ -280,16 +366,17 @@ export const FaceAlignPopover: VoidComponent<FaceAlignPopoverProps> = (props) =>
         plasticFaceRot: theme.custom.plasticFaceRot ? theme.custom.plasticFaceRot.join(',') : '',
       };
     },
-    () => {
+    ({ stickersMode, curRot }) => {
       const host = netHostEl;
       if (!host) return;
       const custom = theme.getCustomSnapshot();
       const imageSizes = engine.cube.renderer.customImageSizes;
-      const stickersMode = isStickers();
-      const curRot = rot();
 
       const stickerCss = !custom.metallic ? (custom.stickerCss?.trim() || null) : null;
       const plasticCss = !custom.metallic ? (custom.plasticCss?.trim() || null) : null;
+      const stickerIsHtml = Boolean(stickerCss && isHtmlMarkup(stickerCss));
+      const useHtmlCanvas = stickersMode && stickerIsHtml;
+      const htmlFit = stickerIsHtml && stickerCss ? parseHtmlStickerSettings(stickerCss).fit : 'sticker';
       const pAlign = Boolean(custom.plasticAlign);
       const pRot = normalizeFaceRot(custom.plasticFaceRot) ?? ([0, 0, 0, 0, 0, 0] as const);
       const sAlign = Boolean(custom.stickerAlign);
@@ -308,14 +395,22 @@ export const FaceAlignPopover: VoidComponent<FaceAlignPopoverProps> = (props) =>
       const svg = svgEl('svg', {
         class: 'block w-full h-auto overflow-visible',
         viewBox: `0 0 ${VB_W} ${VB_H}`,
-        role: 'group',
-        'aria-label': 'Unfolded Ghost Cube faces',
+        ...(useHtmlCanvas ? { 'aria-hidden': 'true' } : { role: 'group', 'aria-label': 'Unfolded Ghost Cube faces' }),
       });
       const defs = svgEl('defs');
       svg.append(defs);
 
+      const topSvg = useHtmlCanvas
+        ? svgEl('svg', {
+          class: 'absolute inset-0 block w-full h-full overflow-visible',
+          viewBox: `0 0 ${VB_W} ${VB_H}`,
+          role: 'group',
+          'aria-label': 'Unfolded Ghost Cube faces',
+        })
+        : null;
+
       const plasticArt = plasticCss ? mountCssArt(defs, plasticCss, `fa-pl-${seq}`, plArtId, imageSizes) : null;
-      const stickerArt = stickerCss ? mountCssArt(defs, stickerCss, `fa-st-${seq}`, stArtId, imageSizes) : null;
+      const stickerArt = stickerCss && !stickerIsHtml ? mountCssArt(defs, stickerCss, `fa-st-${seq}`, stArtId, imageSizes) : null;
 
       for (let i = 0; i < KOCIEMBA_FACES.length; i++) {
         const spec = KOCIEMBA_FACES[i];
@@ -352,37 +447,42 @@ export const FaceAlignPopover: VoidComponent<FaceAlignPopoverProps> = (props) =>
           plWrap.append(plUseWrap);
           bodyLayer.append(plWrap);
         }
-        faceGroup.append(bodyLayer);
 
-        if (geom.stickers.length) {
-          const stClipId = `fa-stc-${seq}-${geom.shell}`;
-          const stClip = svgEl('clipPath', { id: stClipId });
-          for (const pts of geom.stickers) stClip.append(svgEl('polygon', { points: pts }));
-          defs.append(stClip);
+        if (useHtmlCanvas) {
+          svg.append(bodyLayer);
+        } else {
+          faceGroup.append(bodyLayer);
 
-          const stLayer = svgEl('g', { 'clip-path': `url(#${stClipId})` });
-          if (stickersMode && stickerArt) {
-            if (!stickerArt.mounted) {
-              for (const pts of geom.stickers) {
-                stLayer.append(svgEl('polygon', { points: pts, ...fillAttrs(custom.stickers) }));
+          if (geom.stickers.length) {
+            const stClipId = `fa-stc-${seq}-${geom.shell}`;
+            const stClip = svgEl('clipPath', { id: stClipId });
+            for (const pts of geom.stickers) stClip.append(svgEl('polygon', { points: pts }));
+            defs.append(stClip);
+
+            const stLayer = svgEl('g', { 'clip-path': `url(#${stClipId})` });
+            if (stickersMode && stickerArt) {
+              if (!stickerArt.mounted) {
+                for (const pts of geom.stickers) {
+                  stLayer.append(svgEl('polygon', { points: pts, ...fillAttrs(custom.stickers) }));
+                }
+              } else {
+                const stUseWrap = svgEl('g', { transform: faceTexMatrix(spec, sAlign, sRot[geom.shell]) });
+                stUseWrap.append(makeArtInstance(stickerArt, stArtId));
+                stLayer.append(stUseWrap);
               }
             } else {
-              const stUseWrap = svgEl('g', { transform: faceTexMatrix(spec, sAlign, sRot[geom.shell]) });
-              stUseWrap.append(makeArtInstance(stickerArt, stArtId));
-              stLayer.append(stUseWrap);
+              for (const pts of geom.stickers) {
+                stLayer.append(svgEl('polygon', {
+                  points: pts,
+                  fill: stripHexAlpha(custom.stickers),
+                  'fill-opacity': '0.26',
+                  stroke: 'rgb(0 0 0 / 0.35)',
+                  'stroke-width': '0.75',
+                }));
+              }
             }
-          } else {
-            for (const pts of geom.stickers) {
-              stLayer.append(svgEl('polygon', {
-                points: pts,
-                fill: stripHexAlpha(custom.stickers),
-                'fill-opacity': '0.26',
-                stroke: 'rgb(0 0 0 / 0.35)',
-                'stroke-width': '0.75',
-              }));
-            }
+            faceGroup.append(stLayer);
           }
-          faceGroup.append(stLayer);
         }
 
         faceGroup.append(svgEl('polygon', {
@@ -418,13 +518,74 @@ export const FaceAlignPopover: VoidComponent<FaceAlignPopoverProps> = (props) =>
           }
         });
 
-        svg.append(faceGroup);
+        if (topSvg) topSvg.append(faceGroup);
+        else svg.append(faceGroup);
+      }
+
+      if (useHtmlCanvas && topSvg) {
+        const wrap = document.createElement('div');
+        wrap.className = 'relative';
+        const htmlCanvas = document.createElement('canvas');
+        htmlCanvas.className = 'absolute inset-0 block w-full h-full pointer-events-none';
+        const dpr = Math.min(3, Math.max(2, window.devicePixelRatio || 2));
+        const cw = Math.round(VB_W * dpr);
+        const ch = Math.round(VB_H * dpr);
+        htmlCanvas.width = cw;
+        htmlCanvas.height = ch;
+
+        const paintHtmlNet = (): void => {
+          const c2d = htmlCanvas.getContext('2d');
+          if (!c2d) return;
+          c2d.setTransform(1, 0, 0, 1, 0, 0);
+          c2d.clearRect(0, 0, cw, ch);
+          const snap = engine.htmlInCanvas.getHtmlStickerSnapshot();
+          const sxC = cw / VB_W;
+          const syC = ch / VB_H;
+          for (let i = 0; i < KOCIEMBA_FACES.length; i++) {
+            const spec = KOCIEMBA_FACES[i];
+            const geom = geoms[i];
+            if (!geom.stickerPolys.length) continue;
+            c2d.save();
+            c2d.beginPath();
+            for (const poly of geom.stickerPolys) {
+              if (poly.length < 3) continue;
+              c2d.moveTo(poly[0][0] * sxC, poly[0][1] * syC);
+              for (let p = 1; p < poly.length; p++) {
+                c2d.lineTo(poly[p][0] * sxC, poly[p][1] * syC);
+              }
+              c2d.closePath();
+            }
+            c2d.clip();
+            if (snap && snap.width > 0 && snap.height > 0) {
+              const fitBounds = htmlFit === 'sticker' ? geom.stickerFit : geom.bodyFit;
+              const [a, b, c, d, e, f] = faceTexMatrixCoeffs(
+                spec, sAlign, sRot[geom.shell], snap.width, snap.height, fitBounds,
+              );
+              c2d.setTransform(a * sxC, b * syC, c * sxC, d * syC, e * sxC, f * syC);
+              c2d.drawImage(snap, 0, 0);
+            } else {
+              c2d.fillStyle = stripHexAlpha(custom.stickers);
+              c2d.fillRect(0, 0, cw, ch);
+            }
+            c2d.restore();
+          }
+        };
+
+        wrap.append(svg, htmlCanvas, topSvg);
+        host.replaceChildren(wrap);
+        paintHtmlNet();
+        const unsub = engine.htmlInCanvas.onHtmlSnapshot(paintHtmlNet);
+        if (restoreShell !== null) {
+          host.querySelector<SVGElement>(`.fa-face[data-shell="${restoreShell}"]`)?.focus();
+        }
+        return () => { unsub(); };
       }
 
       host.replaceChildren(svg);
       if (restoreShell !== null) {
         host.querySelector<SVGElement>(`.fa-face[data-shell="${restoreShell}"]`)?.focus();
       }
+      return undefined;
     },
   );
 

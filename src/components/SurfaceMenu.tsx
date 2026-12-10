@@ -153,7 +153,7 @@ export const SurfaceMenu: VoidComponent = () => {
       engine.htmlInCanvas.allowHtmlScripts(trimmed);
       if (theme.theme() !== 'custom') theme.applyTheme('custom');
       theme.applyCustom(
-        { stickers: '#f5f6f8', stickerCss: trimmed, metallic: false, stickerEdge: theme.custom.stickerEdge === 'folded' ? null : theme.custom.stickerEdge },
+        { stickers: '#f5f6f8', stickerCss: trimmed, metallic: false },
         { immediateFavicon: commit },
       );
       return;
@@ -447,16 +447,16 @@ export const SurfaceMenu: VoidComponent = () => {
             type="button"
             id="surface-edge-folded"
             class={BTN_PILL}
-            disabled={!activeCss() || isHtmlMarkup(activeCss() ?? '')}
+            disabled={!activeCss()}
             aria-pressed={ariaBool(edgeMode() === 'folded')}
             title={
-              activeCss() && !isHtmlMarkup(activeCss() ?? '')
+              activeCss()
                 ? 'Fold pattern seamlessly around raised 3D edge'
                 : 'Paste a CSS/SVG pattern to fold onto edge'
             }
             onClick={() => {
               const css = activeCss();
-              if (!css || isHtmlMarkup(css)) return;
+              if (!css) return;
               if (theme.theme() !== 'custom') theme.applyTheme('custom');
               if (isEdgeColorOpen()) theme.closePopover();
               theme.applyCustom(

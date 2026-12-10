@@ -54,10 +54,27 @@ export interface ShadowScene {
   readonly opacity: number;
 }
 
+export interface HtmlStickerWall {
+  readonly poly: Float32Array;
+  readonly minX: number;
+  readonly minY: number;
+  readonly maxX: number;
+  readonly maxY: number;
+  readonly a: number;
+  readonly b: number;
+  readonly c: number;
+  readonly d: number;
+  readonly e: number;
+  readonly f: number;
+  readonly shadeFill: string;
+  readonly shadeAlpha: number;
+}
+
 export interface HtmlStickerDraw {
   readonly pieceIndex: number;
   readonly faceIndex: number;
   readonly orderIndex: number;
+  readonly isBack?: boolean;
   readonly poly: Float32Array;
   readonly minX: number;
   readonly minY: number;
@@ -71,6 +88,7 @@ export interface HtmlStickerDraw {
   readonly f: number;
   readonly lit: number;
   readonly opacity: number;
+  readonly walls?: readonly HtmlStickerWall[];
 }
 
 export interface HtmlOccluderHull {
@@ -80,6 +98,7 @@ export interface HtmlOccluderHull {
   readonly maxX: number;
   readonly maxY: number;
   readonly poly: Float32Array;
+  readonly bodyPoly?: Float32Array;
 }
 
 export interface HtmlStickerScene {
@@ -98,6 +117,7 @@ export const FLOOR_Y = -2.85;               // horizontal shadow plane under the
 const SHADOW_SLANT_X = (-LIGHT[0] / LIGHT[1]) * 0.05;
 const SHADOW_SLANT_Z = (-LIGHT[2] / LIGHT[1]) * 0.05;
 const NONE: Vec3 = [0, 0, 0];
+const EMPTY_POLY = new Float32Array(0);
 
 // A finish. Colours are functions of how brightly a face is lit, from 0 to 1.
 type Shade = (lit: number) => string;
@@ -3221,12 +3241,26 @@ export class Renderer {
           } else if (face.plate) {
             for (const v of face.plate.top) pts.push(this.project(add(mat3.apply(world, v), shift)));
           }
-          if (face.sticker) {
-            const lift = beveledPlastic ? this.#puzzle.bevelLift : 0;
-            for (const v of face.sticker.top) {
-              const sv = lift ? add(v, scale(face.normal, lift)) : v;
-              pts.push(this.project(add(mat3.apply(world, sv), shift)));
+        }
+        // For folded HTML stickers, capture the body-only hull (without raised stickers)
+        // so back-peeking folded rims clip cleanly behind their own piece's plastic faces.
+        let bodyPoly: Float32Array | undefined;
+        if (this.#custom.stickerEdge === 'folded' && pts.length >= 3) {
+          const bch = hull(pts);
+          if (bch.length >= 3) {
+            bodyPoly = new Float32Array(bch.length * 2);
+            for (let i = 0; i < bch.length; i++) {
+              bodyPoly[i * 2] = bch[i][0];
+              bodyPoly[i * 2 + 1] = bch[i][1];
             }
+          }
+        }
+        for (const face of piece.faces) {
+          if (face.shell < 0 || !face.sticker) continue;
+          const lift = beveledPlastic ? this.#puzzle.bevelLift : 0;
+          for (const v of face.sticker.top) {
+            const sv = lift ? add(v, scale(face.normal, lift)) : v;
+            pts.push(this.project(add(mat3.apply(world, sv), shift)));
           }
         }
         const ch = pts.length >= 3 ? hull(pts) : [];
@@ -3242,7 +3276,7 @@ export class Renderer {
             if (hy < minY) minY = hy;
             if (hy > maxY) maxY = hy;
           }
-          this.#htmlPieceHulls[p] = { minX, minY, maxX, maxY, poly };
+          this.#htmlPieceHulls[p] = { minX, minY, maxX, maxY, poly, bodyPoly };
         } else {
           this.#htmlPieceHulls[p] = null;
         }
@@ -4456,8 +4490,11 @@ export class Renderer {
           isDarkSticker && stickerOnLightPlastic ? (isLight ? 0.74 : 0.64) : (isDarkSticker ? 0.9 : stickerEdgeDark),
         ),
       };
-    const stickerShown = !!node.sticker && !!face.sticker
-      && this.#drawTile(
+    const htmlFolded = this.#hasActiveStickerHtml
+      && this.#theme === 'custom'
+      && this.#custom.stickerEdge === 'folded';
+    const stickerMode: TileMode = node.sticker && face.sticker
+      ? this.#drawTile(
         node.sticker, face.sticker, face.normal, false, facing, lit, stickerShades, world, stickerShift,
         this.#hasActiveStickerCss ? this.#stickerSlot : null,
         Boolean(this.#custom.stickerAlign),
@@ -4466,68 +4503,137 @@ export class Renderer {
         stickerInsetLocal,
         this.#theme === 'custom' ? (this.#custom.stickerEdge ?? null) : null,
         useStickerSheen,
-      ) === 'front';
-    if (stickerShown && node.sticker && face.sticker && this.#hasActiveStickerHtml && face.shell >= 0) {
+        htmlFolded,
+      )
+      : 'hidden';
+    const stickerShown = stickerMode === 'front';
+    if ((stickerShown || (stickerMode === 'back' && htmlFolded)) && node.sticker && face.sticker && this.#hasActiveStickerHtml && face.shell >= 0) {
       const htmlFrame = this.#custom.stickerInset && node.sticker.localFrame
         ? node.sticker.localFrame
         : this.#tileFrame(node.sticker, Boolean(this.#custom.stickerAlign), sRot, this.#htmlStickerFit === 'sticker');
       if (htmlFrame) {
         const { origin, across, down, u0, v0, pxPerCubie } = htmlFrame;
-        const step = 0.25;
-        const pxPerStep = step * pxPerCubie;
-        const ox = origin[0], oy = origin[1], oz = origin[2];
-        const fsx = stickerShift[0], fsy = stickerShift[1], fsz = stickerShift[2];
-        const focal = this.focal;
-        const os = focal / (CAMERA - (m6 * ox + m7 * oy + m8 * oz + fsz));
-        const opx = (m0 * ox + m1 * oy + m2 * oz + fsx) * os;
-        const opy = -(m3 * ox + m4 * oy + m5 * oz + fsy) * os;
-
-        const ax3 = ox + across[0] * step, ay3 = oy + across[1] * step, az3 = oz + across[2] * step;
-        const as = focal / (CAMERA - (m6 * ax3 + m7 * ay3 + m8 * az3 + fsz));
-        const apx = (m0 * ax3 + m1 * ay3 + m2 * az3 + fsx) * as;
-        const apy = -(m3 * ax3 + m4 * ay3 + m5 * az3 + fsy) * as;
-
-        const dx3 = ox + down[0] * step, dy3 = oy + down[1] * step, dz3 = oz + down[2] * step;
-        const ds = focal / (CAMERA - (m6 * dx3 + m7 * dy3 + m8 * dz3 + fsz));
-        const dpx = (m0 * dx3 + m1 * dy3 + m2 * dz3 + fsx) * ds;
-        const dpy = -(m3 * dx3 + m4 * dy3 + m5 * dz3 + fsy) * ds;
-
-        const uvA = (apx - opx) / pxPerStep;
-        const uvB = (apy - opy) / pxPerStep;
-        const uvC = (dpx - opx) / pxPerStep;
-        const uvD = (dpy - opy) / pxPerStep;
-        const uvE = opx - u0 * uvA - v0 * uvC;
-        const uvF = opy - u0 * uvB - v0 * uvD;
-
-        const topLen = face.sticker.top.length;
-        const spots = this.#spots;
-        const poly = new Float32Array(topLen * 2);
-        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-        for (let i = 0, j = 0; i < topLen; i++, j += 2) {
-          const px = spots[j], py = spots[j + 1];
-          poly[j] = px;
-          poly[j + 1] = py;
-          if (px < minX) minX = px;
-          if (px > maxX) maxX = px;
-          if (py < minY) minY = py;
-          if (py > maxY) maxY = py;
+        const tileEdges = htmlFolded ? this.#ensureTileEdges(node.sticker, face.sticker, face.normal) : null;
+        const halfTex = STICKER_TEX_SIZE * 0.5;
+        let foldScale = 1;
+        if (htmlFolded && tileEdges && tileEdges.height > 1e-6) {
+          const foldPx = tileEdges.height * pxPerCubie;
+          const marginPx = this.#custom.stickerInset ? foldPx + 3 : foldPx + 2.5;
+          foldScale = (halfTex + marginPx) / halfTex;
         }
-        this.#htmlPieceDraws[node.sticker.pieceIndex].push({
-          pieceIndex: node.sticker.pieceIndex,
-          faceIndex: node.sticker.faceIndex,
-          poly,
-          minX,
-          minY,
-          maxX,
-          maxY,
-          a: uvA,
-          b: uvB,
-          c: uvC,
-          d: uvD,
-          e: uvE,
-          f: uvF,
-          lit,
-        });
+
+        let uvA = 0, uvB = 0, uvC = 0, uvD = 0, uvE = 0, uvF = 0;
+        if (stickerShown) {
+          const step = 0.25;
+          const pxPerStep = step * pxPerCubie;
+          const ox = origin[0], oy = origin[1], oz = origin[2];
+          const fsx = stickerShift[0], fsy = stickerShift[1], fsz = stickerShift[2];
+          const focal = this.focal;
+          const os = focal / (CAMERA - (m6 * ox + m7 * oy + m8 * oz + fsz));
+          const opx = (m0 * ox + m1 * oy + m2 * oz + fsx) * os;
+          const opy = -(m3 * ox + m4 * oy + m5 * oz + fsy) * os;
+
+          const ax3 = ox + across[0] * step, ay3 = oy + across[1] * step, az3 = oz + across[2] * step;
+          const as = focal / (CAMERA - (m6 * ax3 + m7 * ay3 + m8 * az3 + fsz));
+          const apx = (m0 * ax3 + m1 * ay3 + m2 * az3 + fsx) * as;
+          const apy = -(m3 * ax3 + m4 * ay3 + m5 * az3 + fsy) * as;
+
+          const dx3 = ox + down[0] * step, dy3 = oy + down[1] * step, dz3 = oz + down[2] * step;
+          const ds = focal / (CAMERA - (m6 * dx3 + m7 * dy3 + m8 * dz3 + fsz));
+          const dpx = (m0 * dx3 + m1 * dy3 + m2 * dz3 + fsx) * ds;
+          const dpy = -(m3 * dx3 + m4 * dy3 + m5 * dz3 + fsy) * ds;
+
+          const rawA = (apx - opx) / pxPerStep;
+          const rawB = (apy - opy) / pxPerStep;
+          const rawC = (dpx - opx) / pxPerStep;
+          const rawD = (dpy - opy) / pxPerStep;
+          const rawE = opx - u0 * rawA - v0 * rawC;
+          const rawF = opy - u0 * rawB - v0 * rawD;
+
+          if (foldScale !== 1) {
+            const oneMinusS = 1 - foldScale;
+            uvA = rawA * foldScale;
+            uvB = rawB * foldScale;
+            uvC = rawC * foldScale;
+            uvD = rawD * foldScale;
+            uvE = rawE + (rawA * halfTex + rawC * halfTex) * oneMinusS;
+            uvF = rawF + (rawB * halfTex + rawD * halfTex) * oneMinusS;
+          } else {
+            uvA = rawA;
+            uvB = rawB;
+            uvC = rawC;
+            uvD = rawD;
+            uvE = rawE;
+            uvF = rawF;
+          }
+        }
+
+        const walls = htmlFolded && tileEdges && tileEdges.height > 1e-6
+          ? this.#buildHtmlFoldedWalls(
+            tileEdges, face.sticker, stickerMode, facing, htmlFrame, foldScale,
+            uvA, uvB, uvC, uvD, uvE, uvF, world, stickerShift,
+          )
+          : undefined;
+
+        if (stickerShown) {
+          const topLen = face.sticker.top.length;
+          const spots = this.#spots;
+          const poly = new Float32Array(topLen * 2);
+          let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+          for (let i = 0, j = 0; i < topLen; i++, j += 2) {
+            const px = spots[j], py = spots[j + 1];
+            poly[j] = px;
+            poly[j + 1] = py;
+            if (px < minX) minX = px;
+            if (px > maxX) maxX = px;
+            if (py < minY) minY = py;
+            if (py > maxY) maxY = py;
+          }
+          this.#htmlPieceDraws[node.sticker.pieceIndex].push({
+            pieceIndex: node.sticker.pieceIndex,
+            faceIndex: node.sticker.faceIndex,
+            poly,
+            minX,
+            minY,
+            maxX,
+            maxY,
+            a: uvA,
+            b: uvB,
+            c: uvC,
+            d: uvD,
+            e: uvE,
+            f: uvF,
+            lit,
+            walls: walls && walls.length > 0 ? walls : undefined,
+          });
+        } else if (walls && walls.length > 0) {
+          let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+          for (let i = 0; i < walls.length; i++) {
+            const w = walls[i];
+            if (w.minX < minX) minX = w.minX;
+            if (w.maxX > maxX) maxX = w.maxX;
+            if (w.minY < minY) minY = w.minY;
+            if (w.maxY > maxY) maxY = w.maxY;
+          }
+          this.#htmlPieceDraws[node.sticker.pieceIndex].push({
+            pieceIndex: node.sticker.pieceIndex,
+            faceIndex: node.sticker.faceIndex,
+            isBack: true,
+            poly: EMPTY_POLY,
+            minX,
+            minY,
+            maxX,
+            maxY,
+            a: 0,
+            b: 0,
+            c: 0,
+            d: 0,
+            e: 0,
+            f: 0,
+            lit,
+            walls,
+          });
+        }
       }
     }
     if (stickerShown && node.sticker && face.sticker && useStickerSheen) {
@@ -4539,6 +4645,338 @@ export class Renderer {
       this.#hideTileChamfer(node.sticker);
     }
     return stickerShown;
+  }
+
+  // Build true 3D folded sidewalls for a live HTML sticker using the projected
+  // top/base vertices already populated in `this.#spots` by `#drawTile`.
+  #buildHtmlFoldedWalls(
+    tileEdges: TileEdgeGeom,
+    tile: Tile,
+    mode: TileMode,
+    facing: number,
+    frame: StickerFrame,
+    foldScale: number,
+    uvA: number,
+    uvB: number,
+    uvC: number,
+    uvD: number,
+    uvE: number,
+    uvF: number,
+    world: Mat3,
+    shift: Vec3,
+  ): HtmlStickerWall[] {
+    const walls: HtmlStickerWall[] = [];
+    const c = tileEdges.count;
+    if (c <= 0) return walls;
+    const vis = this.#wallVis;
+    const {
+      i0: ei0, i1: ei1, len: elen, sideOf,
+      ox: eoxArr, oy: eoyArr, oz: eozArr,
+      mx: emxArr, my: emyArr, mz: emzArr,
+    } = tileEdges;
+    const m0 = world[0], m1 = world[1], m2 = world[2];
+    const m3 = world[3], m4 = world[4], m5 = world[5];
+    const m6 = world[6], m7 = world[7], m8 = world[8];
+    const sx = shift[0], sy = shift[1], sz = shift[2];
+    const spots = this.#spots;
+    const top = tile.top;
+    const topLen = top.length;
+
+    let anyVis = false;
+    for (let k = 0; k < c; k++) {
+      const lox = eoxArr[k], loy = eoyArr[k], loz = eozArr[k];
+      const wox = m0 * lox + m1 * loy + m2 * loz;
+      const woy = m3 * lox + m4 * loy + m5 * loz;
+      const woz = m6 * lox + m7 * loy + m8 * loz;
+      const lmx = emxArr[k], lmy = emyArr[k], lmz = emzArr[k];
+      const vx = m0 * lmx + m1 * lmy + m2 * lmz + sx;
+      const vy = m3 * lmx + m4 * lmy + m5 * lmz + sy;
+      const vz = m6 * lmx + m7 * lmy + m8 * lmz + sz;
+      const v = (wox * -vx + woy * -vy + woz * (CAMERA - vz)) > 1e-5 ? 1 : 0;
+      vis[k] = v;
+      if (v) anyVis = true;
+    }
+    if (!anyVis) return walls;
+
+    const grpStart = this.#grpStart;
+    const grpCount = this.#grpCount;
+    const grpAnchor = this.#grpAnchor;
+    let numGroups = 0;
+    let runStart = -1;
+    for (let k = 0; k < c; k++) {
+      if (vis[k] && !vis[(k + c - 1) % c]) {
+        runStart = k;
+        break;
+      }
+    }
+    if (runStart < 0) {
+      runStart = 0;
+      for (let k = 0; k < c; k++) {
+        if (sideOf[k] !== sideOf[(k + c - 1) % c]) {
+          runStart = k;
+          break;
+        }
+      }
+    }
+    let step = 0;
+    while (step < c && numGroups < 32) {
+      const k0 = (runStart + step) % c;
+      if (!vis[k0]) {
+        step++;
+        continue;
+      }
+      const side = sideOf[k0];
+      let cnt = 1;
+      let bestK = k0;
+      let bestLen = elen[k0];
+      let prevK = k0;
+      while (step + cnt < c) {
+        const kn = (runStart + step + cnt) % c;
+        if (!vis[kn] || sideOf[kn] !== side || ei1[prevK] !== ei0[kn]) break;
+        if (elen[kn] > bestLen) {
+          bestLen = elen[kn];
+          bestK = kn;
+        }
+        prevK = kn;
+        cnt++;
+      }
+      grpStart[numGroups] = k0;
+      grpCount[numGroups] = cnt;
+      grpAnchor[numGroups] = bestK;
+      numGroups++;
+      step += cnt;
+    }
+
+    const { origin, across, down, u0, v0, pxPerCubie } = frame;
+    const foldCenter = STICKER_TEX_SIZE * 0.5;
+    const invScale = 1 / foldScale;
+    const uvDet = uvA * uvD - uvB * uvC;
+    const useCreaseSnap = mode === 'front' && facing > 0.05 && Math.abs(uvDet) > 1e-4;
+    const invUvDet = useCreaseSnap ? 1 / uvDet : 0;
+    const foldFactor = tileEdges.height * pxPerCubie * invScale;
+    const ux = across[0], uy = across[1], uz = across[2];
+    const dxAxis = down[0], dyAxis = down[1], dzAxis = down[2];
+    const orx = origin[0], ory = origin[1], orz = origin[2];
+
+    for (let g = 0; g < numGroups; g++) {
+      const gStart = grpStart[g];
+      const gCount = grpCount[g];
+      const anchor = grpAnchor[g];
+      const lastEdge = (gStart + gCount - 1) % c;
+
+      let aIdx = ei0[anchor];
+      let bIdx = ei1[anchor];
+      let tx0 = spots[aIdx * 2];
+      let ty0 = spots[aIdx * 2 + 1];
+      let tx1 = spots[bIdx * 2];
+      let ty1 = spots[bIdx * 2 + 1];
+      let bx0 = spots[(topLen + aIdx) * 2];
+      let by0 = spots[(topLen + aIdx) * 2 + 1];
+      let bx1 = spots[(topLen + bIdx) * 2];
+      let by1 = spots[(topLen + bIdx) * 2 + 1];
+      let etx = tx1 - tx0;
+      let ety = ty1 - ty0;
+      let eox = ((bx0 - tx0) + (bx1 - tx1)) * 0.5;
+      let eoy = ((by0 - ty0) + (by1 - ty1)) * 0.5;
+
+      if (Math.abs(etx * eoy - ety * eox) < 0.02 && gCount > 1) {
+        aIdx = ei0[gStart];
+        bIdx = ei1[lastEdge];
+        tx0 = spots[aIdx * 2];
+        ty0 = spots[aIdx * 2 + 1];
+        tx1 = spots[bIdx * 2];
+        ty1 = spots[bIdx * 2 + 1];
+        bx0 = spots[(topLen + aIdx) * 2];
+        by0 = spots[(topLen + aIdx) * 2 + 1];
+        bx1 = spots[(topLen + bIdx) * 2];
+        by1 = spots[(topLen + bIdx) * 2 + 1];
+        etx = tx1 - tx0;
+        ety = ty1 - ty0;
+        eox = ((bx0 - tx0) + (bx1 - tx1)) * 0.5;
+        eoy = ((by0 - ty0) + (by1 - ty1)) * 0.5;
+      }
+      if (Math.abs(etx * eoy - ety * eox) < 0.02) continue;
+
+      const lox = eoxArr[anchor], loy = eoyArr[anchor], loz = eozArr[anchor];
+      const duO = (lox * ux + loy * uy + loz * uz) * foldFactor;
+      const dvO = (lox * dxAxis + loy * dyAxis + loz * dzAxis) * foldFactor;
+
+      let u0c: number, v0c: number, u1c: number, v1c: number;
+      if (useCreaseSnap) {
+        const rx0 = tx0 - uvE, ry0 = ty0 - uvF;
+        u0c = (uvD * rx0 - uvC * ry0) * invUvDet;
+        v0c = (-uvB * rx0 + uvA * ry0) * invUvDet;
+        const rx1 = tx1 - uvE, ry1 = ty1 - uvF;
+        u1c = (uvD * rx1 - uvC * ry1) * invUvDet;
+        v1c = (-uvB * rx1 + uvA * ry1) * invUvDet;
+      } else {
+        const p0 = top[aIdx], p1 = top[bIdx];
+        const d0x = p0[0] - orx, d0y = p0[1] - ory, d0z = p0[2] - orz;
+        const uG0 = u0 + (d0x * ux + d0y * uy + d0z * uz) * pxPerCubie;
+        const vG0 = v0 + (d0x * dxAxis + d0y * dyAxis + d0z * dzAxis) * pxPerCubie;
+        u0c = foldCenter + (uG0 - foldCenter) * invScale;
+        v0c = foldCenter + (vG0 - foldCenter) * invScale;
+        const d1x = p1[0] - orx, d1y = p1[1] - ory, d1z = p1[2] - orz;
+        const uG1 = u0 + (d1x * ux + d1y * uy + d1z * uz) * pxPerCubie;
+        const vG1 = v0 + (d1x * dxAxis + d1y * dyAxis + d1z * dzAxis) * pxPerCubie;
+        u1c = foldCenter + (uG1 - foldCenter) * invScale;
+        v1c = foldCenter + (vG1 - foldCenter) * invScale;
+      }
+
+      let duT = u1c - u0c;
+      let dvT = v1c - v0c;
+      let detW = duT * dvO - dvT * duO;
+      if (Math.abs(detW) < 1e-6) {
+        const p0 = top[aIdx], p1 = top[bIdx];
+        const d0x = p0[0] - orx, d0y = p0[1] - ory, d0z = p0[2] - orz;
+        const uG0 = u0 + (d0x * ux + d0y * uy + d0z * uz) * pxPerCubie;
+        const vG0 = v0 + (d0x * dxAxis + d0y * dyAxis + d0z * dzAxis) * pxPerCubie;
+        u0c = foldCenter + (uG0 - foldCenter) * invScale;
+        v0c = foldCenter + (vG0 - foldCenter) * invScale;
+        const d1x = p1[0] - orx, d1y = p1[1] - ory, d1z = p1[2] - orz;
+        const uG1 = u0 + (d1x * ux + d1y * uy + d1z * uz) * pxPerCubie;
+        const vG1 = v0 + (d1x * dxAxis + d1y * dyAxis + d1z * dzAxis) * pxPerCubie;
+        u1c = foldCenter + (uG1 - foldCenter) * invScale;
+        v1c = foldCenter + (vG1 - foldCenter) * invScale;
+        duT = u1c - u0c;
+        dvT = v1c - v0c;
+        detW = duT * dvO - dvT * duO;
+        if (Math.abs(detW) < 1e-6) continue;
+      }
+
+      const invDetW = 1 / detW;
+      const wa = (etx * dvO - eox * dvT) * invDetW;
+      const wc = (-etx * duO + eox * duT) * invDetW;
+      const wb = (ety * dvO - eoy * dvT) * invDetW;
+      const wd = (-ety * duO + eoy * duT) * invDetW;
+      const we = tx0 - wa * u0c - wc * v0c;
+      const wf = ty0 - wb * u0c - wd * v0c;
+
+      let startTuckX = 0, startTuckY = 0;
+      let endTuckX = 0, endTuckY = 0;
+      const gEndVert = ei1[lastEdge];
+      const gStartVert = ei0[gStart];
+      if (g + 1 < numGroups) {
+        const nextEdge = grpStart[g + 1];
+        if (ei0[nextEdge] === gEndVert) {
+          const nVert = ei1[nextEdge];
+          const ndx = spots[nVert * 2] - spots[gEndVert * 2];
+          const ndy = spots[nVert * 2 + 1] - spots[gEndVert * 2 + 1];
+          const nlen = Math.hypot(ndx, ndy);
+          if (nlen > 1e-3) {
+            const tuck = Math.min(0.45, nlen * 0.45) / nlen;
+            endTuckX = ndx * tuck;
+            endTuckY = ndy * tuck;
+          }
+        }
+      }
+      if (g === 0 && numGroups > 1) {
+        const prevLastEdge = (grpStart[numGroups - 1] + grpCount[numGroups - 1] - 1) % c;
+        if (ei1[prevLastEdge] === gStartVert) {
+          const pVert = ei0[prevLastEdge];
+          const pdx = spots[pVert * 2] - spots[gStartVert * 2];
+          const pdy = spots[pVert * 2 + 1] - spots[gStartVert * 2 + 1];
+          const plen = Math.hypot(pdx, pdy);
+          if (plen > 1e-3) {
+            const tuck = Math.min(0.45, plen * 0.45) / plen;
+            startTuckX = pdx * tuck;
+            startTuckY = pdy * tuck;
+          }
+        }
+      }
+
+      const vertCount = gCount + 1;
+      const padTop = mode === 'front';
+      const wallPoly = new Float32Array(vertCount * 4);
+      let wMinX = Infinity, wMinY = Infinity, wMaxX = -Infinity, wMaxY = -Infinity;
+      let wi = 0;
+      for (let j = 0; j < vertCount; j++) {
+        const vIdx = j < gCount ? ei0[(gStart + j) % c] : ei1[lastEdge];
+        let px = spots[vIdx * 2];
+        let py = spots[vIdx * 2 + 1];
+        if (padTop) {
+          const bvx = spots[(topLen + vIdx) * 2];
+          const bvy = spots[(topLen + vIdx) * 2 + 1];
+          const vh = Math.hypot(px - bvx, py - bvy);
+          if (vh > 1e-3) {
+            const pad = Math.min(0.55, vh * 0.45 + 0.15) / vh;
+            px += (px - bvx) * pad;
+            py += (py - bvy) * pad;
+          }
+        }
+        if (j === 0) { px += startTuckX; py += startTuckY; }
+        else if (j === gCount) { px += endTuckX; py += endTuckY; }
+        wallPoly[wi++] = px;
+        wallPoly[wi++] = py;
+        if (px < wMinX) wMinX = px;
+        if (px > wMaxX) wMaxX = px;
+        if (py < wMinY) wMinY = py;
+        if (py > wMaxY) wMaxY = py;
+      }
+      for (let j = gCount; j >= 0; j--) {
+        const vIdx = j < gCount ? ei0[(gStart + j) % c] : ei1[lastEdge];
+        let px = spots[(topLen + vIdx) * 2];
+        let py = spots[(topLen + vIdx) * 2 + 1];
+        if (j === 0) { px += startTuckX; py += startTuckY; }
+        else if (j === gCount) { px += endTuckX; py += endTuckY; }
+        wallPoly[wi++] = px;
+        wallPoly[wi++] = py;
+        if (px < wMinX) wMinX = px;
+        if (px > wMaxX) wMaxX = px;
+        if (py < wMinY) wMinY = py;
+        if (py > wMaxY) wMaxY = py;
+      }
+
+      const wox = m0 * lox + m1 * loy + m2 * loz;
+      const woy = m3 * lox + m4 * loy + m5 * loz;
+      const woz = m6 * lox + m7 * loy + m8 * loz;
+      const wallLit = Math.max(0, wox * LIGHT[0] + woy * LIGHT[1] + woz * LIGHT[2]);
+      const env = activeMetallicEnv;
+      let darkAlpha = wallLit < 0.84
+        ? 0.05 + ((0.84 - wallLit) / 0.84) * (env === 'dark' ? 0.52 : 0.39)
+        : 0.05 * (1 - (wallLit - 0.84) / 0.16);
+      let specAlpha = 0;
+      if (env !== 'default') {
+        const wmx = m0 * emxArr[anchor] + m1 * emyArr[anchor] + m2 * emzArr[anchor] + sx;
+        const wmy = m3 * emxArr[anchor] + m4 * emyArr[anchor] + m5 * emzArr[anchor] + sy;
+        const wmz = m6 * emxArr[anchor] + m7 * emyArr[anchor] + m8 * emzArr[anchor] + sz;
+        const invW = 1 / (Math.hypot(-wmx, -wmy, CAMERA - wmz) || 1);
+        const wvx = -wmx * invW, wvy = -wmy * invW, wvz = (CAMERA - wmz) * invW;
+        let hx1 = LIGHT[0] + wvx, hy1 = LIGHT[1] + wvy, hz1 = LIGHT[2] + wvz;
+        const inv1 = 1 / (Math.hypot(hx1, hy1, hz1) || 1);
+        hx1 *= inv1; hy1 *= inv1; hz1 *= inv1;
+        const ndh1 = Math.max(0, wox * hx1 + woy * hy1 + woz * hz1);
+        let hx2 = RIM_LIGHT[0] + wvx, hy2 = RIM_LIGHT[1] + wvy, hz2 = RIM_LIGHT[2] + wvz;
+        const inv2 = 1 / (Math.hypot(hx2, hy2, hz2) || 1);
+        hx2 *= inv2; hy2 *= inv2; hz2 *= inv2;
+        const ndh2 = Math.max(0, wox * hx2 + woy * hy2 + woz * hz2);
+        const ndv = Math.max(0, wox * wvx + woy * wvy + woz * wvz);
+        const f = 1 - ndv;
+        const fresnel = 0.05 + 0.95 * f * f * f;
+        const spec = Math.pow(ndh1, 28) * 0.42 + Math.pow(ndh2, 26) * 0.20 + fresnel * wallLit * 0.18;
+        if (spec > 0.12) {
+          specAlpha = clamp((spec - 0.10) * 0.46, 0, 0.28);
+          darkAlpha = 0;
+        }
+      }
+
+      walls.push({
+        poly: wallPoly,
+        minX: wMinX,
+        minY: wMinY,
+        maxX: wMaxX,
+        maxY: wMaxY,
+        a: wa,
+        b: wb,
+        c: wc,
+        d: wd,
+        e: we,
+        f: wf,
+        shadeFill: specAlpha > 0.005 ? '#fff' : '#000',
+        shadeAlpha: specAlpha > 0.005 ? specAlpha : darkAlpha,
+      });
+    }
+    return walls;
   }
 
   // Return the UV frame for an outer tile, lazily rotating `q` clockwise 90° turns
@@ -4596,6 +5034,7 @@ export class Renderer {
     world: Mat3, shift: Vec3, texSlot: CssTexSlot | null, aligned: boolean, faceRot: number,
     insetContour: boolean, insetLocal: boolean, edge: SurfaceEdge,
     deferTopFill = false,
+    hideSolidRim = false,
   ): TileMode {
     const mode: TileMode = facing > 1e-6 ? 'front' : !flat && facing > -RIM_LIMIT ? 'back' : 'hidden';
     const wantTexMode: TileTexMode | null = insetContour && node.insetFrame && node.insetArt
@@ -4614,15 +5053,16 @@ export class Renderer {
         : this.#tileFrame(node, aligned, faceRot);
     const useTex = mode === 'front' && !flat && frame !== null && wantTexMode !== null;
     const useTexRim = (mode === 'front' || mode === 'back') && !flat && frame !== null && wantTexRim;
+    const suppressSolidRim = useTexRim || hideSolidRim;
     if (mode !== node.mode) {
       node.mode = mode;
       node.top.style.display = mode === 'front' ? '' : 'none';
-      node.side.style.display = mode === 'front' && !flat && !useTexRim ? '' : 'none';
-      node.under.style.display = mode === 'back' && !useTexRim ? '' : 'none';
+      node.side.style.display = mode === 'front' && !flat && !suppressSolidRim ? '' : 'none';
+      node.under.style.display = mode === 'back' && !suppressSolidRim ? '' : 'none';
     } else if (mode === 'front' && !flat) {
-      show(node.side, !useTexRim);
+      show(node.side, !suppressSolidRim);
     } else if (mode === 'back') {
-      show(node.under, !useTexRim);
+      show(node.under, !suppressSolidRim);
     }
     if (!useTex && node.tex?.shown) {
       node.tex.shown = false;
@@ -4735,7 +5175,7 @@ export class Renderer {
       // Transparent sticker patterns/gradients and folded textured rims let the
       // top pattern sit cleanly with zero solid-color bleed while keeping hit-testing.
       if (!deferTopFill) {
-        const fill = (transparentTex || (useTex && useTexRim)) ? 'transparent' : shades.top(lit);
+        const fill = (transparentTex || (useTex && useTexRim) || hideSolidRim) ? 'transparent' : shades.top(lit);
         if (fill !== node.fill) {
           node.fill = fill;
           node.top.setAttribute('fill', fill);
@@ -5163,6 +5603,7 @@ export class Renderer {
       }
       return mode;
     }
+    if (hideSolidRim) return mode;
 
     // Its edge, on whichever of its two polygons is in view: seen from in
     // front or from behind, the slab's silhouette is the hull of its top and
