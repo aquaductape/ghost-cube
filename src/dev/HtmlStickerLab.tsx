@@ -24,7 +24,7 @@ import {
 } from '../textures/html-sticker-compat';
 import type { HtmlStickerFit, HtmlStickerScheme, HtmlStickerSettings } from '../textures/html-sticker-compat';
 import { ariaBool } from '../ui/styles';
-import { registerPreviewProperties } from './sticker-preview-properties';
+import { attachStickerPreviewCanvas } from './sticker-preview-canvas';
 
 const STORAGE_KEY = 'ghost-cube-dev-html-lab-v2';
 const COLLECTION_STORAGE_KEY = 'ghost-cube-dev-html-lab-collection-v1';
@@ -1031,6 +1031,8 @@ export const HtmlStickerLab: VoidComponent = () => {
   const [runRev, setRunRev] = createSignal(0);
   const [overlay, setOverlay] = createSignal<OverlayMode>('lines');
   const [previewScale, setPreviewScale] = createSignal<PreviewScale>(1);
+  const [canvasPreviewActive, setCanvasPreviewActive] = createSignal(false);
+  const [canvasPreviewError, setCanvasPreviewError] = createSignal(false);
   const [runtimeError, setRuntimeError] = createSignal<string | null>(null);
   const [paintCount, setPaintCount] = createSignal(0);
 
@@ -1119,6 +1121,27 @@ export const HtmlStickerLab: VoidComponent = () => {
   let previewMo: MutationObserver | null = null;
   let disposePreviewProperties: (() => void) | null = null;
   let disposePreviewScripts: (() => void) | null = null;
+  let previewCanvas: ReturnType<typeof attachStickerPreviewCanvas> = null;
+
+  const countPaint = (): void => {
+    setPaintCount((n) => n + 1);
+  };
+  const selectPreviewCanvas = (enabled: boolean): void => {
+    if (enabled === canvasPreviewActive() || !previewHostEl) return;
+    setCanvasPreviewError(false);
+    setPaintCount(0);
+    if (enabled) {
+      previewCanvas = attachStickerPreviewCanvas(previewHostEl, countPaint, () => {
+        selectPreviewCanvas(false);
+        setCanvasPreviewError(true);
+      });
+      if (!previewCanvas) setCanvasPreviewError(true);
+    } else {
+      previewCanvas?.dispose();
+      previewCanvas = null;
+    }
+    setCanvasPreviewActive(!!previewCanvas);
+  };
 
   const cleanupPreviewRuntime = (): void => {
     previewMo?.disconnect();
@@ -1145,17 +1168,19 @@ export const HtmlStickerLab: VoidComponent = () => {
     setRuntimeError(null);
 
     const bumpPaint = (): void => {
-      setPaintCount((n) => n + 1);
+      if (previewCanvas) previewCanvas.requestPaint();
+      else countPaint();
     };
 
     const previewMarkup = combineStickerHtml(htmlCode, cssCode, '', cfg, extCss);
     const mounted = mountHtmlStickerIntoShadow(shadow, previewMarkup, {
       allowScripts: false,
+      mirrorRegisteredProperties: true,
       settingsOverride: cfg,
       interactiveScrollSurface: true,
       onAsyncUpdate: bumpPaint,
     });
-    disposePreviewProperties = registerPreviewProperties(shadow);
+    disposePreviewProperties = mounted.disposeProperties;
 
     previewMo = new MutationObserver(() => bumpPaint());
     previewMo.observe(shadow, { subtree: true, childList: true, attributes: true, characterData: true });
@@ -1215,6 +1240,7 @@ export const HtmlStickerLab: VoidComponent = () => {
       clearTimeout(saveFeedbackTimer);
       clearTimeout(jsDebounceTimer);
       cleanupPreviewRuntime();
+      previewCanvas?.dispose();
     };
   });
 
@@ -1878,7 +1904,7 @@ export const HtmlStickerLab: VoidComponent = () => {
 
         {/* Bottom 2-column stage: Live 240x240 Preview + Combined Output HTML */}
         <div class="grid grid-cols-[minmax(320px,420px)_1fr] max-[920px]:grid-cols-1 gap-[16px] items-start">
-          {/* Live interactive ShadowRoot preview */}
+          {/* Live sticker preview */}
           <section class="border border-line rounded-[14px] bg-raised px-[16px] py-[14px] min-w-0">
             <div class="flex flex-wrap items-center justify-between gap-[8px] mb-[10px]">
               <div class="flex items-center gap-[8px]">
@@ -1906,6 +1932,28 @@ export const HtmlStickerLab: VoidComponent = () => {
                   Run / Reset
                 </button>
               </div>
+            </div>
+
+            <div class="flex items-center gap-[5px] mb-[8px]" role="group" aria-label="Preview renderer">
+              <span class="text-[0.74rem] text-muted mr-[2px]">Renderer</span>
+              <button
+                type="button"
+                aria-pressed={ariaBool(!canvasPreviewActive())}
+                class={PILL_BTN_CLS}
+                onClick={() => selectPreviewCanvas(false)}
+              >
+                Default
+              </button>
+              <button
+                type="button"
+                aria-pressed={ariaBool(canvasPreviewActive())}
+                class={`${PILL_BTN_CLS} disabled:opacity-50 disabled:cursor-default`}
+                disabled={!htmlInCanvasSupported}
+                title={htmlInCanvasSupported ? undefined : 'Requires HTML-in-Canvas support'}
+                onClick={() => selectPreviewCanvas(true)}
+              >
+                Cube canvas
+              </button>
             </div>
 
             <div class="flex flex-wrap items-center justify-between gap-[8px] mb-[12px]">
@@ -1958,13 +2006,13 @@ export const HtmlStickerLab: VoidComponent = () => {
                   }}
                 >
                   <div
-                    ref={(el) => { previewHostEl = el; }}
-                    id="lab-html-sticker-preview"
                     class="w-[240px] h-[240px] origin-top-left"
                     style={settings().fit === 'sticker' ? {
                       transform: `translate(${GHOST_STICKER_FIT.offsetX.toFixed(2)}px, ${GHOST_STICKER_FIT.offsetY.toFixed(2)}px) scale(${GHOST_STICKER_FIT.scale.toFixed(6)})`,
                     } : undefined}
-                  />
+                  >
+                    <div ref={(el) => { previewHostEl = el; }} id="lab-html-sticker-preview" class="w-[240px] h-[240px]" />
+                  </div>
 
                   <Show when={overlay() !== 'off'}>
                     <svg
@@ -2001,8 +2049,10 @@ export const HtmlStickerLab: VoidComponent = () => {
             </Show>
 
             <div class="mt-[10px] flex flex-wrap items-center justify-between gap-[8px] text-[0.75rem] text-muted">
-              <span>Mirrors <code>#cube-html-sticker</code> 1:1 (CodePen compat active).</span>
-              <span class="font-mono">DOM paints: {paintCount()}</span>
+              <Show when={canvasPreviewError()}>
+                <span role="status">Cube canvas unavailable. Showing the default preview.</span>
+              </Show>
+              <span class="font-mono">{canvasPreviewActive() ? 'Canvas paints' : 'DOM updates'}: {paintCount()}</span>
             </div>
             <p class="m-0 mt-[5px] text-[0.73rem] text-muted">
               Use <code>&lt;button&gt;</code>, <code>&lt;input&gt;</code>, <code>role=&quot;button&quot;</code>, or{' '}

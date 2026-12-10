@@ -10,6 +10,8 @@
 // - Optional scrolling, color-scheme selection, base reset toggle, and external CSS links
 // - Scoped `document` & `window` proxies for CodePen scripts (`document.body`, `innerWidth`, etc.)
 
+import { mirrorHtmlStickerProperties } from './html-sticker-properties';
+
 // Must match `STICKER_TEX_SIZE` in `src/renderer.ts` (kept local to avoid circular imports).
 const STICKER_TEX_SIZE = 240;
 
@@ -523,15 +525,18 @@ export interface MountedHtmlSticker {
   readonly viewportEl: HTMLElement;
   readonly htmlEl: HTMLElement;
   readonly rootEl: HTMLElement;
+  readonly disposeProperties: (() => void) | null;
 }
 
 export interface MountHtmlStickerOptions {
   readonly allowScripts: boolean;
+  /** Mirror a trusted sticker's typed custom properties at document scope. */
+  readonly mirrorRegisteredProperties?: boolean;
   /** Optional settings override (if omitted, parsed from `<meta name="ghost-sticker">` in `html`). */
   readonly settingsOverride?: HtmlStickerSettings;
   /** Allow direct pointer/wheel scrolling on `#html-sticker-html` (true in Lab preview). */
   readonly interactiveScrollSurface?: boolean;
-  /** Called if an external `<link rel="stylesheet">` finishes async rewriting. */
+  /** Called if stylesheet rewriting or property registration changes the mounted sticker. */
   readonly onAsyncUpdate?: () => void;
 }
 
@@ -656,6 +661,9 @@ export function mountHtmlStickerIntoShadow(
   htmlEl.append(rootEl);
   viewportEl.append(htmlEl);
   shadow.replaceChildren(baseStyle, headEl, viewportEl);
+  const disposeProperties = options.mirrorRegisteredProperties
+    ? mirrorHtmlStickerProperties(shadow, options.onAsyncUpdate)
+    : null;
 
   // If CORS permits, fetch external stylesheets and rewrite `:root`/`html`/`body`/`vw`/`vh` in place.
   for (const { link, href } of rewriteLinks) {
@@ -674,7 +682,7 @@ export function mountHtmlStickerIntoShadow(
     });
   }
 
-  return { settings, scripts, headEl, viewportEl, htmlEl, rootEl };
+  return { settings, scripts, headEl, viewportEl, htmlEl, rootEl, disposeProperties };
 }
 
 /**

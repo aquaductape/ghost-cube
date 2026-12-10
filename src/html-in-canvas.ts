@@ -86,6 +86,15 @@ export function isHtmlInCanvasSupported(): boolean {
     && 'drawElementImage' in CanvasRenderingContext2D.prototype;
 }
 
+export function createHtmlInCanvasSurface(): { canvas: DrawElementCanvas; context: DrawElementContext2D } | null {
+  const canvas = document.createElement('canvas') as DrawElementCanvas;
+  // Support both early and newer Chromium implementations.
+  canvas.setAttribute('layoutsubtree', '');
+  canvas.setAttribute('content', 'drawable');
+  const context = canvas.getContext('2d') as DrawElementContext2D | null;
+  return context && typeof context.drawElementImage === 'function' ? { canvas, context } : null;
+}
+
 function isLightScheme(): boolean {
   const scheme = document.documentElement.dataset.scheme;
   if (scheme === 'light') return true;
@@ -145,6 +154,7 @@ export function attachHtmlInCanvas(
   let htmlCacheCtx: CanvasRenderingContext2D | null = null;
   let htmlSnapshotDirty = true;
   let htmlCacheReady = false;
+  let disposeHtmlProperties: (() => void) | null = null;
   let disposeHtmlScripts: (() => void) | null = null;
   let lastHtmlScene: HtmlStickerScene | null = null;
   let activeStickerKey: string | null = null;
@@ -271,19 +281,21 @@ export function attachHtmlInCanvas(
     htmlAnimRaf = requestAnimationFrame(pumpHtmlAnimations);
   };
 
-  const clearHtmlScripts = (): void => {
+  const clearHtmlRuntime = (): void => {
     disposeHtmlScripts?.();
     disposeHtmlScripts = null;
+    disposeHtmlProperties?.();
+    disposeHtmlProperties = null;
   };
 
-  const restoreSuspendedSnap = (): void => {
+  const restoreSuspendedSnap = (repaint = true): void => {
     clearTimeout(suspendedSnapTimer);
     suspendedSnapTimer = undefined;
     if (suspendedSnapEl) {
       suspendedSnapEl.style.scrollSnapType = suspendedSnapPrev;
       suspendedSnapEl = null;
       suspendedSnapPrev = '';
-      if (htmlHost) markHtmlDirty();
+      if (repaint && htmlHost) markHtmlDirty();
     }
   };
 
@@ -309,8 +321,8 @@ export function attachHtmlInCanvas(
     stopHtmlAnimLoop();
     if (htmlPostMountRaf) { cancelAnimationFrame(htmlPostMountRaf); htmlPostMountRaf = 0; }
     if (htmlRetryRaf) { cancelAnimationFrame(htmlRetryRaf); htmlRetryRaf = 0; }
-    clearHtmlScripts();
-    restoreSuspendedSnap();
+    clearHtmlRuntime();
+    restoreSuspendedSnap(false);
     htmlMo?.disconnect();
     htmlMo = null;
     if (htmlShadow) {
@@ -383,8 +395,8 @@ export function attachHtmlInCanvas(
     stopHtmlAnimLoop();
     if (htmlPostMountRaf) { cancelAnimationFrame(htmlPostMountRaf); htmlPostMountRaf = 0; }
     if (htmlRetryRaf) { cancelAnimationFrame(htmlRetryRaf); htmlRetryRaf = 0; }
-    clearHtmlScripts();
-    restoreSuspendedSnap();
+    clearHtmlRuntime();
+    restoreSuspendedSnap(false);
     htmlMo?.disconnect();
     mountedHtml = html;
     mountedHtmlDomKey = domKey;
@@ -396,8 +408,10 @@ export function attachHtmlInCanvas(
     const allowScripts = trustedScriptHtml.has(html.trim());
     const mounted = mountHtmlStickerIntoShadow(shadow, html, {
       allowScripts,
+      mirrorRegisteredProperties: allowScripts,
       onAsyncUpdate: markHtmlDirty,
     });
+    disposeHtmlProperties = mounted.disposeProperties;
     mountedHtmlSettings = mounted.settings;
     mountedHtmlViewportEl = mounted.viewportEl;
     mountedHtmlScrollEl = mounted.htmlEl;
@@ -837,18 +851,14 @@ export function attachHtmlInCanvas(
 
   const mount = (): void => {
     if (!supported || active) return;
-    const nextCanvas = document.createElement('canvas') as DrawElementCanvas;
+    const surface = createHtmlInCanvasSurface();
+    if (!surface) return;
+    const { canvas: nextCanvas, context: nextCtx } = surface;
     nextCanvas.id = 'cube-canvas';
-    // Support both early (`layoutsubtree`) and newer (`content="drawable"`) Chromium builds.
-    nextCanvas.setAttribute('layoutsubtree', '');
-    nextCanvas.setAttribute('content', 'drawable');
 
     const nextStage = document.createElement('div');
     nextStage.id = 'cube-stage';
     nextStage.setAttribute('drawable', '');
-
-    const nextCtx = nextCanvas.getContext('2d') as DrawElementContext2D | null;
-    if (!nextCtx || typeof nextCtx.drawElementImage !== 'function') return;
 
     svg.before(nextCanvas);
     nextStage.append(svg);

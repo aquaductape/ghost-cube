@@ -48,25 +48,27 @@ function canChangeStylesheets(record: MutationRecord): boolean {
   );
 }
 
-export function registerPreviewProperties(shadow: ShadowRoot): () => void {
+export function mirrorHtmlStickerProperties(shadow: ShadowRoot, onChange?: () => void): () => void {
   if (typeof CSSPropertyRule === 'undefined') return () => {};
   // Browsers ignore @property inside a shadow root. Mirror only registrations
-  // for the active Lab preview in a removable document stylesheet.
+  // for the active sticker in a removable document stylesheet.
   const doc = shadow.ownerDocument;
   const style = doc.createElement('style');
   // Mount before running sticker scripts so their stylesheet discovery skips it.
   doc.head.prepend(style);
-  const sync = (): void => {
+  const sync = (notify?: () => void): void => {
     const rules = [...shadow.styleSheets].map(readPropertyRules).join('\n');
-    // Keep the sticker's named cascade layers separate from the Lab's layers.
+    // Keep the sticker's layers separate and preserve existing registrations.
     const css = rules.includes('@property ') ? wrapRules('@layer', rules) : '';
-    if (style.textContent !== css) style.textContent = css;
+    if (style.textContent === css) return;
+    style.textContent = css;
+    notify?.();
   };
   const observer = new MutationObserver((records) => {
-    if (records.some(canChangeStylesheets)) sync();
+    if (records.some(canChangeStylesheets)) sync(onChange);
   });
   const onLoad = (event: Event): void => {
-    if (event.target instanceof Element && event.target.matches(STYLESHEET)) sync();
+    if (event.target instanceof Element && event.target.matches(STYLESHEET)) sync(onChange);
   };
   observer.observe(shadow, {
     subtree: true,
