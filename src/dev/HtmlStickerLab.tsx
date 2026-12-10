@@ -1190,6 +1190,7 @@ export const HtmlStickerLab: VoidComponent = () => {
 
     disposePreviewScripts = runHtmlStickerScripts(shadow, mounted, [trimmedJs], {
       onRequestPaint: bumpPaint,
+      mapClientRects: true,
       onError: (err) => {
         setRuntimeError(err instanceof Error ? err.message : String(err));
       },

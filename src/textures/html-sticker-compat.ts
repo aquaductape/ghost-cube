@@ -480,6 +480,8 @@ ${s.reset ? ':where(*, *::before, *::after) { box-sizing: border-box; }' : ''}
 :where(#html-sticker-root) {
   position: relative;
   display: block;
+  /* Keep negative-z body decorations above its background. */
+  isolation: isolate;
   width: 100%;
   min-height: 100%;
   ${s.scroll ? '' : 'height: 100%;'}
@@ -953,6 +955,8 @@ function tryParseStaticImport(src: string, start: number): ParsedImport | null {
   return null;
 }
 
+const CLIENT_RECT_QUERY = /document\s*\.\s*(querySelector|getElementById)\s*\(\s*("(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*')\s*\)\s*\.\s*getBoundingClientRect\s*\(\s*\)/y;
+
 /** True when `code` contains one or more static ES `import` statements. */
 export function hasModuleImports(code: string): boolean {
   return rewriteModuleImports(code).hasImports;
@@ -963,8 +967,9 @@ export function hasModuleImports(code: string): boolean {
  * so scripts can execute inside a ShadowRoot-scoped async function while keeping
  * custom `document` / `window` / timer proxies intact.
  */
-export function rewriteModuleImports(code: string): { code: string; hasImports: boolean } {
-  if (!code.includes('import')) return { code, hasImports: false };
+export function rewriteModuleImports(code: string, mapClientRects = false): { code: string; hasImports: boolean } {
+  const mapRects = mapClientRects && code.includes('getBoundingClientRect');
+  if (!code.includes('import') && !mapRects) return { code, hasImports: false };
   let out = '';
   let hasImports = false;
   let i = 0;
@@ -1003,6 +1008,19 @@ export function rewriteModuleImports(code: string): { code: string; hasImports: 
         hasImports = true;
         out += parsed.replacement;
         i = parsed.end;
+        continue;
+      }
+    }
+    if (mapRects && code.startsWith('document', i) && !/[\w$]/.test(code[i - 1] ?? '')) {
+      // Only redirect direct reads from the scoped document with a literal
+      // selector. Native Elements and imported libraries keep their geometry.
+      CLIENT_RECT_QUERY.lastIndex = i;
+      const query = CLIENT_RECT_QUERY.exec(code);
+      let previous = i - 1;
+      while (previous >= 0 && /\s/.test(code[previous])) previous--;
+      if (query && code[previous] !== '.') {
+        out += `__stickerClientRect(document.${query[1]}(${query[2]}))`;
+        i = CLIENT_RECT_QUERY.lastIndex;
         continue;
       }
     }
@@ -1093,9 +1111,8 @@ function adaptImportedModule(
         let autoHost: HTMLDivElement | null = null;
         if (!cfg.container) {
           autoHost = document.createElement('div');
-          autoHost.className = 'ghost-tp-host';
-          autoHost.style.cssText =
-            'position:fixed;top:8px;right:8px;width:256px;max-width:calc(100% - 16px);z-index:9999;pointer-events:auto;';
+          autoHost.className = 'ghost-tp-host tp-dfwv';
+          autoHost.style.cssText = 'max-width:calc(100% - 16px);pointer-events:auto;';
           mounted.rootEl.append(autoHost);
           cfg.container = autoHost;
         }
@@ -1142,6 +1159,34 @@ function adaptImportedModule(
   if (mod.default && typeof (mod.default as Record<string, unknown>).create === 'function'
     && typeof (mod.default as Record<string, unknown>).getAll === 'function') {
     out.default = wrapScrollTrigger(mod.default);
+  }
+
+  // Draggable's own selector lookups run against the page outside the sticker.
+  const draggable = (mod.Draggable ?? mod.default) as {
+    create?: (targets: unknown, vars?: unknown) => { kill(): void }[];
+    get?: unknown;
+    hitTest?: unknown;
+  } | undefined;
+  const createDrag = draggable?.create;
+  if (draggable && typeof createDrag === 'function'
+    && typeof draggable.get === 'function' && typeof draggable.hitTest === 'function') {
+    const created: { kill(): void }[] = [];
+    cleanups.push(() => { for (const instance of created) instance.kill(); });
+    const scoped = new Proxy(draggable, {
+      get(target, prop, receiver) {
+        if (prop === RAW_PLUGIN) return target;
+        if (prop === 'create') {
+          return (targets: unknown, vars?: unknown) => {
+            const instances = createDrag.call(target, resolveShadowTargets(targets, shadow, mounted.settings.aliasRoot), vars);
+            created.push(...instances);
+            return instances;
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    if (mod.Draggable === draggable) out.Draggable = scoped;
+    if (mod.default === draggable) out.default = scoped;
   }
 
   // 3. GSAP (`default` or named `gsap`): resolve string selectors inside ShadowRoot, unwrap plugins, auto-kill on cleanup.
@@ -1211,7 +1256,11 @@ function adaptImportedModule(
         if (prop === RAW_PLUGIN) return target;
         if (prop === 'registerPlugin') {
           return (...plugins: unknown[]) => (target.registerPlugin as (...p: unknown[]) => unknown)(
-            ...plugins.map((p) => (p && typeof p === 'object' && RAW_PLUGIN in p ? (p as Record<symbol, unknown>)[RAW_PLUGIN] : p)),
+            ...plugins.map((p) => (
+              p && (typeof p === 'object' || typeof p === 'function')
+                ? (p as Record<symbol, unknown>)[RAW_PLUGIN] ?? p
+                : p
+            )),
           );
         }
         if (prop === 'to' || prop === 'from' || prop === 'set') {
@@ -1278,6 +1327,23 @@ function adaptImportedModule(
 export interface RunStickerScriptsOptions {
   readonly onRequestPaint: () => void;
   readonly onError?: (err: unknown) => void;
+  /** Map direct client-rect reads to the flat Lab's virtual viewport. */
+  readonly mapClientRects?: boolean;
+}
+
+function readStickerClientRect(element: Element, viewport: HTMLElement): DOMRect {
+  const rect = element.getBoundingClientRect();
+  if (!(element instanceof Element) || !viewport.contains(element)) return rect;
+  const origin = viewport.getBoundingClientRect();
+  const scaleX = origin.width / viewport.offsetWidth;
+  const scaleY = origin.height / viewport.offsetHeight;
+  if (!(scaleX > 0 && scaleY > 0)) return rect;
+  return new DOMRect(
+    (rect.x - origin.x) / scaleX,
+    (rect.y - origin.y) / scaleY,
+    rect.width / scaleX,
+    rect.height / scaleY,
+  );
 }
 
 /**
@@ -1388,7 +1454,7 @@ export function runHtmlStickerScripts(
 
   for (const rawCode of scripts) {
     try {
-      const { code, hasImports } = rewriteModuleImports(rawCode);
+      const { code, hasImports } = rewriteModuleImports(rawCode, options.mapClientRects && mounted.settings.mapViewportUnits);
       const needsAsync = hasImports || /\bawait\b/.test(code);
       const Ctor = needsAsync ? AsyncFunctionCtor : Function;
       const fn = new Ctor(
@@ -1398,6 +1464,7 @@ export function runHtmlStickerScripts(
         'root',
         'requestPaint',
         '__import',
+        '__stickerClientRect',
         'setInterval',
         'clearInterval',
         'setTimeout',
@@ -1413,6 +1480,7 @@ export function runHtmlStickerScripts(
         shadow,
         options.onRequestPaint,
         dynamicImport,
+        (element: Element) => readStickerClientRect(element, mounted.viewportEl),
         trackedSetInterval,
         trackedClearInterval,
         trackedSetTimeout,
