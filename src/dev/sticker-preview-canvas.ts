@@ -1,5 +1,6 @@
 import { createHtmlInCanvasSurface } from '../html-in-canvas';
 import { STICKER_TEX_SIZE } from '../renderer';
+import { prepareCanvasImages } from '../textures/canvas-image-cors';
 
 interface StickerPreviewCanvas {
   requestPaint(): void;
@@ -72,6 +73,8 @@ export function attachStickerPreviewCanvas(
   // Reparent the same DOM so scripts, focus, and scroll position carry over.
   movePreviewHost(host, canvas, null);
   canvas.addEventListener('paint', paint);
+  const disposeImages = shadow && prepareCanvasImages(shadow);
+  shadow?.addEventListener('load', requestPaint, true);
   shadow?.addEventListener('scroll', requestPaint, true);
   requestPaint();
 
@@ -80,7 +83,9 @@ export function attachStickerPreviewCanvas(
     dispose(): void {
       cancelAnimationFrame(frame);
       canvas.removeEventListener('paint', paint);
+      shadow?.removeEventListener('load', requestPaint, true);
       shadow?.removeEventListener('scroll', requestPaint, true);
+      disposeImages?.();
       canvas.clearElementGeometry?.(host);
       host.style.transform = originalTransform;
       movePreviewHost(host, parent, canvas);
