@@ -7,6 +7,7 @@
 import type { Mat3 } from './math';
 import { STICKER_TEX_SIZE } from './renderer';
 import type { HtmlStickerDraw, HtmlStickerScene, MetallicEnv, ShadowScene } from './renderer';
+import { prepareCanvasImages } from './textures/canvas-image-cors';
 import { createMetallicShader } from './metallic-shader';
 import type { MetallicShaderPass } from './metallic-shader';
 import {
@@ -156,6 +157,7 @@ export function attachHtmlInCanvas(
   let htmlCacheReady = false;
   let disposeHtmlProperties: (() => void) | null = null;
   let disposeHtmlScripts: (() => void) | null = null;
+  let disposeHtmlImages: (() => void) | null = null;
   let lastHtmlScene: HtmlStickerScene | null = null;
   let activeStickerKey: string | null = null;
   const trustedScriptHtml = new Set<string>();
@@ -286,6 +288,8 @@ export function attachHtmlInCanvas(
     disposeHtmlScripts = null;
     disposeHtmlProperties?.();
     disposeHtmlProperties = null;
+    disposeHtmlImages?.();
+    disposeHtmlImages = null;
   };
 
   const restoreSuspendedSnap = (repaint = true): void => {
@@ -416,6 +420,7 @@ export function attachHtmlInCanvas(
     mountedHtmlViewportEl = mounted.viewportEl;
     mountedHtmlScrollEl = mounted.htmlEl;
     mountedHtmlRootEl = mounted.rootEl;
+    disposeHtmlImages = prepareCanvasImages(shadow);
 
     htmlMo = new MutationObserver(() => markHtmlDirty());
     htmlMo.observe(shadow, { subtree: true, childList: true, attributes: true, characterData: true });
