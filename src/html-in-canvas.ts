@@ -28,6 +28,7 @@ interface DrawElementOptions {
 
 interface UpdateElementGeometryOptions {
   canvasTransform?: DOMMatrix;
+  preserveHitTestOrder?: boolean;
 }
 
 interface DrawElementCanvas extends HTMLCanvasElement {
@@ -135,6 +136,7 @@ export function attachHtmlInCanvas(
   // Single live DOM element cloned across all visible stickers when HTML sticker mode is active.
   let htmlHost: HTMLDivElement | null = null;
   let htmlShadow: ShadowRoot | null = null;
+  let htmlProjection: DOMMatrix | null = null;
   let htmlMo: MutationObserver | null = null;
   let htmlAnimRaf = 0;
   let htmlPostMountRaf = 0;
@@ -350,6 +352,7 @@ export function attachHtmlInCanvas(
     if (htmlHost && canvas) {
       canvas.clearElementGeometry?.(htmlHost);
     }
+    htmlProjection = null;
     htmlHost?.remove();
     htmlHost = null;
     htmlShadow = null;
@@ -371,14 +374,30 @@ export function attachHtmlInCanvas(
     if (!canvas || !htmlHost) return;
     if (!draw || typeof canvas.updateElementGeometry !== 'function') {
       canvas.clearElementGeometry?.(htmlHost);
+      htmlProjection = null;
       return;
     }
-    canvas.updateElementGeometry(htmlHost, {
-      canvasTransform: new DOMMatrix([
-        draw.a, draw.b, draw.c, draw.d,
-        draw.e + scene.originX, draw.f + scene.originY,
-      ]),
-    });
+    const projection = new DOMMatrix([
+      draw.a, draw.b, draw.c, draw.d,
+      draw.e + scene.originX, draw.f + scene.originY,
+    ]);
+    canvas.updateElementGeometry(htmlHost, { canvasTransform: projection });
+    htmlProjection = projection;
+  };
+
+  const measureFlatHtml = (measure: () => DOMRect): DOMRect => {
+    const surface = canvas, host = htmlHost, projection = htmlProjection;
+    if (!surface?.updateElementGeometry || !host || !projection || projection.isIdentity) return measure();
+    // A projected client rect is already an axis-aligned bounding box. Read it
+    // with the drawable flat, then restore the same projection for pointer input.
+    surface.updateElementGeometry(host, { canvasTransform: new DOMMatrix(), preserveHitTestOrder: true });
+    try {
+      return measure();
+    } finally {
+      if (htmlHost === host && htmlProjection === projection) {
+        surface.updateElementGeometry(host, { canvasTransform: projection, preserveHitTestOrder: true });
+      }
+    }
   };
 
   const syncHtmlStickerDom = (html: string | null): boolean => {
@@ -443,6 +462,7 @@ export function attachHtmlInCanvas(
     if (mounted.scripts.length > 0) {
       disposeHtmlScripts = runHtmlStickerScripts(shadow, mounted, mounted.scripts, {
         onRequestPaint: markHtmlDirty,
+        measureFlat: measureFlatHtml,
       });
     }
 

@@ -14,6 +14,7 @@ import { mirrorHtmlStickerProperties } from './html-sticker-properties';
 
 // Must match `STICKER_TEX_SIZE` in `src/renderer.ts` (kept local to avoid circular imports).
 const STICKER_TEX_SIZE = 240;
+const DRAG_HANDLE_ATTR = 'data-ghost-sticker-drag-handle';
 
 export type HtmlStickerScheme = 'light' | 'dark' | 'auto';
 export type HtmlStickerFit = 'sticker' | 'body';
@@ -491,6 +492,9 @@ ${s.reset ? ':where(*, *::before, *::after) { box-sizing: border-box; }' : ''}
 button, input, textarea, select, option, a, label, summary, details,
 [role="button"], [tabindex], [contenteditable], video[controls], audio[controls] {
   pointer-events: auto;
+}
+@layer {
+  :where([${DRAG_HANDLE_ATTR}]) { pointer-events: auto; }
 }
 `;
 }
@@ -1162,16 +1166,21 @@ function adaptImportedModule(
   }
 
   // Draggable's own selector lookups run against the page outside the sticker.
+  type StickerDrag = { target?: Element; kill(): void };
   const draggable = (mod.Draggable ?? mod.default) as {
-    create?: (targets: unknown, vars?: unknown) => { kill(): void }[];
+    create?: (targets: unknown, vars?: unknown) => StickerDrag[];
     get?: unknown;
     hitTest?: unknown;
   } | undefined;
   const createDrag = draggable?.create;
   if (draggable && typeof createDrag === 'function'
     && typeof draggable.get === 'function' && typeof draggable.hitTest === 'function') {
-    const created: { kill(): void }[] = [];
-    cleanups.push(() => { for (const instance of created) instance.kill(); });
+    const created: StickerDrag[] = [];
+    const handles = new Set<Element>();
+    cleanups.push(() => {
+      for (const instance of created) instance.kill();
+      for (const handle of handles) handle.removeAttribute(DRAG_HANDLE_ATTR);
+    });
     const scoped = new Proxy(draggable, {
       get(target, prop, receiver) {
         if (prop === RAW_PLUGIN) return target;
@@ -1179,6 +1188,15 @@ function adaptImportedModule(
           return (targets: unknown, vars?: unknown) => {
             const instances = createDrag.call(target, resolveShadowTargets(targets, shadow, mounted.settings.aliasRoot), vars);
             created.push(...instances);
+            const options = vars as { trigger?: unknown; handle?: unknown } | undefined;
+            if (!options?.trigger && !options?.handle) {
+              for (const { target: handle } of instances) {
+                if (handle && shadow.contains(handle) && !handle.hasAttribute(DRAG_HANDLE_ATTR)) {
+                  handle.setAttribute(DRAG_HANDLE_ATTR, '');
+                  handles.add(handle);
+                }
+              }
+            }
             return instances;
           };
         }
@@ -1327,13 +1345,12 @@ function adaptImportedModule(
 export interface RunStickerScriptsOptions {
   readonly onRequestPaint: () => void;
   readonly onError?: (err: unknown) => void;
-  /** Map direct client-rect reads to the flat Lab's virtual viewport. */
-  readonly mapClientRects?: boolean;
+  /** Measure the sticker with its canvas projection temporarily removed. */
+  readonly measureFlat?: (measure: () => DOMRect) => DOMRect;
 }
 
 function readStickerClientRect(element: Element, viewport: HTMLElement): DOMRect {
   const rect = element.getBoundingClientRect();
-  if (!(element instanceof Element) || !viewport.contains(element)) return rect;
   const origin = viewport.getBoundingClientRect();
   const scaleX = origin.width / viewport.offsetWidth;
   const scaleY = origin.height / viewport.offsetHeight;
@@ -1452,9 +1469,15 @@ export function runHtmlStickerScripts(
     return adaptImportedModule(mod, shadow, mounted, cleanups, options.onRequestPaint, beforeHeadStyles);
   };
 
+  const readClientRect = (element: Element): DOMRect => {
+    if (!(element instanceof Element) || !mounted.viewportEl.contains(element)) return element.getBoundingClientRect();
+    const measure = () => readStickerClientRect(element, mounted.viewportEl);
+    return options.measureFlat ? options.measureFlat(measure) : measure();
+  };
+
   for (const rawCode of scripts) {
     try {
-      const { code, hasImports } = rewriteModuleImports(rawCode, options.mapClientRects && mounted.settings.mapViewportUnits);
+      const { code, hasImports } = rewriteModuleImports(rawCode, mounted.settings.mapViewportUnits);
       const needsAsync = hasImports || /\bawait\b/.test(code);
       const Ctor = needsAsync ? AsyncFunctionCtor : Function;
       const fn = new Ctor(
@@ -1480,7 +1503,7 @@ export function runHtmlStickerScripts(
         shadow,
         options.onRequestPaint,
         dynamicImport,
-        (element: Element) => readStickerClientRect(element, mounted.viewportEl),
+        readClientRect,
         trackedSetInterval,
         trackedClearInterval,
         trackedSetTimeout,
