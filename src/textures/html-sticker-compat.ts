@@ -6,7 +6,7 @@
 // - Parsing & serializing `<meta name="ghost-sticker" content="...">` settings
 // - Virtual viewport scaling (e.g. 480 / 720 / 960px scaled cleanly into 240x240)
 // - Shadow DOM selector aliasing (`:root`, `html`, `body` -> shadow root wrappers)
-// - Viewport unit mapping (`vw`/`vh`/`dvh`/`vmin`/`vmax` -> `cqw`/`cqh`/`cqmin`/`cqmax`)
+// - Viewport unit mapping (`vw`/`vh`/`dvh`/`vmin`/`vmax` to the virtual viewport size)
 // - Optional scrolling, color-scheme selection, base reset toggle, and external CSS links
 // - Scoped `document` & `window` proxies for CodePen scripts (`document.body`, `innerWidth`, etc.)
 
@@ -26,7 +26,7 @@ export interface HtmlStickerSettings {
   fit: HtmlStickerFit;
   /** Alias `:root`, `html`, `body` CSS selectors & `document.body`/`documentElement`. */
   aliasRoot: boolean;
-  /** Map `vw`/`vh`/`dvh`/`vmin`/`vmax` to container units & `window.innerWidth`/`innerHeight`. */
+  /** Map viewport units and `window.innerWidth`/`innerHeight` to the virtual viewport. */
   mapViewportUnits: boolean;
   /** Allow scrolling overflowing content inside the sticker viewport. */
   scroll: boolean;
@@ -168,34 +168,14 @@ const NON_SELECTOR_AT_RULES = new Set([
   'view-transition',
 ]);
 
-const VIEWPORT_UNIT_MAP: Record<string, string> = {
-  vw: 'cqw',
-  dvw: 'cqw',
-  svw: 'cqw',
-  lvw: 'cqw',
-  vh: 'cqh',
-  dvh: 'cqh',
-  svh: 'cqh',
-  lvh: 'cqh',
-  vmin: 'cqmin',
-  dvmin: 'cqmin',
-  svmin: 'cqmin',
-  lvmin: 'cqmin',
-  vmax: 'cqmax',
-  dvmax: 'cqmax',
-  svmax: 'cqmax',
-  lvmax: 'cqmax',
-  vi: 'cqi',
-  dvi: 'cqi',
-  svi: 'cqi',
-  lvi: 'cqi',
-  vb: 'cqb',
-  dvb: 'cqb',
-  svb: 'cqb',
-  lvb: 'cqb',
-};
+const VIEWPORT_DIM_RE = /(?<![\w.-])([+-]?(?:\d*\.\d+|\d+)(?:e[+-]?\d+)?)[dsl]?v(?:w|h|min|max|i|b)(?![\w-])/gi;
+// A named timeline follows DOM ancestry even when fixed content uses the
+// outer viewport wrapper as its containing block.
+const ROOT_SCROLL_RE = /(?<![\w-])scroll\(\s*(?:root(?:\s+(block|inline|x|y))?|(block|inline|x|y)\s+root)\s*\)/gi;
+const ROOT_SCROLL_AXES = ['block', 'inline', 'x', 'y'];
+const ROOT_SCROLL_TIMELINE_PREFIX = '--ghost-sticker-root-scroll-';
 
-const VIEWPORT_DIM_RE = /(?<![a-zA-Z0-9_-])((?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(dvw|svw|lvw|vw|dvh|svh|lvh|vh|dvmin|svmin|lvmin|vmin|dvmax|svmax|lvmax|vmax|dvi|svi|lvi|vi|dvb|svb|lvb|vb)(?![a-zA-Z0-9_-])/gi;
+type CssRewriteSettings = Pick<HtmlStickerSettings, 'aliasRoot' | 'mapViewportUnits' | 'viewport'>;
 
 function isIdentChar(ch: string | undefined): boolean {
   return ch !== undefined && /[a-zA-Z0-9_-]/.test(ch);
@@ -238,48 +218,30 @@ function skipCssAtomic(css: string, i: number): number {
   return -1;
 }
 
-const SCROLL_ROOT_FN_RE = /(?<![a-zA-Z0-9_-])scroll\(([^)]*?)\broot\b/gi;
-
-function rewriteDeclarationChunk(
-  chunk: string,
-  options: Pick<HtmlStickerSettings, 'aliasRoot' | 'mapViewportUnits'>,
-): string {
-  let out = options.mapViewportUnits ? replaceViewportUnitsInValue(chunk) : chunk;
-  if (options.aliasRoot && /scroll\(/i.test(out)) {
-    // Map `animation-timeline: scroll(root)` to `scroll(nearest)` so scroll-driven
-    // animations target the sticker's scroll container instead of the host page.
-    out = out.replace(SCROLL_ROOT_FN_RE, 'scroll($1nearest');
-  }
-  return out;
-}
-
-function replaceViewportUnitsInValue(chunk: string): string {
+function rewriteDeclarationChunk(chunk: string, options: CssRewriteSettings, mapRootScroll = options.aliasRoot): string {
+  const rewrite = (value: string): string => {
+    // The virtual viewport is square and fixed at mount. Resolve its lengths
+    // here so signed values and keyframes use the same size as normal styles.
+    if (options.mapViewportUnits) {
+      value = value.replace(VIEWPORT_DIM_RE, (_, number: string) => `${Number(number) * options.viewport / 100}px`);
+    }
+    if (mapRootScroll) {
+      value = value.replace(ROOT_SCROLL_RE, (_, trailingAxis?: string, leadingAxis?: string) =>
+        ROOT_SCROLL_TIMELINE_PREFIX + (trailingAxis ?? leadingAxis ?? 'block').toLowerCase());
+    }
+    return value;
+  };
   let out = '';
-  let plainStart = 0;
-  let i = 0;
-  while (i < chunk.length) {
+  let start = 0;
+  for (let i = 0; i < chunk.length; i++) {
     const atomEnd = skipCssAtomic(chunk, i);
     if (atomEnd !== -1) {
-      if (i > plainStart) {
-        out += chunk.slice(plainStart, i).replace(
-          VIEWPORT_DIM_RE,
-          (_, num: string, unit: string) => `${num}${VIEWPORT_UNIT_MAP[unit.toLowerCase()] ?? unit}`,
-        );
-      }
-      out += chunk.slice(i, atomEnd + 1);
-      i = atomEnd + 1;
-      plainStart = i;
-      continue;
+      out += rewrite(chunk.slice(start, i)) + chunk.slice(i, atomEnd + 1);
+      i = atomEnd;
+      start = i + 1;
     }
-    i++;
   }
-  if (plainStart < chunk.length) {
-    out += chunk.slice(plainStart).replace(
-      VIEWPORT_DIM_RE,
-      (_, num: string, unit: string) => `${num}${VIEWPORT_UNIT_MAP[unit.toLowerCase()] ?? unit}`,
-    );
-  }
-  return out;
+  return out + rewrite(chunk.slice(start));
 }
 
 function rewriteSelectorList(sel: string): string {
@@ -346,12 +308,12 @@ function rewriteSelectorList(sel: string): string {
  * Rewrite user CSS for Shadow DOM & virtual viewport compatibility:
  * - When `aliasRoot` is enabled, rewrites `:root`/`html` -> `:where(#html-sticker-html)`
  *   and `body` -> `:where(#html-sticker-root)` in selector positions only.
- * - When `mapViewportUnits` is enabled, rewrites `vw`/`vh`/`dvh`/`vmin`/`vmax` length
- *   tokens in declaration values & keyframes to container-query units (`cqw`/`cqh`/`cqmin`/`cqmax`).
+ * - When `mapViewportUnits` is enabled, resolves viewport lengths in declarations
+ *   and keyframes against the square virtual viewport.
  */
 export function rewriteHtmlStickerCss(
   css: string,
-  options: Pick<HtmlStickerSettings, 'aliasRoot' | 'mapViewportUnits'>,
+  options: CssRewriteSettings,
 ): string {
   if (!css || (!options.aliasRoot && !options.mapViewportUnits)) return css;
 
@@ -394,7 +356,7 @@ export function rewriteHtmlStickerCss(
           const atName = (/^@([a-zA-Z0-9_-]+)/.exec(strippedPrelude)?.[1] ?? '').toLowerCase();
           const nextAllowSelectors = allowSelectors && !NON_SELECTOR_AT_RULES.has(atName);
           const nextPrelude = options.mapViewportUnits && atName !== 'media'
-            ? replaceViewportUnitsInValue(prelude)
+            ? rewriteDeclarationChunk(prelude, options, false)
             : prelude;
           out += nextPrelude + '{' + transformBlock(src, i + 1, bodyEnd, nextAllowSelectors) + (depth === 0 ? '}' : '');
         } else {
@@ -477,6 +439,7 @@ ${s.reset ? ':where(*, *::before, *::after) { box-sizing: border-box; }' : ''}
   overflow: ${s.scroll ? 'auto' : 'hidden'};
   pointer-events: ${surfaceInteractive ? 'auto' : 'none'};
   scrollbar-width: thin;
+  ${s.aliasRoot ? `scroll-timeline: ${ROOT_SCROLL_AXES.map(axis => `${ROOT_SCROLL_TIMELINE_PREFIX}${axis} ${axis}`).join(', ')};` : ''}
 }
 :where(#html-sticker-root) {
   position: relative;
@@ -612,6 +575,30 @@ function resolveCssRelativeUrls(css: string, baseHref: string): string {
   });
 }
 
+function forwardFixedOverlayWheel(scroller: HTMLElement, event: WheelEvent): void {
+  if (!event.cancelable || event.defaultPrevented || event.ctrlKey || event.metaKey) return;
+  const unit = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? scroller.clientHeight : 1;
+  const left = event.deltaX * unit;
+  const top = event.deltaY * unit;
+  const canMove = (delta: number, offset: number, range: number, overflow: string): boolean =>
+    /^(auto|scroll|overlay)$/.test(overflow) && (delta > 0 ? offset < range - 0.5 : delta < 0 && offset > 0.5);
+  let fixed = false;
+  for (let el = event.target instanceof Element ? event.target : null; el && el !== scroller; el = el.parentElement) {
+    const css = getComputedStyle(el);
+    if (canMove(top, el.scrollTop, el.scrollHeight - el.clientHeight, css.overflowY)
+      || canMove(left, el.scrollLeft, el.scrollWidth - el.clientWidth, css.overflowX)) return;
+    if (css.position === 'fixed') {
+      fixed = true;
+      break;
+    }
+  }
+  if (!fixed) return;
+  // Fixed content attached to the viewport is outside the native scroll chain.
+  const x = scroller.scrollLeft, y = scroller.scrollTop;
+  scroller.scrollBy({ left, top, behavior: 'instant' });
+  if (scroller.scrollLeft !== x || scroller.scrollTop !== y) event.preventDefault();
+}
+
 /**
  * Mount combined HTML markup into an open ShadowRoot using the shared CodePen
  * compatibility pipeline (virtual viewport, selector aliasing, vw/vh mapping,
@@ -704,6 +691,9 @@ export function mountHtmlStickerIntoShadow(
 
   const htmlEl = document.createElement('ghost-sticker-html');
   htmlEl.id = 'html-sticker-html';
+  if (settings.scroll && options.interactiveScrollSurface) {
+    htmlEl.addEventListener('wheel', (event) => forwardFixedOverlayWheel(htmlEl, event), { passive: false });
+  }
   for (const [k, v] of Object.entries(htmlAttrs)) {
     try { htmlEl.setAttribute(k, v); } catch { /* ignore invalid attr */ }
   }
@@ -1136,7 +1126,7 @@ function patchScrollTriggerVars(
 ): Record<string, unknown> {
   const next: Record<string, unknown> = { ...vars };
   if (!next.scroller) next.scroller = mounted.htmlEl;
-  for (const key of ['trigger', 'endTrigger', 'pin'] as const) {
+  for (const key of ['scroller', 'trigger', 'endTrigger', 'pin'] as const) {
     const v = next[key];
     if (typeof v === 'string') {
       const rewritten = mounted.settings.aliasRoot ? rewriteSelectorList(v) : v;
@@ -1147,6 +1137,10 @@ function patchScrollTriggerVars(
   return next;
 }
 
+type MeasureLayout = <T>(measure: () => T) => T;
+type StickerScrollTrigger = { scroller?: unknown; refresh?: (...args: unknown[]) => unknown; kill?: () => void };
+type StickerAnimation = { scrollTrigger?: StickerScrollTrigger; kill?: () => void };
+
 function adaptImportedModule(
   mod: Record<string, unknown>,
   shadow: ShadowRoot,
@@ -1154,8 +1148,17 @@ function adaptImportedModule(
   cleanups: (() => void)[],
   onMutate: () => void,
   beforeHeadStyles: Set<HTMLStyleElement>,
+  measureLayout: MeasureLayout,
 ): Record<string, unknown> {
   const out: Record<string, unknown> = { ...mod };
+  const wrappedTriggers = new WeakSet<StickerScrollTrigger>();
+  const isStickerScroller = (el: unknown): boolean => el instanceof Element && mounted.viewportEl.contains(el);
+  const wrapRefresh = (trigger: StickerScrollTrigger | undefined): void => {
+    const refresh = trigger?.refresh;
+    if (!trigger || !refresh || !isStickerScroller(trigger.scroller) || wrappedTriggers.has(trigger)) return;
+    wrappedTriggers.add(trigger);
+    trigger.refresh = (...args) => measureLayout(() => refresh.apply(trigger, args));
+  };
 
   // 1. Tweakpane (`Pane`): mount inside ShadowRoot when no container is passed, mirror styles, auto-dispose.
   if (typeof mod.Pane === 'function') {
@@ -1188,7 +1191,7 @@ function adaptImportedModule(
     if (!stObj || (typeof stObj !== 'object' && typeof stObj !== 'function')) return stObj;
     const st = stObj as Record<string, unknown>;
     if (typeof st.create !== 'function' || typeof st.getAll !== 'function') return stObj;
-    const created: { kill?: () => void }[] = [];
+    const created: StickerScrollTrigger[] = [];
     cleanups.push(() => {
       for (const t of created) {
         try { t.kill?.(); } catch { /* ignore */ }
@@ -1200,8 +1203,10 @@ function adaptImportedModule(
         if (prop === 'create') {
           return (vars: Record<string, unknown>) => {
             const patched = vars && typeof vars === 'object' ? patchScrollTriggerVars(vars, shadow, mounted) : vars;
-            const inst = (target.create as (v: unknown) => { kill?: () => void })(patched);
+            const create = () => (target.create as (v: unknown) => StickerScrollTrigger)(patched);
+            const inst = isStickerScroller(patched?.scroller) ? measureLayout(create) : create();
             if (inst) created.push(inst);
+            wrapRefresh(inst);
             return inst;
           };
         }
@@ -1290,13 +1295,29 @@ function adaptImportedModule(
       return vars;
     };
 
+    const scopedTargets = (targets: unknown, vars: unknown): unknown => {
+      if (mounted.settings.scroll && vars && typeof vars === 'object' && 'scrollTo' in vars
+        && targets instanceof Window && targets.window === window) return mounted.htmlEl;
+      return resolveShadowTargets(targets, shadow, mounted.settings.aliasRoot);
+    };
+
+    const createAnimation = <T extends StickerAnimation>(vars: unknown, create: (patched: unknown) => T): T => {
+      const patched = patchVars(vars);
+      const trigger = (patched as { scrollTrigger?: { scroller?: unknown } } | undefined)?.scrollTrigger;
+      const animation = isStickerScroller(trigger?.scroller)
+        ? measureLayout(() => create(patched))
+        : create(patched);
+      wrapRefresh(animation?.scrollTrigger);
+      return animation;
+    };
+
     const wrapTimeline = (tl: Record<string, unknown>): Record<string, unknown> => new Proxy(tl, {
       get(target, prop, receiver) {
         if (prop === 'to' || prop === 'from' || prop === 'set') {
           return (targets: unknown, vars: unknown, position?: unknown) => {
             const res = (target[prop] as (...a: unknown[]) => unknown).call(
               target,
-              resolveShadowTargets(targets, shadow, mounted.settings.aliasRoot),
+              scopedTargets(targets, vars),
               patchVars(vars),
               ...(position !== undefined ? [position] : []),
             );
@@ -1307,7 +1328,7 @@ function adaptImportedModule(
           return (targets: unknown, fromVars: unknown, toVars: unknown, position?: unknown) => {
             const res = (target.fromTo as (...a: unknown[]) => unknown).call(
               target,
-              resolveShadowTargets(targets, shadow, mounted.settings.aliasRoot),
+              scopedTargets(targets, toVars),
               fromVars,
               patchVars(toVars),
               ...(position !== undefined ? [position] : []),
@@ -1334,28 +1355,27 @@ function adaptImportedModule(
         }
         if (prop === 'to' || prop === 'from' || prop === 'set') {
           return (targets: unknown, vars: unknown) => {
-            const anim = (target[prop] as (...a: unknown[]) => { kill?: () => void })(
-              resolveShadowTargets(targets, shadow, mounted.settings.aliasRoot),
-              patchVars(vars),
-            );
+            const anim = createAnimation(vars, (patched) => (target[prop] as (...a: unknown[]) => StickerAnimation)(
+              scopedTargets(targets, vars), patched,
+            ));
             if (anim) tracked.push(anim);
             return anim;
           };
         }
         if (prop === 'fromTo') {
           return (targets: unknown, fromVars: unknown, toVars: unknown) => {
-            const anim = (target.fromTo as (...a: unknown[]) => { kill?: () => void })(
-              resolveShadowTargets(targets, shadow, mounted.settings.aliasRoot),
-              fromVars,
-              patchVars(toVars),
-            );
+            const anim = createAnimation(toVars, (patched) => (target.fromTo as (...a: unknown[]) => StickerAnimation)(
+              scopedTargets(targets, toVars), fromVars, patched,
+            ));
             if (anim) tracked.push(anim);
             return anim;
           };
         }
         if (prop === 'timeline') {
           return (vars?: unknown) => {
-            const tl = (target.timeline as (v?: unknown) => Record<string, unknown> & { kill?: () => void })(patchVars(vars));
+            const tl = createAnimation(vars, (patched) => (
+              target.timeline as (v?: unknown) => Record<string, unknown> & StickerAnimation
+            )(patched));
             if (tl) tracked.push(tl);
             return tl ? wrapTimeline(tl) : tl;
           };
@@ -1464,6 +1484,7 @@ function buildAdaptedGlobalOverrides(
   cleanups: (() => void)[],
   onMutate: () => void,
   beforeHeadStyles: Set<HTMLStyleElement>,
+  measureLayout: MeasureLayout,
 ): Record<string, unknown> {
   const win = window as unknown as Record<string, unknown>;
   const globals: Record<string, unknown> = {};
@@ -1479,6 +1500,7 @@ function buildAdaptedGlobalOverrides(
     cleanups,
     onMutate,
     beforeHeadStyles,
+    measureLayout,
   );
   if (adapted.gsap && adapted.gsap !== win.gsap) globals.gsap = adapted.gsap;
   if (adapted.ScrollTrigger && adapted.ScrollTrigger !== win.ScrollTrigger) {
@@ -1493,7 +1515,7 @@ function buildAdaptedGlobalOverrides(
   // Also adapt Tweakpane v3 UMD namespace (`window.Tweakpane.Pane`).
   const tp = win.Tweakpane as Record<string, unknown> | undefined;
   if (tp && typeof tp === 'object' && typeof tp.Pane === 'function') {
-    const adaptedTp = adaptImportedModule({ Pane: tp.Pane }, shadow, mounted, cleanups, onMutate, beforeHeadStyles);
+    const adaptedTp = adaptImportedModule({ Pane: tp.Pane }, shadow, mounted, cleanups, onMutate, beforeHeadStyles, measureLayout);
     if (adaptedTp.Pane && adaptedTp.Pane !== tp.Pane) {
       globals.Tweakpane = new Proxy(tp, {
         get(target, prop, receiver) {
@@ -1510,7 +1532,7 @@ export interface RunStickerScriptsOptions {
   readonly onRequestPaint: () => void;
   readonly onError?: (err: unknown) => void;
   /** Measure the sticker with its canvas projection temporarily removed. */
-  readonly measureFlat?: (measure: () => DOMRect) => DOMRect;
+  readonly measureFlat?: MeasureLayout;
   /** External scripts to load sequentially before running inline scripts (defaults to `mounted.externalScripts`). */
   readonly externalScripts?: readonly ExternalStickerScript[];
 }
@@ -1626,6 +1648,28 @@ export function runHtmlStickerScripts(
     cancelAnimationFrame: trackedCancelRaf,
   };
   const scopedWin = createScopedStickerWindow(scopedDoc, mounted.settings, windowOverrides);
+  const { viewportEl } = mounted;
+  let measuring = false;
+  const measureLayout: MeasureLayout = (measure) => {
+    if (measuring) return measure();
+    const unscale = () => {
+      const { width, height } = viewportEl.getBoundingClientRect();
+      if (!(width > 0 && height > 0)) return measure();
+      const scale = STICKER_TEX_SIZE / mounted.settings.viewport;
+      const original = viewportEl.style.transform;
+      // ScrollTrigger combines native clientHeight with transformed client
+      // rects. Measure at one screen pixel per virtual pixel during refresh.
+      viewportEl.style.transform = `scale(${scale * viewportEl.offsetWidth / width}, ${scale * viewportEl.offsetHeight / height})`;
+      measuring = true;
+      try {
+        return measure();
+      } finally {
+        viewportEl.style.transform = original;
+        measuring = false;
+      }
+    };
+    return options.measureFlat ? options.measureFlat(unscale) : unscale();
+  };
 
   const beforeHeadStyles = new Set<HTMLStyleElement>(document.head.querySelectorAll('style'));
 
@@ -1635,7 +1679,7 @@ export function runHtmlStickerScripts(
     const mod = (await import(/* @vite-ignore */ url)) as Record<string, unknown>;
     if (disposed) throw ABORT_SENTINEL;
     syncInjectedHeadStyles(beforeHeadStyles, mounted);
-    return adaptImportedModule(mod, shadow, mounted, cleanups, options.onRequestPaint, beforeHeadStyles);
+    return adaptImportedModule(mod, shadow, mounted, cleanups, options.onRequestPaint, beforeHeadStyles, measureLayout);
   };
 
   const readClientRect = (element: Element): DOMRect => {
@@ -1645,7 +1689,6 @@ export function runHtmlStickerScripts(
   };
 
   const runInlineScripts = (adaptedGlobals?: Record<string, unknown>): void => {
-    const globalEntries = adaptedGlobals ? Object.entries(adaptedGlobals) : [];
     for (const rawCode of scripts) {
       if (disposed) return;
       try {
@@ -1682,6 +1725,10 @@ export function runHtmlStickerScripts(
           trackedRaf,
           trackedCancelRaf,
         ];
+        const globals: Record<string, unknown> = { ...adaptedGlobals };
+        if (code.includes('innerWidth')) globals.innerWidth = scopedWin.innerWidth;
+        if (code.includes('innerHeight')) globals.innerHeight = scopedWin.innerHeight;
+        const globalEntries = Object.entries(globals);
         if (globalEntries.length > 0) {
           const stripped = stripJsStringsAndComments(code);
           for (const [name, value] of globalEntries) {
@@ -1727,6 +1774,7 @@ export function runHtmlStickerScripts(
           cleanups,
           options.onRequestPaint,
           beforeHeadStyles,
+          measureLayout,
         );
         Object.assign(windowOverrides, adaptedGlobals);
         runInlineScripts(adaptedGlobals);

@@ -74,6 +74,9 @@ export function attachStickerPreviewCanvas(
   movePreviewHost(host, canvas, null);
   canvas.addEventListener('paint', paint);
   const disposeImages = shadow && prepareCanvasImages(shadow);
+  // Chrome needs a wheel listener on the drawable canvas itself to route
+  // native wheel input through its shadow DOM instead of scrolling the Lab.
+  canvas.addEventListener('wheel', requestPaint, { passive: false });
   shadow?.addEventListener('load', requestPaint, true);
   shadow?.addEventListener('scroll', requestPaint, true);
   requestPaint();
@@ -83,6 +86,7 @@ export function attachStickerPreviewCanvas(
     dispose(): void {
       cancelAnimationFrame(frame);
       canvas.removeEventListener('paint', paint);
+      canvas.removeEventListener('wheel', requestPaint);
       shadow?.removeEventListener('load', requestPaint, true);
       shadow?.removeEventListener('scroll', requestPaint, true);
       disposeImages?.();

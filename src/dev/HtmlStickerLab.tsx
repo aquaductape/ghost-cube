@@ -1064,6 +1064,7 @@ export const HtmlStickerLab: VoidComponent = () => {
   const [previewScale, setPreviewScale] = createSignal<PreviewScale>(1);
   const [canvasPreviewActive, setCanvasPreviewActive] = createSignal(false);
   const [canvasPreviewError, setCanvasPreviewError] = createSignal(false);
+  const [canvasPreviewHas3d, setCanvasPreviewHas3d] = createSignal(false);
   const [runtimeError, setRuntimeError] = createSignal<string | null>(null);
   const [paintCount, setPaintCount] = createSignal(0);
 
@@ -1170,6 +1171,16 @@ export const HtmlStickerLab: VoidComponent = () => {
   let disposePreviewScripts: (() => void) | null = null;
   let previewCanvas: ReturnType<typeof attachStickerPreviewCanvas> = null;
 
+  const checkCanvasPreviewDepth = (): void => {
+    const root = previewShadow?.getElementById('html-sticker-root');
+    if (!previewCanvas || !root) {
+      setCanvasPreviewHas3d(false);
+      return;
+    }
+    const preservesDepth = (element: Element): boolean => getComputedStyle(element).transformStyle === 'preserve-3d';
+    setCanvasPreviewHas3d(preservesDepth(root) || Array.from(root.querySelectorAll('*')).some(preservesDepth));
+  };
+
   const countPaint = (): void => {
     setPaintCount((n) => n + 1);
   };
@@ -1188,6 +1199,7 @@ export const HtmlStickerLab: VoidComponent = () => {
       previewCanvas = null;
     }
     setCanvasPreviewActive(!!previewCanvas);
+    checkCanvasPreviewDepth();
   };
 
   const cleanupPreviewRuntime = (): void => {
@@ -1226,9 +1238,13 @@ export const HtmlStickerLab: VoidComponent = () => {
       mirrorRegisteredProperties: true,
       settingsOverride: cfg,
       interactiveScrollSurface: true,
-      onAsyncUpdate: bumpPaint,
+      onAsyncUpdate: () => {
+        bumpPaint();
+        if (previewCanvas) checkCanvasPreviewDepth();
+      },
     });
     disposePreviewProperties = mounted.disposeProperties;
+    if (previewCanvas) checkCanvasPreviewDepth();
 
     previewMo = new MutationObserver(() => bumpPaint());
     previewMo.observe(shadow, { subtree: true, childList: true, attributes: true, characterData: true });
@@ -1793,7 +1809,7 @@ export const HtmlStickerLab: VoidComponent = () => {
                 type="button"
                 id="lab-toggle-vunits"
                 aria-pressed={ariaBool(settings().mapViewportUnits)}
-                title="Rewrite vw/vh/dvh/vmin/vmax CSS units to container units and map window.innerWidth/innerHeight"
+                title="Resolve CSS viewport units and window.innerWidth/innerHeight against the virtual viewport"
                 class={PILL_BTN_CLS}
                 onClick={() => patchSettings({ mapViewportUnits: !settings().mapViewportUnits })}
               >
@@ -2179,6 +2195,9 @@ export const HtmlStickerLab: VoidComponent = () => {
             <div class="mt-[10px] flex flex-wrap items-center justify-between gap-[8px] text-[0.75rem] text-muted">
               <Show when={canvasPreviewError()}>
                 <span role="status">Cube canvas unavailable. Showing the default preview.</span>
+              </Show>
+              <Show when={canvasPreviewHas3d()}>
+                <span role="status">Chrome’s canvas capture can lose CSS 3D depth. Switch to Default to see the full scene.</span>
               </Show>
               <span class="font-mono">{canvasPreviewActive() ? 'Canvas paints' : 'DOM updates'}: {paintCount()}</span>
             </div>

@@ -385,7 +385,7 @@ export function attachHtmlInCanvas(
     htmlProjection = projection;
   };
 
-  const measureFlatHtml = (measure: () => DOMRect): DOMRect => {
+  const measureFlatHtml = <T>(measure: () => T): T => {
     const surface = canvas, host = htmlHost, projection = htmlProjection;
     if (!surface?.updateElementGeometry || !host || !projection || projection.isIdentity) return measure();
     // A projected client rect is already an axis-aligned bounding box. Read it
