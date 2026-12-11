@@ -5,8 +5,9 @@
 // WebGL2 metallic chrome or glossy ABS/vinyl + 3D self-shadow post-processing.
 
 import type { Mat3 } from './math';
+import type { Decal } from './puzzles/geometry';
 import { STICKER_TEX_SIZE } from './renderer';
-import type { HtmlStickerDraw, HtmlStickerScene, MetallicEnv, ShadowScene } from './renderer';
+import type { HtmlStickerDecalDraw, HtmlStickerDraw, HtmlStickerScene, MetallicEnv, ShadowScene } from './renderer';
 import { prepareCanvasImages } from './textures/canvas-image-cors';
 import { createMetallicShader } from './metallic-shader';
 import type { MetallicShaderPass } from './metallic-shader';
@@ -61,6 +62,7 @@ export interface HtmlInCanvasController {
   setRoundedBevels(enabled: boolean): HtmlInCanvasStatus;
   syncMetallic(metallic: boolean): void;
   allowHtmlScripts(html: string): void;
+  isHtmlScriptsAllowed(html: string): boolean;
   inheritScriptTrust(prevHtml: string, nextHtml: string): void;
   getHtmlStickerSnapshot(): HTMLCanvasElement | null;
   onHtmlSnapshot(listener: () => void): () => void;
@@ -70,7 +72,162 @@ export interface HtmlInCanvasController {
 const LIVE_EVENTS = [
   'input', 'change', 'click', 'pointerdown', 'pointerup',
   'pointerover', 'pointerout', 'focusin', 'focusout', 'keyup', 'scroll', 'toggle', 'load',
+  'loadeddata', 'playing', 'seeked',
 ] as const;
+
+const DECAL_SCALE = 1000;
+
+interface CompiledDecalShape {
+  readonly path: Path2D;
+  readonly fill: string | null;
+  readonly fillRule: CanvasFillRule;
+  readonly stroke: string | null;
+  readonly lineWidth: number;
+  readonly lineCap: CanvasLineCap;
+  readonly lineJoin: CanvasLineJoin;
+}
+
+interface CompiledDecalArt {
+  readonly cutout: Path2D | null;
+  readonly cutoutPathStr: string | null;
+  readonly svg: {
+    readonly tx: number;
+    readonly ty: number;
+    readonly sx: number;
+    readonly sy: number;
+    readonly shapes: readonly CompiledDecalShape[];
+  } | null;
+}
+
+const compiledDecalCache = new WeakMap<Decal, CompiledDecalArt>();
+
+function collectSvgDecalShapes(
+  node: Element,
+  inherited: {
+    fill: string | null;
+    fillRule: CanvasFillRule;
+    stroke: string | null;
+    lineWidth: number;
+    lineCap: CanvasLineCap;
+    lineJoin: CanvasLineJoin;
+  },
+  out: CompiledDecalShape[],
+): void {
+  const rawFill = node.getAttribute('fill');
+  const fill = rawFill === null ? inherited.fill : rawFill === 'none' ? null : rawFill;
+  const rawFillRule = node.getAttribute('fill-rule');
+  const fillRule: CanvasFillRule = rawFillRule === 'evenodd'
+    ? 'evenodd'
+    : rawFillRule === 'nonzero'
+      ? 'nonzero'
+      : inherited.fillRule;
+  const rawStroke = node.getAttribute('stroke');
+  const stroke = rawStroke === null ? inherited.stroke : rawStroke === 'none' ? null : rawStroke;
+  const rawWidth = node.getAttribute('stroke-width');
+  const parsedWidth = rawWidth !== null ? Number(rawWidth) : NaN;
+  const lineWidth = Number.isFinite(parsedWidth) ? parsedWidth : inherited.lineWidth;
+  const rawCap = node.getAttribute('stroke-linecap');
+  const lineCap: CanvasLineCap = rawCap === 'round' || rawCap === 'square' || rawCap === 'butt'
+    ? rawCap
+    : inherited.lineCap;
+  const rawJoin = node.getAttribute('stroke-linejoin');
+  const lineJoin: CanvasLineJoin = rawJoin === 'round' || rawJoin === 'bevel' || rawJoin === 'miter'
+    ? rawJoin
+    : inherited.lineJoin;
+  const style = { fill, fillRule, stroke, lineWidth, lineCap, lineJoin };
+
+  const tag = node.tagName.toLowerCase();
+  if (tag === 'g' || tag === 'svg') {
+    for (const child of node.children) collectSvgDecalShapes(child, style, out);
+    return;
+  }
+
+  let path: Path2D | null = null;
+  if (tag === 'path') {
+    const d = node.getAttribute('d');
+    if (d) path = new Path2D(d);
+  } else if (tag === 'circle') {
+    const cx = Number(node.getAttribute('cx') ?? 0);
+    const cy = Number(node.getAttribute('cy') ?? 0);
+    const r = Number(node.getAttribute('r') ?? 0);
+    if (r > 0) {
+      path = new Path2D();
+      path.arc(cx, cy, r, 0, Math.PI * 2);
+    }
+  } else if (tag === 'ellipse') {
+    const cx = Number(node.getAttribute('cx') ?? 0);
+    const cy = Number(node.getAttribute('cy') ?? 0);
+    const rx = Number(node.getAttribute('rx') ?? 0);
+    const ry = Number(node.getAttribute('ry') ?? 0);
+    if (rx > 0 && ry > 0) {
+      path = new Path2D();
+      path.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+    }
+  } else if (tag === 'rect') {
+    const x = Number(node.getAttribute('x') ?? 0);
+    const y = Number(node.getAttribute('y') ?? 0);
+    const w = Number(node.getAttribute('width') ?? 0);
+    const h = Number(node.getAttribute('height') ?? 0);
+    if (w > 0 && h > 0) {
+      path = new Path2D();
+      path.rect(x, y, w, h);
+    }
+  } else if (tag === 'polygon' || tag === 'polyline') {
+    const nums = (node.getAttribute('points') ?? '').trim().split(/[\s,]+/).map(Number).filter(Number.isFinite);
+    if (nums.length >= 4) {
+      path = new Path2D();
+      path.moveTo(nums[0], nums[1]);
+      for (let i = 2; i + 1 < nums.length; i += 2) path.lineTo(nums[i], nums[i + 1]);
+      if (tag === 'polygon') path.closePath();
+    }
+  } else if (tag === 'line') {
+    const x1 = Number(node.getAttribute('x1') ?? 0);
+    const y1 = Number(node.getAttribute('y1') ?? 0);
+    const x2 = Number(node.getAttribute('x2') ?? 0);
+    const y2 = Number(node.getAttribute('y2') ?? 0);
+    path = new Path2D();
+    path.moveTo(x1, y1);
+    path.lineTo(x2, y2);
+  }
+
+  if (path && (style.fill || style.stroke)) {
+    out.push({ path, ...style });
+  }
+}
+
+function getCompiledDecal(decal: Decal, cutoutPathStr: string | null): CompiledDecalArt {
+  const cached = compiledDecalCache.get(decal);
+  if (cached && cached.cutoutPathStr === cutoutPathStr) return cached;
+
+  const cutout = cutoutPathStr ? new Path2D(cutoutPathStr) : null;
+  let svg: CompiledDecalArt['svg'] = null;
+  if ('svg' in decal) {
+    const w = decal.width * DECAL_SCALE;
+    const h = decal.height * DECAL_SCALE;
+    const doc = new DOMParser().parseFromString(
+      decal.svg.replaceAll('#14161b', 'currentColor'),
+      'image/svg+xml',
+    );
+    const root = doc.documentElement;
+    const [vx = 0, vy = 0, vw = w, vh = h] = (root.getAttribute('viewBox') ?? '')
+      .trim()
+      .split(/[\s,]+/)
+      .map(Number);
+    const sx = w / (vw || 1);
+    const sy = h / (vh || 1);
+    const shapes: CompiledDecalShape[] = [];
+    collectSvgDecalShapes(
+      root,
+      { fill: 'currentColor', fillRule: 'nonzero', stroke: null, lineWidth: 1, lineCap: 'butt', lineJoin: 'miter' },
+      shapes,
+    );
+    svg = { tx: -w / 2 - vx * sx, ty: -h / 2 - vy * sy, sx, sy, shapes };
+  }
+
+  const compiled: CompiledDecalArt = { cutout, cutoutPathStr, svg };
+  compiledDecalCache.set(decal, compiled);
+  return compiled;
+}
 
 function pointInPoly(x: number, y: number, poly: Float32Array): boolean {
   let inside = false;
@@ -145,6 +302,7 @@ export function attachHtmlInCanvas(
   let stageRetryCount = 0;
   let mountedHtml: string | null = null;
   let mountedHtmlDomKey: string | null = null;
+  let mountedAllowScripts = false;
   let mountedHtmlSettings: HtmlStickerSettings | null = null;
   let mountedHtmlViewportEl: HTMLElement | null = null;
   let mountedHtmlScrollEl: HTMLElement | null = null;
@@ -255,8 +413,9 @@ export function attachHtmlInCanvas(
 
   const hasActiveTimedHtmlAnimation = (): boolean => {
     if (!htmlShadow) return false;
-    const video = htmlShadow.querySelector('video');
-    if (video && !video.paused && !video.ended) return true;
+    for (const video of htmlShadow.querySelectorAll('video')) {
+      if (!video.paused && !video.ended) return true;
+    }
     if (typeof htmlShadow.getAnimations !== 'function') return false;
     // Ignore paused/finished animations and scroll/view-driven timelines (which only
     // advance on scroll events, not wall-clock frames).
@@ -358,6 +517,7 @@ export function attachHtmlInCanvas(
     htmlShadow = null;
     mountedHtml = null;
     mountedHtmlDomKey = null;
+    mountedAllowScripts = false;
     mountedHtmlSettings = null;
     mountedHtmlViewportEl = null;
     mountedHtmlScrollEl = null;
@@ -406,10 +566,11 @@ export function attachHtmlInCanvas(
       if (htmlHost) destroyHtmlSticker();
       return false;
     }
-    if (html === mountedHtml && htmlHost && htmlShadow) return false;
+    const allowScripts = trustedScriptHtml.has(html.trim());
+    if (html === mountedHtml && allowScripts === mountedAllowScripts && htmlHost && htmlShadow) return false;
     // Toggling `fit` only changes UV scale on the cube faces, not the Shadow DOM or scripts.
     const domKey = upsertHtmlStickerMeta(html, { fit: DEFAULT_HTML_STICKER_SETTINGS.fit });
-    if (domKey === mountedHtmlDomKey && htmlHost && htmlShadow) {
+    if (domKey === mountedHtmlDomKey && allowScripts === mountedAllowScripts && htmlHost && htmlShadow) {
       mountedHtml = html;
       if (mountedHtmlSettings) {
         mountedHtmlSettings = { ...mountedHtmlSettings, fit: parseHtmlStickerSettings(html).fit };
@@ -438,12 +599,12 @@ export function attachHtmlInCanvas(
     htmlMo?.disconnect();
     mountedHtml = html;
     mountedHtmlDomKey = domKey;
+    mountedAllowScripts = allowScripts;
     htmlSnapshotDirty = true;
     htmlCacheReady = false;
     activeStickerKey = null;
 
     const shadow = htmlShadow;
-    const allowScripts = trustedScriptHtml.has(html.trim());
     const mounted = mountHtmlStickerIntoShadow(shadow, html, {
       allowScripts,
       mirrorRegisteredProperties: allowScripts,
@@ -726,7 +887,7 @@ export function attachHtmlInCanvas(
     const vyScale = scaleY / elemScaleY;
     const ox = scene.originX;
     const oy = scene.originY;
-    const { draws, occluders } = scene;
+    const { draws, decals, occluders } = scene;
     let activeDraw: HtmlStickerDraw | null = null;
 
     const clipOutPoly = (op: Float32Array): void => {
@@ -855,6 +1016,106 @@ export function attachHtmlInCanvas(
         );
       }
       ctx.restore();
+    }
+
+    // Draw logo decals on top of the HTML stickers with matching piece occlusion and vinyl film.
+    for (let i = 0; i < decals.length; i++) {
+      const item: HtmlStickerDecalDraw = decals[i];
+      const art = getCompiledDecal(item.decal, item.cutoutPath);
+      c2d.save();
+      c2d.setTransform(1, 0, 0, 1, 0, 0);
+      if (item.opacity < 0.999) c2d.globalAlpha = item.opacity;
+
+      for (let k = occluders.length - 1; k >= 0; k--) {
+        const occ = occluders[k];
+        if (occ.orderIndex <= item.orderIndex) break;
+        if (occ.maxX < item.minX || occ.minX > item.maxX || occ.maxY < item.minY || occ.minY > item.maxY) continue;
+        if (occ.poly.length >= 6) clipOutPoly(occ.poly);
+      }
+
+      c2d.setTransform(
+        item.a * scaleX,
+        item.b * scaleY,
+        item.c * scaleX,
+        item.d * scaleY,
+        (item.e + ox) * scaleX,
+        (item.f + oy) * scaleY,
+      );
+
+      if (art.cutout) {
+        if (item.filmColor) {
+          c2d.fillStyle = item.filmColor;
+          c2d.fill(art.cutout);
+        }
+        if (item.sheenStop0 > 0.0005 || item.sheenStop1 > 0.0005 || item.sheenStop2 > 0.0005) {
+          const r = item.cutoutRadius;
+          const grad = c2d.createLinearGradient(item.dx * r, item.dy * r, -item.dx * r, -item.dy * r);
+          grad.addColorStop(0, `rgba(255,255,255,${item.sheenStop0.toFixed(3)})`);
+          grad.addColorStop(0.52, `rgba(255,255,255,${item.sheenStop1.toFixed(3)})`);
+          grad.addColorStop(1, `rgba(235,230,220,${item.sheenStop2.toFixed(3)})`);
+          c2d.fillStyle = grad;
+          c2d.fill(art.cutout);
+        }
+        if (item.shadowStroke || item.highlightStroke) {
+          c2d.save();
+          c2d.clip(art.cutout);
+          c2d.lineWidth = 5.5;
+          c2d.lineJoin = 'round';
+          const bevel = 3.0;
+          if (item.shadowStroke) {
+            c2d.save();
+            c2d.translate(item.dx * bevel, item.dy * bevel);
+            c2d.strokeStyle = item.shadowStroke;
+            c2d.stroke(art.cutout);
+            c2d.restore();
+          }
+          if (item.highlightStroke) {
+            c2d.save();
+            c2d.translate(-item.dx * bevel, -item.dy * bevel);
+            c2d.strokeStyle = item.highlightStroke;
+            c2d.stroke(art.cutout);
+            c2d.restore();
+          }
+          c2d.restore();
+        }
+        if (item.edgeStroke) {
+          c2d.lineWidth = 2.2;
+          c2d.lineJoin = 'round';
+          c2d.strokeStyle = item.edgeStroke;
+          c2d.stroke(art.cutout);
+        }
+      }
+
+      if (art.svg) {
+        c2d.save();
+        c2d.transform(art.svg.sx, 0, 0, art.svg.sy, art.svg.tx, art.svg.ty);
+        for (let s = 0; s < art.svg.shapes.length; s++) {
+          const shape = art.svg.shapes[s];
+          if (shape.fill) {
+            c2d.fillStyle = shape.fill === 'currentColor' ? item.color : shape.fill;
+            c2d.fill(shape.path, shape.fillRule);
+          }
+          if (shape.stroke) {
+            c2d.strokeStyle = shape.stroke === 'currentColor' ? item.color : shape.stroke;
+            c2d.lineWidth = shape.lineWidth;
+            c2d.lineCap = shape.lineCap;
+            c2d.lineJoin = shape.lineJoin;
+            c2d.stroke(shape.path);
+          }
+        }
+        c2d.restore();
+      } else if ('text' in item.decal) {
+        c2d.fillStyle = item.color;
+        c2d.textAlign = 'center';
+        c2d.textBaseline = 'middle';
+        const fontSize = item.decal.size * DECAL_SCALE;
+        c2d.font = item.decal.style === 'wordmark'
+          ? `900 ${fontSize}px "Arial Black", "Helvetica Neue", Arial, sans-serif`
+          : `700 ${fontSize}px "Snell Roundhand", "Segoe Script", "Brush Script MT", cursive`;
+        c2d.fillText(item.decal.text, 0, 0);
+      }
+
+      c2d.restore();
     }
 
     // Keep the native interaction target locked to the hovered/focused sticker (or front-most default).
@@ -1073,7 +1334,18 @@ export function attachHtmlInCanvas(
     },
     allowHtmlScripts(html: string): void {
       const trimmed = html.trim();
-      if (trimmed) trustedScriptHtml.add(trimmed);
+      if (!trimmed) return;
+      const wasTrusted = trustedScriptHtml.has(trimmed);
+      trustedScriptHtml.add(trimmed);
+      // If this exact HTML is already mounted in static/untrusted mode (e.g. from a
+      // shared link), trigger an immediate repaint so it remounts with scripts active.
+      if (!wasTrusted && mountedHtml && mountedHtml.trim() === trimmed && !mountedAllowScripts) {
+        requestPaint();
+      }
+    },
+    isHtmlScriptsAllowed(html: string): boolean {
+      const trimmed = html.trim();
+      return Boolean(trimmed && trustedScriptHtml.has(trimmed));
     },
     inheritScriptTrust(prevHtml: string, nextHtml: string): void {
       const prev = prevHtml.trim();

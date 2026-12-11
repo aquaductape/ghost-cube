@@ -8,8 +8,9 @@ import type { VoidComponent } from 'solid-js';
 import { isHtmlInCanvasSupported } from '../html-in-canvas';
 import { dot, mat3 } from '../math';
 import { Puzzle } from '../puzzles/puzzle';
-import { SHELL_UV_UPRIGHT, STICKER_TEX_SIZE } from '../renderer';
+import { DEFAULT_CUSTOM_THEME, SHELL_UV_UPRIGHT, STICKER_TEX_SIZE } from '../renderer';
 import { isHtmlMarkup } from '../textures/css-svg-loader';
+import { buildThemeShareUrl } from '../textures/theme-share';
 import {
   DEFAULT_HTML_STICKER_SETTINGS,
   HTML_STICKER_VIEWPORT_MAX,
@@ -17,6 +18,7 @@ import {
   HTML_STICKER_VIEWPORT_PRESETS,
   formatHtmlStickerMeta,
   hasModuleImports,
+  inspectHtmlStickerScripts,
   mountHtmlStickerIntoShadow,
   normalizeHtmlStickerSettings,
   parseExternalJsUrls,
@@ -29,6 +31,8 @@ import { attachStickerPreviewCanvas } from './sticker-preview-canvas';
 
 const STORAGE_KEY = 'ghost-cube-dev-html-lab-v2';
 const COLLECTION_STORAGE_KEY = 'ghost-cube-dev-html-lab-collection-v1';
+const COLLECTION_SORT_STORAGE_KEY = 'ghost-cube-dev-html-lab-sort-v1';
+const COLLECTION_FILTER_STORAGE_KEY = 'ghost-cube-dev-html-lab-filter-v1';
 
 // Front-face Ghost Cube sticker polygons mapped into the exact 240x240 UV space
 // used by `renderer.ts` (`SHELL_UV_UPRIGHT[2]` + `puzzle.shellHalf`).
@@ -651,52 +655,90 @@ export function combineStickerHtml(
   return parts.join('\n');
 }
 
+function dedentBlock(text: string): string {
+  const lines = text.replace(/^\r?\n+|\s+$/g, '').split(/\r?\n/);
+  let minIndent = Infinity;
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const indent = /^[ \t]*/.exec(line)?.[0].length ?? 0;
+    if (indent < minIndent) minIndent = indent;
+  }
+  if (!Number.isFinite(minIndent) || minIndent === 0) return lines.join('\n').trim();
+  return lines.map((line) => line.slice(minIndent)).join('\n').trim();
+}
+
+function isFullHtmlDocument(raw: string): boolean {
+  return /<(?:!doctype\s+html|html|head|body)\b/i.test(raw);
+}
+
 function splitCombinedHtml(raw: string): {
   html: string;
   css: string;
   js: string;
   externalCss: string;
   externalJs: string;
+  title: string;
   settings: HtmlStickerSettings;
 } {
   const settings = parseHtmlStickerSettings(raw);
-  const tpl = document.createElement('template');
-  tpl.innerHTML = raw;
   const styles: string[] = [];
   const scripts: string[] = [];
   const links: string[] = [];
   const extScripts: string[] = [];
+  let title = '';
 
-  for (const el of [...tpl.content.querySelectorAll('meta[name="ghost-sticker"]')]) {
-    el.remove();
-  }
-  for (const el of [...tpl.content.querySelectorAll('link[rel="stylesheet"]')]) {
-    const href = el.getAttribute('href')?.trim();
-    if (href) links.push(href);
-    el.remove();
-  }
-  for (const el of [...tpl.content.querySelectorAll('style')]) {
-    const text = el.textContent?.trim();
-    if (text) styles.push(text);
-    el.remove();
-  }
-  for (const el of [...tpl.content.querySelectorAll('script')]) {
-    const rawSrc = el.getAttribute('src')?.trim();
-    if (rawSrc) {
-      const type = (el.getAttribute('type') ?? '').trim().toLowerCase();
-      extScripts.push(type === 'module' ? `<script type="module" src="${escapeAttr(rawSrc)}"></script>` : rawSrc);
-    } else {
-      const text = el.textContent?.trim();
-      if (text) scripts.push(text);
+  const extractFromRoot = (root: ParentNode): void => {
+    const titleEl = root.querySelector('title');
+    if (titleEl) {
+      const t = titleEl.textContent?.trim();
+      if (t) title = t;
     }
-    el.remove();
+    for (const el of [...root.querySelectorAll('link[rel="stylesheet"]')]) {
+      const href = el.getAttribute('href')?.trim();
+      if (href) links.push(href);
+      el.remove();
+    }
+    for (const el of [...root.querySelectorAll('style')]) {
+      const text = dedentBlock(el.textContent ?? '');
+      if (text) styles.push(text);
+      el.remove();
+    }
+    for (const el of [...root.querySelectorAll('script')]) {
+      const rawSrc = el.getAttribute('src')?.trim();
+      if (rawSrc) {
+        const type = (el.getAttribute('type') ?? '').trim().toLowerCase();
+        extScripts.push(type === 'module' ? `<script type="module" src="${escapeAttr(rawSrc)}"></script>` : rawSrc);
+      } else {
+        const text = dedentBlock(el.textContent ?? '');
+        if (text) scripts.push(text);
+      }
+      el.remove();
+    }
+    for (const el of [...root.querySelectorAll('meta, title, base, link')]) {
+      el.remove();
+    }
+  };
+
+  let bodyHtml = '';
+  if (isFullHtmlDocument(raw)) {
+    const doc = new DOMParser().parseFromString(raw, 'text/html');
+    title = doc.title?.trim() ?? '';
+    extractFromRoot(doc);
+    bodyHtml = dedentBlock(doc.body?.innerHTML ?? '');
+  } else {
+    const tpl = document.createElement('template');
+    tpl.innerHTML = raw;
+    extractFromRoot(tpl.content);
+    bodyHtml = tpl.innerHTML.trim();
   }
+
   return {
-    html: tpl.innerHTML.trim(),
+    html: bodyHtml,
     css: styles.join('\n\n'),
     js: scripts.join('\n\n'),
     externalCss: links.join('\n'),
     externalJs: extScripts.join('\n'),
+    title,
     settings,
   };
 }
@@ -753,8 +795,83 @@ function normalizeCollectionItem(raw: unknown): SavedStickerItem | null {
   };
 }
 
-function sortCollection(items: readonly SavedStickerItem[]): SavedStickerItem[] {
-  return [...items].sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
+type CollectionSortMode = 'newest' | 'oldest' | 'name';
+type CollectionFilterMode = 'all' | 'html-css' | 'html-css-js';
+
+const COLLECTION_SORT_OPTIONS: readonly {
+  readonly key: CollectionSortMode;
+  readonly label: string;
+  readonly title: string;
+}[] = [
+  { key: 'newest', label: 'Newest', title: 'Most recently updated first' },
+  { key: 'oldest', label: 'Oldest', title: 'Oldest updated first' },
+  { key: 'name', label: 'Name', title: 'Alphabetical by name (A–Z)' },
+];
+
+const COLLECTION_FILTER_OPTIONS: readonly {
+  readonly key: CollectionFilterMode;
+  readonly label: string;
+  readonly title: string;
+}[] = [
+  { key: 'all', label: 'All', title: 'Show all saved stickers' },
+  { key: 'html-css', label: 'HTML/CSS', title: 'Show only HTML/CSS stickers (no JS)' },
+  { key: 'html-css-js', label: 'HTML/CSS/JS', title: 'Show only HTML/CSS/JS stickers' },
+];
+
+function isCollectionSortMode(value: unknown): value is CollectionSortMode {
+  return value === 'newest' || value === 'oldest' || value === 'name';
+}
+
+function isCollectionFilterMode(value: unknown): value is CollectionFilterMode {
+  return value === 'all' || value === 'html-css' || value === 'html-css-js';
+}
+
+function loadCollectionSort(): CollectionSortMode {
+  try {
+    const raw = localStorage.getItem(COLLECTION_SORT_STORAGE_KEY);
+    if (isCollectionSortMode(raw)) return raw;
+  } catch { /* ignore storage errors */ }
+  return 'newest';
+}
+
+function loadCollectionFilter(): CollectionFilterMode {
+  try {
+    const raw = localStorage.getItem(COLLECTION_FILTER_STORAGE_KEY);
+    if (isCollectionFilterMode(raw)) return raw;
+  } catch { /* ignore storage errors */ }
+  return 'all';
+}
+
+function itemHasJs(item: SavedStickerItem): boolean {
+  if (item.js.trim() || item.externalJs.trim()) return true;
+  if (!/<script\b|\bon[a-z]+\s*=/i.test(item.html)) return false;
+  return inspectHtmlStickerScripts(item.html).hasScripts;
+}
+
+function matchesCollectionFilter(item: SavedStickerItem, filter: CollectionFilterMode): boolean {
+  if (filter === 'all') return true;
+  const hasJs = itemHasJs(item);
+  return filter === 'html-css-js' ? hasJs : !hasJs;
+}
+
+function sortCollection(
+  items: readonly SavedStickerItem[],
+  mode: CollectionSortMode = 'newest',
+): SavedStickerItem[] {
+  const compareName = (a: SavedStickerItem, b: SavedStickerItem): number =>
+    a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' });
+  const compareNewest = (a: SavedStickerItem, b: SavedStickerItem): number =>
+    b.updatedAt - a.updatedAt || b.createdAt - a.createdAt || compareName(a, b);
+
+  return [...items].sort((a, b) => {
+    if (mode === 'oldest') {
+      return a.updatedAt - b.updatedAt || a.createdAt - b.createdAt || compareName(a, b);
+    }
+    if (mode === 'name') {
+      return compareName(a, b) || compareNewest(a, b);
+    }
+    return compareNewest(a, b);
+  });
 }
 
 function loadCollection(): SavedStickerItem[] {
@@ -867,6 +984,34 @@ export const HtmlStickerLab: VoidComponent = () => {
 
   // Saved collection stored in localStorage on localhost
   const [collection, setCollection] = createSignal<SavedStickerItem[]>(initialCollection);
+  const [collectionSort, setCollectionSortSignal] = createSignal<CollectionSortMode>(loadCollectionSort());
+  const setCollectionSort = (mode: CollectionSortMode): void => {
+    setCollectionSortSignal(mode);
+    try { localStorage.setItem(COLLECTION_SORT_STORAGE_KEY, mode); } catch { /* ignore storage errors */ }
+  };
+  const [collectionFilter, setCollectionFilterSignal] = createSignal<CollectionFilterMode>(loadCollectionFilter());
+  const setCollectionFilter = (mode: CollectionFilterMode): void => {
+    setCollectionFilterSignal(mode);
+    try { localStorage.setItem(COLLECTION_FILTER_STORAGE_KEY, mode); } catch { /* ignore storage errors */ }
+  };
+  const collectionCounts = createMemo(() => {
+    const items = collection();
+    let htmlCssJs = 0;
+    for (const item of items) {
+      if (itemHasJs(item)) htmlCssJs++;
+    }
+    return {
+      all: items.length,
+      'html-css': items.length - htmlCssJs,
+      'html-css-js': htmlCssJs,
+    };
+  });
+  const sortedCollection = createMemo(() => sortCollection(collection(), collectionSort()));
+  const visibleCollection = createMemo(() => {
+    const filter = collectionFilter();
+    const items = sortedCollection();
+    return filter === 'all' ? items : items.filter((item) => matchesCollectionFilter(item, filter));
+  });
   const [activeSavedId, setActiveSavedId] = createSignal<string | null>(initialSaved?.id ?? null);
   const [saveName, setSaveName] = createSignal(initialSaved?.name ?? '');
   const [saveFeedback, setSaveFeedback] = createSignal<string | null>(null);
@@ -893,6 +1038,10 @@ export const HtmlStickerLab: VoidComponent = () => {
       setStorageWarning(null);
     }
     if (scrollToId) {
+      const target = sorted.find((entry) => entry.id === scrollToId);
+      if (target && !matchesCollectionFilter(target, collectionFilter())) {
+        setCollectionFilter('all');
+      }
       requestAnimationFrame(() => {
         savedItemEls.get(scrollToId)?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
       });
@@ -1017,7 +1166,7 @@ export const HtmlStickerLab: VoidComponent = () => {
   };
 
   const exportCollectionJson = (): void => {
-    const payload = JSON.stringify({ version: 1, items: collection() }, null, 2);
+    const payload = JSON.stringify({ version: 1, items: sortedCollection() }, null, 2);
     const blob = new Blob([payload], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -1070,6 +1219,7 @@ export const HtmlStickerLab: VoidComponent = () => {
 
   const [importOpen, setImportOpen] = createSignal(false);
   const [importText, setImportText] = createSignal('');
+  const [importError, setImportError] = createSignal<string | null>(null);
   const [extCssOpen, setExtCssOpen] = createSignal(Boolean(initial.externalCss.trim()));
   const [extJsOpen, setExtJsOpen] = createSignal(Boolean(initial.externalJs.trim()));
 
@@ -1342,13 +1492,15 @@ export const HtmlStickerLab: VoidComponent = () => {
     setRunRev((r) => r + 1);
   };
 
-  const applyImportSplit = (): void => {
-    const raw = importText().trim();
+  const applyImportSplit = (rawOverride?: string): void => {
+    const raw = (rawOverride ?? importText()).trim();
     if (!raw) return;
     const parts = splitCombinedHtml(raw);
     clearTimeout(jsDebounceTimer);
     clearTimeout(extJsDebounceTimer);
     setActivePresetId(null);
+    setActiveSavedId(null);
+    if (parts.title) setSaveName(parts.title);
     setHtml(parts.html);
     setCss(parts.css);
     setJs(parts.js);
@@ -1362,7 +1514,24 @@ export const HtmlStickerLab: VoidComponent = () => {
     setRunRev((r) => r + 1);
     setImportOpen(false);
     setImportText('');
+    setImportError(null);
   };
+
+  const pasteFromClipboard = async (): Promise<void> => {
+    setImportError(null);
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text.trim()) {
+        setImportError('Clipboard is empty — copy an HTML page first or paste into the box below.');
+        return;
+      }
+      applyImportSplit(text);
+    } catch {
+      setImportError('Clipboard read was blocked — press Cmd/Ctrl+V into the box below instead.');
+    }
+  };
+
+  const htmlHasFullDoc = createMemo(() => isFullHtmlDocument(html()));
 
   const stagePx = createMemo(() => Math.round(STICKER_TEX_SIZE * previewScale()));
 
@@ -1441,11 +1610,15 @@ export const HtmlStickerLab: VoidComponent = () => {
               </button>
               <button
                 type="button"
+                id="lab-paste-html-btn"
                 aria-pressed={ariaBool(importOpen())}
                 class={ACTION_BTN_CLS}
-                onClick={() => setImportOpen((v) => !v)}
+                onClick={() => {
+                  setImportError(null);
+                  setImportOpen((v) => !v);
+                }}
               >
-                {importOpen() ? 'Close Split' : 'Split Combined HTML'}
+                {importOpen() ? 'Close Paste' : 'Paste HTML'}
               </button>
               <button
                 type="button"
@@ -1565,17 +1738,82 @@ export const HtmlStickerLab: VoidComponent = () => {
                 </p>
               }
             >
-              <div
-                id="lab-collection-list"
-                class="flex flex-wrap items-center gap-[6px]"
-                role="list"
-                aria-label="Saved HTML sticker collection"
+              <div class="flex flex-wrap items-center gap-x-[16px] gap-y-[6px]">
+                <div
+                  id="lab-collection-filter"
+                  class="flex flex-wrap items-center gap-[5px]"
+                  role="group"
+                  aria-label="Filter saved collection"
+                >
+                  <span class="text-[0.74rem] font-semibold text-muted mr-[2px]">Filter</span>
+                  <For each={COLLECTION_FILTER_OPTIONS}>
+                    {(opt) => (
+                      <button
+                        type="button"
+                        id={`lab-filter-${opt.key}`}
+                        aria-pressed={ariaBool(collectionFilter() === opt.key)}
+                        title={opt.title}
+                        class={PILL_BTN_CLS}
+                        onClick={() => setCollectionFilter(opt.key)}
+                      >
+                        {opt.label} ({collectionCounts()[opt.key]})
+                      </button>
+                    )}
+                  </For>
+                </div>
+
+                <div
+                  id="lab-collection-sort"
+                  class="flex flex-wrap items-center gap-[5px]"
+                  role="group"
+                  aria-label="Sort saved collection"
+                >
+                  <span class="text-[0.74rem] font-semibold text-muted mr-[2px]">Sort</span>
+                  <For each={COLLECTION_SORT_OPTIONS}>
+                    {(opt) => (
+                      <button
+                        type="button"
+                        id={`lab-sort-${opt.key}`}
+                        aria-pressed={ariaBool(collectionSort() === opt.key)}
+                        title={opt.title}
+                        class={PILL_BTN_CLS}
+                        onClick={() => setCollectionSort(opt.key)}
+                      >
+                        {opt.label}
+                      </button>
+                    )}
+                  </For>
+                </div>
+              </div>
+              <Show
+                when={visibleCollection().length > 0}
+                fallback={
+                  <div class="flex flex-wrap items-center gap-[8px] text-[0.75rem] text-muted">
+                    <span>
+                      No {collectionFilter() === 'html-css' ? 'HTML/CSS' : 'HTML/CSS/JS'} stickers in collection.
+                    </span>
+                    <button
+                      type="button"
+                      class={PILL_BTN_CLS}
+                      onClick={() => setCollectionFilter('all')}
+                    >
+                      Show all
+                    </button>
+                  </div>
+                }
               >
-                <For each={collection()}>
+                <div
+                  id="lab-collection-list"
+                  class="flex flex-wrap items-center gap-[6px]"
+                  role="list"
+                  aria-label="Saved HTML sticker collection"
+                >
+                  <For each={visibleCollection()}>
                   {(item) => {
                     const isActive = () => activeSavedId() === item.id;
                     const isMenuOpen = () => menuOpenId() === item.id;
                     const isRenaming = () => renamingId() === item.id;
+                    const hasJs = () => itemHasJs(item);
                     const itemOutput = () => combineStickerHtml(
                       item.html,
                       item.css,
@@ -1585,7 +1823,7 @@ export const HtmlStickerLab: VoidComponent = () => {
                       item.externalJs,
                     );
                     const metaLabel = () => {
-                      const tags: string[] = [`${item.settings.viewport}px`];
+                      const tags: string[] = [hasJs() ? 'HTML/CSS/JS' : 'HTML/CSS', `${item.settings.viewport}px`];
                       if (item.settings.fit === 'body') tags.push('body');
                       if (item.settings.scroll) tags.push('scroll');
                       return tags.join(' · ');
@@ -1597,6 +1835,7 @@ export const HtmlStickerLab: VoidComponent = () => {
                         }}
                         role="listitem"
                         data-saved-id={item.id}
+                        data-kind={hasJs() ? 'html-css-js' : 'html-css'}
                         class={[
                           'relative inline-flex items-center rounded-full border transition-colors duration-150',
                           isActive()
@@ -1725,8 +1964,9 @@ export const HtmlStickerLab: VoidComponent = () => {
                       </div>
                     );
                   }}
-                </For>
-              </div>
+                  </For>
+                </div>
+              </Show>
             </Show>
           </div>
 
@@ -1928,25 +2168,71 @@ export const HtmlStickerLab: VoidComponent = () => {
             <div class="mb-[12px] p-[12px] rounded-[10px] border border-dashed border-line-strong bg-well grid gap-[8px]">
               <div class="flex flex-wrap items-center justify-between gap-[8px]">
                 <span class="text-[0.8rem] font-semibold">
-                  Paste combined HTML (extracts <code>&lt;meta&gt;</code>, <code>&lt;link&gt;</code>, <code>&lt;style&gt;</code> &amp; <code>&lt;script&gt;</code>)
+                  Paste full HTML page or sticker HTML (extracts <code>&lt;link&gt;</code>, <code>&lt;style&gt;</code>, <code>&lt;body&gt;</code>, <code>&lt;script src&gt;</code> &amp; <code>&lt;script&gt;</code>)
                 </span>
-                <button
-                  type="button"
-                  class={ACTION_BTN_CLS}
-                  disabled={!importText().trim()}
-                  onClick={applyImportSplit}
-                >
-                  Split into HTML / CSS / JS
-                </button>
+                <div class="flex flex-wrap items-center gap-[6px]">
+                  <button
+                    type="button"
+                    id="lab-paste-clipboard-btn"
+                    class={ACTION_BTN_CLS}
+                    onClick={() => void pasteFromClipboard()}
+                  >
+                    Paste from Clipboard
+                  </button>
+                  <button
+                    type="button"
+                    id="lab-import-split-btn"
+                    class={ACTION_BTN_CLS}
+                    disabled={!importText().trim()}
+                    onClick={() => applyImportSplit()}
+                  >
+                    Split into Editors
+                  </button>
+                </div>
               </div>
+              <Show when={importError()}>
+                {(msg) => (
+                  <div class="px-[10px] py-[6px] rounded-[8px] border border-[color-mix(in_oklab,var(--warn)_45%,transparent)] bg-[color-mix(in_oklab,var(--warn)_10%,transparent)] text-[var(--warn)] text-[0.76rem]">
+                    {msg()}
+                  </div>
+                )}
+              </Show>
               <textarea
-                rows="4"
+                id="lab-import-input"
+                rows="6"
                 spellcheck="false"
-                placeholder="<style>...</style>&#10;<div>...</div>&#10;<script>...</script>"
+                ref={(el) => {
+                  requestAnimationFrame(() => el.focus());
+                }}
+                placeholder={'<!DOCTYPE html>\n<html>\n<head>\n  <link rel="stylesheet" href="...">\n  <style>...</style>\n</head>\n<body>\n  <div>...</div>\n  <script src="..."></script>\n  <script type="module">...</script>\n</body>\n</html>'}
                 value={importText()}
-                onInput={(e) => setImportText(e.currentTarget.value)}
+                onInput={(e) => {
+                  setImportError(null);
+                  setImportText(e.currentTarget.value);
+                }}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && importText().trim()) {
+                    e.preventDefault();
+                    applyImportSplit();
+                  }
+                }}
                 class="w-full p-[10px] rounded-[8px] border border-line bg-surface text-ink font-mono text-[12px] leading-[1.45] resize-y outline-none focus:border-accent"
               />
+            </div>
+          </Show>
+
+          <Show when={htmlHasFullDoc()}>
+            <div class="mb-[12px] px-[12px] py-[8px] rounded-[10px] border border-[color-mix(in_oklab,var(--accent)_45%,transparent)] bg-[color-mix(in_oklab,var(--accent)_10%,transparent)] flex flex-wrap items-center justify-between gap-[8px] text-[0.78rem]">
+              <span>
+                Full HTML document detected in the HTML pane — split <code>&lt;link&gt;</code>, <code>&lt;style&gt;</code>, and <code>&lt;script&gt;</code> into their editors?
+              </span>
+              <button
+                type="button"
+                class={ACTION_BTN_CLS}
+                onClick={() => applyImportSplit(html())}
+              >
+                Split Document
+              </button>
             </div>
           </Show>
 
@@ -2227,6 +2513,26 @@ export const HtmlStickerLab: VoidComponent = () => {
                   onClick={() => void copyText('html', combinedOutput())}
                 >
                   {copiedId() === 'html' ? 'Copied' : 'Copy HTML'}
+                </button>
+                <button
+                  type="button"
+                  id="lab-copy-share-btn"
+                  data-copied={copiedId() === 'share' ? 'true' : undefined}
+                  title="Copy a compressed shareable Ghost Cube link with this HTML sticker"
+                  class={ACTION_BTN_CLS}
+                  disabled={!combinedOutput() || !recognizedAsHtml()}
+                  onClick={() => {
+                    const out = combinedOutput();
+                    if (!out) return;
+                    const cubeBase = new URL('./', location.href).href;
+                    void buildThemeShareUrl(
+                      { ...DEFAULT_CUSTOM_THEME, stickers: '#f5f6f8', stickerCss: out, metallic: false },
+                      '3x3',
+                      cubeBase,
+                    ).then(({ url }) => copyText('share', url));
+                  }}
+                >
+                  {copiedId() === 'share' ? 'Link Copied' : 'Copy Share Link'}
                 </button>
                 <button
                   type="button"

@@ -261,11 +261,11 @@ function mountCssArt(
   idPrefix: string,
   artId: string,
   imageSizes: Readonly<Record<string, ImageSize>>,
-): { opaque: boolean; mounted: boolean; cloneNode: SVGGElement | null } {
+): { opaque: boolean; mounted: boolean } {
   const compile = getCssToSvg();
   if (!compile) {
     void loadCssToSvg();
-    return { opaque: true, mounted: false, cloneNode: null };
+    return { opaque: true, mounted: false };
   }
   const res = compile(cssText, {
     width: STICKER_TEX_SIZE,
@@ -276,10 +276,9 @@ function mountCssArt(
   });
   const doc = new DOMParser().parseFromString(res.svg, 'image/svg+xml');
   const root = doc.documentElement;
-  if (root.querySelector('parsererror')) return { opaque: true, mounted: false, cloneNode: null };
+  if (root.querySelector('parsererror')) return { opaque: true, mounted: false };
 
-  const hasForeignObject = /<foreignObject\b/i.test(res.svg);
-  const artGroup = svgEl('g', hasForeignObject ? {} : { id: artId });
+  const artGroup = svgEl('g', { id: artId });
   for (const child of [...root.children]) {
     if (child.localName === 'defs') {
       for (const defChild of [...child.children]) defs.append(document.importNode(defChild, true));
@@ -287,16 +286,8 @@ function mountCssArt(
       artGroup.append(document.importNode(child, true));
     }
   }
-  if (!hasForeignObject) defs.append(artGroup);
-  return { opaque: res.opaque, mounted: true, cloneNode: hasForeignObject ? artGroup : null };
-}
-
-function makeArtInstance(art: { cloneNode: SVGGElement | null }, artId: string): Element {
-  if (!art.cloneNode) return svgEl('use', { href: `#${artId}` });
-  const clone = art.cloneNode.cloneNode(true) as Element;
-  clone.removeAttribute('id');
-  for (const elWithId of clone.querySelectorAll('[id]')) elWithId.removeAttribute('id');
-  return clone;
+  defs.append(artGroup);
+  return { opaque: res.opaque, mounted: true };
 }
 
 export interface FaceAlignPopoverProps {
@@ -443,7 +434,7 @@ export const FaceAlignPopover: VoidComponent<FaceAlignPopoverProps> = (props) =>
           defs.append(plClip);
           const plWrap = svgEl('g', { 'clip-path': `url(#${plClipId})` });
           const plUseWrap = svgEl('g', { transform: faceTexMatrix(spec, pAlign, pRot[geom.shell]) });
-          plUseWrap.append(makeArtInstance(plasticArt, plArtId));
+          plUseWrap.append(svgEl('use', { href: `#${plArtId}` }));
           plWrap.append(plUseWrap);
           bodyLayer.append(plWrap);
         }
@@ -467,7 +458,7 @@ export const FaceAlignPopover: VoidComponent<FaceAlignPopoverProps> = (props) =>
                 }
               } else {
                 const stUseWrap = svgEl('g', { transform: faceTexMatrix(spec, sAlign, sRot[geom.shell]) });
-                stUseWrap.append(makeArtInstance(stickerArt, stArtId));
+                stUseWrap.append(svgEl('use', { href: `#${stArtId}` }));
                 stLayer.append(stUseWrap);
               }
             } else {

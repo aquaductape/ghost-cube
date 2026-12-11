@@ -91,6 +91,34 @@ export interface HtmlStickerDraw {
   readonly walls?: readonly HtmlStickerWall[];
 }
 
+export interface HtmlStickerDecalDraw {
+  readonly orderIndex: number;
+  readonly opacity: number;
+  readonly decal: Decal;
+  readonly cutoutPath: string | null;
+  readonly cutoutRadius: number;
+  readonly a: number;
+  readonly b: number;
+  readonly c: number;
+  readonly d: number;
+  readonly e: number;
+  readonly f: number;
+  readonly minX: number;
+  readonly minY: number;
+  readonly maxX: number;
+  readonly maxY: number;
+  readonly dx: number;
+  readonly dy: number;
+  readonly sheenStop0: number;
+  readonly sheenStop1: number;
+  readonly sheenStop2: number;
+  readonly color: string;
+  readonly filmColor: string | null;
+  readonly shadowStroke: string | null;
+  readonly highlightStroke: string | null;
+  readonly edgeStroke: string | null;
+}
+
 export interface HtmlOccluderHull {
   readonly orderIndex: number;
   readonly minX: number;
@@ -109,6 +137,7 @@ export interface HtmlStickerScene {
   readonly viewW: number;
   readonly viewH: number;
   readonly draws: readonly HtmlStickerDraw[];
+  readonly decals: readonly HtmlStickerDecalDraw[];
   readonly occluders: readonly HtmlOccluderHull[];
 }
 
@@ -502,32 +531,13 @@ export function encodeCustomTheme(custom: CustomTheme): string {
   return sCss ? `${base}~${encodeBase64Url(sCss)}` : base;
 }
 
-export function decodeCustomTheme(code: string): CustomTheme | null {
-  const trimmed = code.trim();
-  const parts = trimmed.split('~');
-  if (parts.length > 3) return null;
-  const basePart = parts[0];
+export function decodeCustomThemeParts(
+  basePart: string,
+  stickerCss: string | null,
+  plasticCss: string | null,
+): CustomTheme | null {
   const m = /^([0-9a-f]{6}(?:[0-9a-f]{2})?)-([0-9a-f]{6}(?:[0-9a-f]{2})?)(?:-([0-9a-f]{6}(?:[0-9a-f]{2})?|auto))?(?:-([mp])([01])?([ai])?(?:r([0-3]{6}))?(b)?(?:q([0-3]{6}))?(?:f([0-9a-f]{6}(?:[0-9a-f]{2})?))?(?:o(\d{1,3}))?(?:s(w|[0-9a-f]{6}(?:[0-9a-f]{2})?))?(?:k(w|[0-9a-f]{6}(?:[0-9a-f]{2})?))?)?$/i.exec(basePart);
   if (!m) return null;
-
-  let stickerCss: string | null = null;
-  let plasticCss: string | null = null;
-  if (parts.length === 2) {
-    if (!parts[1]) return null;
-    const decoded = decodeBase64Url(parts[1]);
-    if (!decoded) return null;
-    stickerCss = decoded;
-  } else if (parts.length === 3) {
-    if (parts[1]) {
-      const decoded = decodeBase64Url(parts[1]);
-      if (!decoded) return null;
-      stickerCss = decoded;
-    }
-    if (!parts[2]) return null;
-    const decodedPlastic = decodeBase64Url(parts[2]);
-    if (!decodedPlastic) return null;
-    plasticCss = decodedPlastic;
-  }
 
   const stickers = `#${m[1].toLowerCase()}`;
   const plastic = `#${m[2].toLowerCase()}`;
@@ -568,6 +578,35 @@ export function decodeCustomTheme(code: string): CustomTheme | null {
     plasticFaceRot,
     plasticEdge,
   };
+}
+
+export function decodeCustomTheme(code: string): CustomTheme | null {
+  const trimmed = code.trim();
+  const parts = trimmed.split('~');
+  if (parts.length > 3) return null;
+  const basePart = parts[0];
+
+  let stickerCss: string | null = null;
+  let plasticCss: string | null = null;
+  if (parts.length === 2) {
+    if (!parts[1] || parts[1].startsWith('!')) return null;
+    const decoded = decodeBase64Url(parts[1]);
+    if (!decoded) return null;
+    stickerCss = decoded;
+  } else if (parts.length === 3) {
+    if (parts[1]) {
+      if (parts[1].startsWith('!')) return null;
+      const decoded = decodeBase64Url(parts[1]);
+      if (!decoded) return null;
+      stickerCss = decoded;
+    }
+    if (!parts[2] || parts[2].startsWith('!')) return null;
+    const decodedPlastic = decodeBase64Url(parts[2]);
+    if (!decodedPlastic) return null;
+    plasticCss = decodedPlastic;
+  }
+
+  return decodeCustomThemeParts(basePart, stickerCss, plasticCss);
 }
 
 export type ThemeName = keyof typeof THEMES | 'custom';
@@ -831,22 +870,6 @@ interface StickerTex {
 
 type SurfaceSlot = 'sticker' | 'plastic';
 
-export const TEX_INSTANCE_MODES = {
-  auto: {
-    name: 'Auto',
-    about: 'Uses <use> for SVG/CSS patterns and direct DOM cloning only for <foreignObject>',
-  },
-  use: {
-    name: '<use>',
-    about: 'Always instances tile textures via shared <use href="#..."> (browsers ignore <foreignObject> inside <use>)',
-  },
-  clone: {
-    name: 'Clone',
-    about: 'Always clones the texture DOM directly into each visible tile instead of <use>',
-  },
-} as const;
-export type TexInstanceMode = keyof typeof TEX_INSTANCE_MODES;
-
 interface CssTexSlot {
   readonly kind: SurfaceSlot;
   readonly artId: string;
@@ -856,7 +879,6 @@ interface CssTexSlot {
   animPatterns: SVGPatternElement[];
   animDrivers: HTMLImageElement[];
   hasAnimatedImage: boolean;
-  useDirectClone: boolean;
   canBleed: boolean;
   artNode: Element | null;
   bakeId: number;
@@ -876,7 +898,6 @@ function makeCssTexSlot(kind: SurfaceSlot): CssTexSlot {
     animPatterns: [],
     animDrivers: [],
     hasAnimatedImage: false,
-    useDirectClone: false,
     canBleed: false,
     artNode: null,
     bakeId: 0,
@@ -968,6 +989,7 @@ interface StickerFilm {
   highlight: SVGPathElement;
   shadow: SVGPathElement;
   radius: number;
+  cutoutPath: string;
 }
 
 interface DecalNode {
@@ -1204,7 +1226,7 @@ function decalNode(decal: Decal, defs: SVGDefsElement): DecalNode {
     bevel.append(shadow, highlight);
     filmGroup.append(tint, body, bevel, edge);
     group.append(filmGroup);
-    film = { sheen, highlight, shadow, radius };
+    film = { sheen, highlight, shadow, radius, cutoutPath: d };
   }
   if ('svg' in decal) {
     const w = decal.width * DECAL_SCALE, h = decal.height * DECAL_SCALE;
@@ -1277,7 +1299,21 @@ export class Renderer {
   #stickerHtml: string | null = null;
   #htmlStickerFit: HtmlStickerFit = DEFAULT_HTML_STICKER_SETTINGS.fit;
   readonly #htmlPieceDraws: Omit<HtmlStickerDraw, 'orderIndex' | 'opacity'>[][];
+  readonly #htmlPieceDecals: Omit<HtmlStickerDecalDraw, 'orderIndex' | 'opacity'>[][];
   readonly #htmlPieceHulls: (Omit<HtmlOccluderHull, 'orderIndex'> | null)[];
+  #decalStyle: {
+    color: string;
+    filmColor: string | null;
+    shadowStroke: string | null;
+    highlightStroke: string | null;
+    edgeStroke: string | null;
+  } = {
+    color: '#14161b',
+    filmColor: null,
+    shadowStroke: 'rgb(28 24 20 / 0.13)',
+    highlightStroke: 'rgb(255 255 255 / 0.52)',
+    edgeStroke: 'rgb(64 58 52 / 0.08)',
+  };
   #stickerInsetDefs: Element[] = [];
   #stickerInsetSpec: LinearGradientSpec | null = null;
   #stickerInsetCompiledCss: string | null = null;
@@ -1286,7 +1322,6 @@ export class Renderer {
   #cssAnimParity = false;
   #cssRevision = 0;
   #hasAlphaGroups = false;
-  #texInstanceMode: TexInstanceMode = 'auto';
   readonly #imageSizes: Record<string, ImageSize> = {};
   readonly #imageLoading = new Set<string>();
   readonly #imageFailed = new Set<string>();
@@ -1389,6 +1424,7 @@ export class Renderer {
     });
     this.#shadowTransforms = new Float32Array(puzzle.pieces.length * 16);
     this.#htmlPieceDraws = puzzle.pieces.map(() => []);
+    this.#htmlPieceDecals = puzzle.pieces.map(() => []);
     this.#htmlPieceHulls = puzzle.pieces.map(() => null);
     this.#maxRadius = Math.max(
       ...this.#corners.flatMap((cs) => cs.map((v) => Math.hypot(v[0], v[1], v[2]))),
@@ -1605,29 +1641,6 @@ export class Renderer {
   get customPlasticCssResult(): CssToSvgResult | null { return this.#hasActivePlasticCss ? this.#plasticSlot.result : null; }
   get customPlasticCssSvg(): string | null { return this.#hasActivePlasticCss ? (this.#plasticSlot.result?.svg ?? null) : null; }
   get customImageSizes(): Readonly<Record<string, ImageSize>> { return this.#imageSizes; }
-  get texInstanceMode(): TexInstanceMode { return this.#texInstanceMode; }
-  set texInstanceMode(mode: TexInstanceMode) {
-    if (mode === this.#texInstanceMode) return;
-    this.#texInstanceMode = mode;
-    if (this.#theme !== 'custom' || this.#custom.metallic) return;
-    let updated = false;
-    const sCss = this.#custom.stickerCss?.trim() ?? '';
-    const pCss = this.#custom.plasticCss?.trim() ?? '';
-    if (sCss && !this.#hasActiveStickerInsetContour) {
-      this.#compileCssSlot(this.#stickerSlot, sCss, true);
-      updated = true;
-    } else if (this.#hasActiveStickerInsetContour) {
-      this.#destroySlotTextures('sticker');
-      this.#cssRevision++;
-      this.#drawn.fill(null);
-      updated = true;
-    }
-    if (pCss) {
-      this.#compileCssSlot(this.#plasticSlot, pCss, true);
-      updated = true;
-    }
-    if (updated) this.onPatternUpdate?.(false);
-  }
   get hasAnimatedTexture(): boolean {
     return (this.#hasActiveStickerCss && this.#stickerSlot.hasAnimatedImage)
       || (this.#hasActivePlasticCss && this.#plasticSlot.hasAnimatedImage);
@@ -1670,30 +1683,36 @@ export class Renderer {
     const dark = this.isDarkSurface;
     this.#svg.dataset.theme = this.#theme;
     this.#svg.dataset.surface = dark ? 'dark' : 'light';
+    if (this.#hasActiveStickerHtml) this.#svg.dataset.htmlSticker = 'true';
+    else delete this.#svg.dataset.htmlSticker;
 
+    let decalColor = dark ? '#ebe9e4' : '#14161b';
     if (this.#theme === 'custom' && this.#custom.logoColor) {
+      decalColor = this.#custom.logoColor;
       this.#svg.dataset.logoCustom = 'true';
-      this.#svg.style.setProperty('--custom-decal', this.#custom.logoColor);
+      this.#svg.style.setProperty('--custom-decal', decalColor);
     } else if (this.#theme === 'custom' && this.#custom.logoFilmColor) {
       // Auto contrast adapts to the logo's custom film tint composited over the sticker.
+      decalColor = autoLogoColor(compositeHex(this.#custom.logoFilmColor, this.#surfaceHexForCustom()));
       this.#svg.dataset.logoCustom = 'true';
-      this.#svg.style.setProperty(
-        '--custom-decal',
-        autoLogoColor(compositeHex(this.#custom.logoFilmColor, this.#surfaceHexForCustom())),
-      );
+      this.#svg.style.setProperty('--custom-decal', decalColor);
     } else {
       delete this.#svg.dataset.logoCustom;
       this.#svg.style.removeProperty('--custom-decal');
     }
 
-    if (this.#theme === 'custom' && this.#custom.logoFilmColor) {
+    const filmColor = this.#theme === 'custom' && this.#custom.logoFilmColor ? this.#custom.logoFilmColor : null;
+    if (filmColor) {
       this.#svg.dataset.logoFilm = 'true';
-      this.#svg.style.setProperty('--custom-decal-film', this.#custom.logoFilmColor);
+      this.#svg.style.setProperty('--custom-decal-film', filmColor);
     } else {
       delete this.#svg.dataset.logoFilm;
       this.#svg.style.removeProperty('--custom-decal-film');
     }
 
+    let shadowStroke: string | null = dark ? 'rgb(0 0 0 / 0.16)' : 'rgb(28 24 20 / 0.13)';
+    let highlightStroke: string | null = dark ? 'rgb(255 255 255 / 0.055)' : 'rgb(255 255 255 / 0.52)';
+    let edgeStroke: string | null = dark ? 'rgb(255 255 255 / 0.018)' : 'rgb(64 58 52 / 0.08)';
     const outline = this.#theme === 'custom' ? normalizeLogoOutline(this.#custom.logoOutline) : null;
     if (outline !== null) {
       this.#svg.dataset.logoOutline = 'custom';
@@ -1708,15 +1727,19 @@ export class Renderer {
         hiA = dark ? 0.055 + 0.485 * t : 0.52 + 0.43 * t;
         edA = dark ? 0.018 + 0.282 * t : 0.08 + 0.36 * t;
       }
-      this.#svg.style.setProperty('--logo-film-shadow', shA < 0.002 ? 'none' : dark ? `rgb(0 0 0 / ${shA.toFixed(3)})` : `rgb(28 24 20 / ${shA.toFixed(3)})`);
-      this.#svg.style.setProperty('--logo-film-highlight', hiA < 0.002 ? 'none' : `rgb(255 255 255 / ${hiA.toFixed(3)})`);
-      this.#svg.style.setProperty('--logo-film-edge', edA < 0.002 ? 'none' : dark ? `rgb(255 255 255 / ${edA.toFixed(3)})` : `rgb(64 58 52 / ${edA.toFixed(3)})`);
+      shadowStroke = shA < 0.002 ? null : dark ? `rgb(0 0 0 / ${shA.toFixed(3)})` : `rgb(28 24 20 / ${shA.toFixed(3)})`;
+      highlightStroke = hiA < 0.002 ? null : `rgb(255 255 255 / ${hiA.toFixed(3)})`;
+      edgeStroke = edA < 0.002 ? null : dark ? `rgb(255 255 255 / ${edA.toFixed(3)})` : `rgb(64 58 52 / ${edA.toFixed(3)})`;
+      this.#svg.style.setProperty('--logo-film-shadow', shadowStroke ?? 'none');
+      this.#svg.style.setProperty('--logo-film-highlight', highlightStroke ?? 'none');
+      this.#svg.style.setProperty('--logo-film-edge', edgeStroke ?? 'none');
     } else {
       delete this.#svg.dataset.logoOutline;
       this.#svg.style.removeProperty('--logo-film-shadow');
       this.#svg.style.removeProperty('--logo-film-highlight');
       this.#svg.style.removeProperty('--logo-film-edge');
     }
+    this.#decalStyle = { color: decalColor, filmColor, shadowStroke, highlightStroke, edgeStroke };
     this.onSurfaceChange?.(this.isPlated);
   }
 
@@ -1811,7 +1834,6 @@ export class Renderer {
     slot.nodes = [];
     slot.animPatterns = [];
     slot.hasAnimatedImage = false;
-    slot.useDirectClone = false;
     slot.canBleed = false;
     slot.artNode = null;
     this.#clearAnimDrivers(slot);
@@ -1855,7 +1877,6 @@ export class Renderer {
   #mountSvgMarkup(
     slot: CssTexSlot,
     svgMarkup: string,
-    useDirectClone = false,
     result: CssToSvgResult | null = null,
   ): { imported: Element[]; animPatterns: SVGPatternElement[]; artNode: Element | null; canBleed: boolean } | null {
     const doc = new DOMParser().parseFromString(svgMarkup, 'image/svg+xml');
@@ -1880,20 +1901,10 @@ export class Renderer {
         }
       } else {
         const art = document.importNode(child, true);
-        if (useDirectClone) {
-          // Lift embedded <style> blocks once into <defs> so per-tile clones
-          // don't duplicate stylesheets, and keep `art` as a detached template.
-          for (const st of [...art.querySelectorAll('style')]) {
-            this.#gradients.append(st);
-            imported.push(st);
-          }
-          artNode = art;
-        } else {
-          art.setAttribute('id', slot.artId);
-          this.#gradients.append(art);
-          imported.push(art);
-          artNode = art;
-        }
+        art.setAttribute('id', slot.artId);
+        this.#gradients.append(art);
+        imported.push(art);
+        artNode = art;
       }
     }
 
@@ -2400,7 +2411,6 @@ export class Renderer {
       idPrefix: slot.idPrefix,
       imageSizes: this.#imageSizes,
     });
-    const hadDirectClone = slot.useDirectClone;
     this.#clearCssSlot(slot);
     slot.compiledCss = trimmed;
     slot.result = result;
@@ -2410,14 +2420,10 @@ export class Renderer {
       return;
     }
 
-    const hasForeignObject = /<foreignObject\b/i.test(result.svg);
-    const useDirectClone = this.#texInstanceMode === 'clone'
-      || (this.#texInstanceMode === 'auto' && hasForeignObject);
     // Count vector primitives; heavy pure-vector SVGs (e.g. smooth conic gradients)
     // mount a lightweight preview immediately and swap to a baked 6x PNG texture.
-    // Skip baking for direct-cloned or <foreignObject> SVGs.
     const shapeMatches = result.svg.match(/<(?:polygon|path|circle|ellipse|rect|polyline|line)\b/gi);
-    const heavyVector = !useDirectClone && !hasForeignObject && (shapeMatches?.length ?? 0) > 40 && result.imageUrls.length === 0;
+    const heavyVector = (shapeMatches?.length ?? 0) > 40 && result.imageUrls.length === 0;
     const immediateSvg = heavyVector
       ? compile(trimmed, {
         width: STICKER_TEX_SIZE,
@@ -2428,26 +2434,22 @@ export class Renderer {
       }).svg
       : result.svg;
 
-    const mounted = this.#mountSvgMarkup(slot, immediateSvg, useDirectClone, result);
+    const mounted = this.#mountSvgMarkup(slot, immediateSvg, result);
     if (!mounted) {
       this.#destroySlotTextures(slot.kind);
       return;
     }
     slot.nodes = mounted.imported;
     slot.animPatterns = mounted.animPatterns;
-    slot.useDirectClone = useDirectClone;
     slot.canBleed = mounted.canBleed;
     slot.artNode = mounted.artNode;
     slot.hasAnimatedImage = result.imageUrls.some(isAnimatedImageUrl);
     slot.active = mounted.imported.length > 0 || mounted.artNode !== null;
-    if (hadDirectClone || useDirectClone) {
-      this.#destroySlotTextures(slot.kind);
-    }
     this.#syncAnimDrivers(slot);
     this.#cssRevision++;
     this.#drawn.fill(null);
 
-    if (!useDirectClone && !hasForeignObject && result.imageUrls.length === 0) {
+    if (result.imageUrls.length === 0) {
       let vectorPatterns = 0;
       let patternShapes = 0;
       let radialCount = 0;
@@ -2564,9 +2566,6 @@ export class Renderer {
       }
     }
     this.#stickerInsetVersion++;
-    if (this.#texInstanceMode === 'clone') {
-      this.#destroySlotTextures('sticker');
-    }
     this.#cssRevision++;
     this.#drawn.fill(null);
   }
@@ -2726,23 +2725,6 @@ export class Renderer {
   }
 
   #createTexArtEl(node: TileNode, slot: CssTexSlot | null, mode: TileTexMode): Element {
-    if (mode === 'slot' && slot?.useDirectClone && slot.artNode) {
-      const clone = slot.artNode.cloneNode(true) as Element;
-      clone.removeAttribute('id');
-      for (const withId of clone.querySelectorAll('[id]')) {
-        withId.removeAttribute('id');
-      }
-      return clone;
-    }
-    if (mode === 'inset' && this.#texInstanceMode === 'clone') {
-      const def = this.#gradients.querySelector(`#st-inset-${node.pieceIndex}-${node.faceIndex}`);
-      if (def) {
-        const clone = def.cloneNode(true) as Element;
-        clone.removeAttribute('id');
-        return clone;
-      }
-      return el('use', { href: `#st-inset-${node.pieceIndex}-${node.faceIndex}` });
-    }
     const href = mode === 'inset' ? `#st-inset-${node.pieceIndex}-${node.faceIndex}` : `#${slot!.artId}`;
     return el('use', { href });
   }
@@ -2975,10 +2957,12 @@ export class Renderer {
         viewW: this.#viewW,
         viewH: this.#viewH,
         draws: [],
+        decals: [],
         occluders: [],
       };
     }
     const draws: HtmlStickerDraw[] = [];
+    const decals: HtmlStickerDecalDraw[] = [];
     const occluders: HtmlOccluderHull[] = [];
     for (let oi = 0; oi < this.#order.length; oi++) {
       const p = this.#order[oi];
@@ -2990,6 +2974,10 @@ export class Renderer {
       for (let i = 0; i < list.length; i++) {
         draws.push({ ...list[i], orderIndex: oi, opacity: solid });
       }
+      const dList = this.#htmlPieceDecals[p];
+      for (let i = 0; i < dList.length; i++) {
+        decals.push({ ...dList[i], orderIndex: oi, opacity: solid });
+      }
     }
     return {
       html,
@@ -2999,6 +2987,7 @@ export class Renderer {
       viewW: this.#viewW,
       viewH: this.#viewH,
       draws,
+      decals,
       occluders,
     };
   }
@@ -3181,6 +3170,7 @@ export class Renderer {
       if (solid === 0) {
         this.#drawn[p] = null;
         this.#htmlPieceDraws[p].length = 0;
+        this.#htmlPieceDecals[p].length = 0;
         this.#htmlPieceHulls[p] = null;
         return;
       }
@@ -3230,6 +3220,7 @@ export class Renderer {
 
       if (this.#hasActiveStickerHtml) {
         this.#htmlPieceDraws[p].length = 0;
+        this.#htmlPieceDecals[p].length = 0;
         const pts: Vec2[] = [];
         for (const v of this.#corners[p]) {
           pts.push(this.project(add(mat3.apply(world, v), shift)));
@@ -3280,8 +3271,9 @@ export class Renderer {
         } else {
           this.#htmlPieceHulls[p] = null;
         }
-      } else if (this.#htmlPieceHulls[p] !== null || this.#htmlPieceDraws[p].length > 0) {
+      } else if (this.#htmlPieceHulls[p] !== null || this.#htmlPieceDraws[p].length > 0 || this.#htmlPieceDecals[p].length > 0) {
         this.#htmlPieceDraws[p].length = 0;
+        this.#htmlPieceDecals[p].length = 0;
         this.#htmlPieceHulls[p] = null;
       }
 
@@ -3311,7 +3303,15 @@ export class Renderer {
             const screen: Projector = decalLift !== 0
               ? (v) => this.project(add(mat3.apply(world, add(v, scale(face.normal, decalLift))), shift))
               : (v) => this.project(add(mat3.apply(world, v), shift));
-            this.#layDecal(node.decal, face.decal, 'mirror' in theme, world, lit, screen);
+            this.#layDecal(
+              node.decal,
+              face.decal,
+              'mirror' in theme,
+              world,
+              lit,
+              screen,
+              this.#hasActiveStickerHtml ? this.#htmlPieceDecals[p] : undefined,
+            );
           }
         }
       });
@@ -6014,33 +6014,89 @@ export class Renderer {
   // own spot: where its centre lands, and how a small step along and down
   // the sticker moves on screen. Also orient the clear die-cut vinyl
   // sticker's sheen and edge catch-light to the light direction.
-  #layDecal(node: DecalNode, decal: Decal, plated: boolean, world: Mat3, lit: number, screen: Projector): void {
+  #layDecal(
+    node: DecalNode,
+    decal: Decal,
+    plated: boolean,
+    world: Mat3,
+    lit: number,
+    screen: Projector,
+    captureHtml?: Omit<HtmlStickerDecalDraw, 'orderIndex' | 'opacity'>[],
+  ): void {
     const origin = plated ? decal.platedOrigin : decal.origin;
     const step = 0.1, k = step * DECAL_SCALE;
     const o = screen(origin);
     const a = screen(add(origin, scale(decal.across, step)));
     const d = screen(add(origin, scale(decal.down, step)));
-    const matrix = [(a[0] - o[0]) / k, (a[1] - o[1]) / k, (d[0] - o[0]) / k, (d[1] - o[1]) / k, o[0], o[1]];
-    node.group.setAttribute('transform', `matrix(${matrix.map((n) => n.toFixed(4)).join(' ')})`);
-    if (!node.film) return;
-    const lx = dot(mat3.apply(world, decal.across), LIGHT);
-    const ly = dot(mat3.apply(world, decal.down), LIGHT);
-    const len = Math.hypot(lx, ly);
-    const [dx, dy] = len > 1e-4 ? [lx / len, ly / len] : [-0.6, -0.8];
-    const bevel = 3.0;
-    node.film.highlight.setAttribute('transform', `translate(${(-dx * bevel).toFixed(2)} ${(-dy * bevel).toFixed(2)})`);
-    node.film.shadow.setAttribute('transform', `translate(${(dx * bevel).toFixed(2)} ${(dy * bevel).toFixed(2)})`);
-    const r = node.film.radius;
-    node.film.sheen.setAttribute('x1', (dx * r).toFixed(1));
-    node.film.sheen.setAttribute('y1', (dy * r).toFixed(1));
-    node.film.sheen.setAttribute('x2', (-dx * r).toFixed(1));
-    node.film.sheen.setAttribute('y2', (-dy * r).toFixed(1));
-    const dark = this.isDarkSurface;
-    const outline = this.#theme === 'custom' ? (this.#custom.logoOutline ?? 1) : 1;
-    const sheenScale = Math.min(1, clamp(outline, 0, 2));
-    node.film.sheen.children[0].setAttribute('stop-opacity', ((dark ? 0.008 + 0.016 * lit : 0.03 + 0.05 * lit) * sheenScale).toFixed(3));
-    node.film.sheen.children[1].setAttribute('stop-opacity', ((dark ? 0.004 : 0.015) * sheenScale).toFixed(3));
-    node.film.sheen.children[2].setAttribute('stop-opacity', ((dark ? 0.006 : 0.025) * sheenScale).toFixed(3));
+    const ma = (a[0] - o[0]) / k;
+    const mb = (a[1] - o[1]) / k;
+    const mc = (d[0] - o[0]) / k;
+    const md = (d[1] - o[1]) / k;
+    const me = o[0];
+    const mf = o[1];
+    node.group.setAttribute(
+      'transform',
+      `matrix(${ma.toFixed(4)} ${mb.toFixed(4)} ${mc.toFixed(4)} ${md.toFixed(4)} ${me.toFixed(4)} ${mf.toFixed(4)})`,
+    );
+    let dx = -0.6, dy = -0.8;
+    let s0 = 0, s1 = 0, s2 = 0;
+    if (node.film) {
+      const lx = dot(mat3.apply(world, decal.across), LIGHT);
+      const ly = dot(mat3.apply(world, decal.down), LIGHT);
+      const len = Math.hypot(lx, ly);
+      if (len > 1e-4) { dx = lx / len; dy = ly / len; }
+      const bevel = 3.0;
+      node.film.highlight.setAttribute('transform', `translate(${(-dx * bevel).toFixed(2)} ${(-dy * bevel).toFixed(2)})`);
+      node.film.shadow.setAttribute('transform', `translate(${(dx * bevel).toFixed(2)} ${(dy * bevel).toFixed(2)})`);
+      const r = node.film.radius;
+      node.film.sheen.setAttribute('x1', (dx * r).toFixed(1));
+      node.film.sheen.setAttribute('y1', (dy * r).toFixed(1));
+      node.film.sheen.setAttribute('x2', (-dx * r).toFixed(1));
+      node.film.sheen.setAttribute('y2', (-dy * r).toFixed(1));
+      const dark = this.isDarkSurface;
+      const outline = this.#theme === 'custom' ? (this.#custom.logoOutline ?? 1) : 1;
+      const sheenScale = Math.min(1, clamp(outline, 0, 2));
+      s0 = (dark ? 0.008 + 0.016 * lit : 0.03 + 0.05 * lit) * sheenScale;
+      s1 = (dark ? 0.004 : 0.015) * sheenScale;
+      s2 = (dark ? 0.006 : 0.025) * sheenScale;
+      node.film.sheen.children[0].setAttribute('stop-opacity', s0.toFixed(3));
+      node.film.sheen.children[1].setAttribute('stop-opacity', s1.toFixed(3));
+      node.film.sheen.children[2].setAttribute('stop-opacity', s2.toFixed(3));
+    }
+    if (captureHtml) {
+      const artRadius = 'svg' in decal
+        ? Math.hypot(decal.width * 0.5, decal.height * 0.5) * DECAL_SCALE
+        : decal.size * Math.max(1, decal.text.length * 0.5) * DECAL_SCALE;
+      const boundR = Math.max(node.film?.radius ?? 0, artRadius) + 12;
+      const spanX = (Math.abs(ma) + Math.abs(mc)) * boundR;
+      const spanY = (Math.abs(mb) + Math.abs(md)) * boundR;
+      const style = this.#decalStyle;
+      captureHtml.push({
+        decal,
+        cutoutPath: node.film?.cutoutPath ?? null,
+        cutoutRadius: node.film?.radius ?? 0,
+        a: ma,
+        b: mb,
+        c: mc,
+        d: md,
+        e: me,
+        f: mf,
+        minX: me - spanX,
+        maxX: me + spanX,
+        minY: mf - spanY,
+        maxY: mf + spanY,
+        dx,
+        dy,
+        sheenStop0: s0,
+        sheenStop1: s1,
+        sheenStop2: s2,
+        color: style.color,
+        filmColor: style.filmColor,
+        shadowStroke: style.shadowStroke,
+        highlightStroke: style.highlightStroke,
+        edgeStroke: style.edgeStroke,
+      });
+    }
   }
 
   // Rotation and translation taking a piece's own coordinates to view space.

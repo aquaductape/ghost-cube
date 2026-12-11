@@ -87,16 +87,17 @@ export function createCubeStore(
   };
 
   const copyCubeShareLink = (): void => {
-    const url = cube.shareUrl();
     const label = cube.size === '3x3' ? 'Cube' : cube.size.replaceAll('x', '×');
-    void copyText(url).then((copied) => {
-      say(copied ? `${label} link copied` : url);
-      if (copied) {
-        setCubeShareCopied(true);
-        clearTimeout(cubeShareResetTimer);
-        cubeShareResetTimer = window.setTimeout(() => setCubeShareCopied(false), 1600);
-      }
-    });
+    void cube.shareUrlAsync().then((url) =>
+      copyText(url).then((copied) => {
+        say(copied ? `${label} link copied` : url);
+        if (copied) {
+          setCubeShareCopied(true);
+          clearTimeout(cubeShareResetTimer);
+          cubeShareResetTimer = window.setTimeout(() => setCubeShareCopied(false), 1600);
+        }
+      }),
+    );
   };
 
   const setEngaged = (next: boolean): void => {

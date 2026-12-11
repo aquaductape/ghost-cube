@@ -16,6 +16,7 @@ import {
   HTML_STICKER_VIEWPORT_MAX,
   HTML_STICKER_VIEWPORT_MIN,
   parseHtmlStickerSettings,
+  stripHtmlStickerMeta,
   upsertHtmlStickerMeta,
 } from '../textures/html-sticker-compat';
 import type { HtmlStickerScheme, HtmlStickerSettings } from '../textures/html-sticker-compat';
@@ -26,7 +27,7 @@ import { AppContext } from '../state/app-context';
 import { getStickerInset, loadStickerInset } from '../textures/sticker-inset-loader';
 import type { StickerInsetModule } from '../textures/sticker-inset-loader';
 import { ColorDot } from '../ui/ColorDot';
-import { ChevronLeftIcon, CloseIcon } from '../ui/icons';
+import { CheckIcon, ChevronLeftIcon, CloseIcon, ShareIcon } from '../ui/icons';
 import { BTN_COLOR_PICK, BTN_ICON, BTN_PILL, ariaBool } from '../ui/styles';
 
 import { LazyInsetGradientForm } from './editors/lazy-editors';
@@ -153,7 +154,7 @@ export const SurfaceMenu: VoidComponent = () => {
       engine.htmlInCanvas.allowHtmlScripts(trimmed);
       if (theme.theme() !== 'custom') theme.applyTheme('custom');
       theme.applyCustom(
-        { stickers: '#f5f6f8', stickerCss: trimmed, metallic: false },
+        { stickers: '#f5f6f8', stickerCss: trimmed, stickerInset: false, metallic: false },
         { immediateFavicon: commit },
       );
       return;
@@ -310,7 +311,10 @@ export const SurfaceMenu: VoidComponent = () => {
   const tagInfo = createMemo<{ text: string; invalid: boolean } | null>(() => {
     if (invalidInput()) return { text: 'Invalid', invalid: true };
     const css = activeCss();
-    if (css) return { text: isHtmlMarkup(css) ? 'HTML' : isSvgMarkup(css) ? 'SVG' : 'CSS', invalid: false };
+    if (css) {
+      const text = isSvgMarkup(stripHtmlStickerMeta(css)) ? 'SVG' : isHtmlMarkup(css) ? 'HTML' : 'CSS';
+      return { text, invalid: false };
+    }
     if (pasteDraft().trim()) return { text: surfaceHex(), invalid: false };
     return null;
   });
@@ -417,6 +421,25 @@ export const SurfaceMenu: VoidComponent = () => {
             }}
           >
             Align faces
+          </button>
+        </Show>
+
+        <Show when={activeHtmlSettings()}>
+          <button
+            id="surface-share"
+            type="button"
+            data-copied={theme.shareCopied() ? 'true' : undefined}
+            aria-label="Share HTML sticker link"
+            title="Copy shareable HTML sticker link"
+            class={[
+              BTN_ICON,
+              { '!text-good !border-good': theme.shareCopied() },
+            ]}
+            onClick={() => theme.copyShareLink()}
+          >
+            <Show when={theme.shareCopied()} fallback={<ShareIcon />}>
+              <CheckIcon />
+            </Show>
           </button>
         </Show>
       </div>
@@ -706,13 +729,15 @@ export const SurfaceMenu: VoidComponent = () => {
                 || isSvgMarkup(curVal)
                 || isCssBackgroundInput(curVal)
                 || Boolean(parseColorInput(curVal));
-              // Replace the entire field when pasting a complete HTML/SVG/CSS/color snippet
-              // without a partial sub-selection (prevents concatenating new HTML onto old HTML).
+              // Replace the entire field when pasting a complete HTML snippet (even over a
+              // partial selection, since splicing into collapsed single-line HTML corrupts it)
+              // or when pasting standalone SVG/CSS/color without a partial sub-selection.
               const replaceAll = isFullSelection
                 || !curVal.trim()
-                || (!isPartialSelection && pasteIsStandalone && (curIsHtml || pasteIsHtml || curIsStandalone));
+                || pasteIsHtml
+                || (!isPartialSelection && pasteIsStandalone && (curIsHtml || curIsStandalone));
               const rawNext = replaceAll ? text : curVal.slice(0, start) + text + curVal.slice(end);
-              const compact = text.replace(/\r?\n\s*/g, ' ').trim();
+              const compact = text.replace(/\s+/g, ' ').trim();
               const nextVal = replaceAll ? compact : curVal.slice(0, start) + compact + curVal.slice(end);
               setLocalDraft(nextVal);
               pasteEl.value = nextVal;

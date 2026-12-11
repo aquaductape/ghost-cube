@@ -12,6 +12,14 @@ import { BUILTIN_CUSTOM_BASES, STICKER_TEX_SIZE, THEMES, autoLogoColorForCustom,
 import type { CubeSize } from '../cube';
 import type { CustomTheme, FaceRotations, ThemeName } from '../renderer';
 import { defaultInsetCss } from '../textures/sticker-inset-loader';
+import { stripHtmlStickerMeta } from '../textures/html-sticker-compat';
+import {
+  buildThemeShareUrl,
+  buildThemeShareUrlSync,
+  decodeShareableTheme,
+  extractSharedThemeParam,
+  isCompressedThemeCode,
+} from '../textures/theme-share';
 
 type BuiltinTheme = keyof typeof THEMES;
 export type MainSlots = [string, string, string];
@@ -88,7 +96,7 @@ export interface ColorStateSnapshot {
 export type ColorCommand = (
   input?: ThemeName | ColorInput | ColorPatch,
   body?: ColorInput,
-) => ColorStateSnapshot;
+) => ColorStateSnapshot | Promise<ColorStateSnapshot>;
 
 export interface ColorConsoleApi {
   readonly current: ColorStateSnapshot;
@@ -98,7 +106,7 @@ export interface ColorConsoleApi {
   readonly pinned: MainSlots;
   readonly support: CssColorSupport;
   inspect(): ColorStateSnapshot;
-  set(input: ThemeName | ColorInput | ColorPatch, body?: ColorInput): ColorStateSnapshot;
+  set(input: ThemeName | ColorInput | ColorPatch, body?: ColorInput): ColorStateSnapshot | Promise<ColorStateSnapshot>;
   stickers(color: ColorInput): ColorStateSnapshot;
   css(cssText: string | null): ColorStateSnapshot;
   svg(svgMarkup: string | null): ColorStateSnapshot;
@@ -111,12 +119,12 @@ export interface ColorConsoleApi {
   logo(value?: boolean | ColorInput | 'auto' | null): ColorStateSnapshot;
   logoColor(color: ColorInput | 'auto' | null): ColorStateSnapshot;
   random(options?: { metallic?: boolean }): ColorStateSnapshot;
-  import(codeOrUrl: string): ColorStateSnapshot;
+  import(codeOrUrl: string): ColorStateSnapshot | Promise<ColorStateSnapshot>;
   share(): string;
   save(): string | null;
   remove(codeOrIndex: string | number): boolean;
   delete(codeOrIndex: string | number): boolean;
-  use(idOrIndex: string | number): ColorStateSnapshot;
+  use(idOrIndex: string | number): ColorStateSnapshot | Promise<ColorStateSnapshot>;
   pin(slotOrList: number | readonly [string, string, string], idOrIndex?: string | number): MainSlots;
   reorder(fromSlot: number, toSlot: number): MainSlots;
   resetPins(): MainSlots;
@@ -186,15 +194,8 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
     return theme === 'custom' ? bridge.getCustom() : BUILTIN_CUSTOM_BASES[theme];
   };
 
-  const shareUrlFor = (code: string): string => {
-    const url = new URL(location.href);
-    url.search = '';
-    url.hash = '';
-    const size = bridge.getSize();
-    if (size !== '3x3') url.searchParams.set('size', size);
-    url.searchParams.set('color', code);
-    return url.toString();
-  };
+  const shareUrlFor = (spec: CustomTheme): string =>
+    buildThemeShareUrlSync(spec, bridge.getSize());
 
   const snapshot = (): ColorStateSnapshot => {
     const theme = bridge.getTheme();
@@ -208,7 +209,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
     return {
       theme,
       code,
-      url: shareUrlFor(code),
+      url: shareUrlFor(eff),
       stickers: eff.stickers,
       stickerCss,
       stickerAlign: Boolean(stickerCss && eff.stickerAlign && !eff.stickerInset),
@@ -331,19 +332,22 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
   };
 
   const extractCode = (codeOrUrl: string): CustomTheme | null => {
-    const trimmed = codeOrUrl.trim();
-    const direct = decodeCustomTheme(trimmed);
-    if (direct) return direct;
-    try {
-      const param = new URL(trimmed).searchParams.get('color');
-      return param ? decodeCustomTheme(param) : null;
-    } catch {
-      const m = /[?&]color=([^&#]+)/i.exec(trimmed);
-      return m ? decodeCustomTheme(decodeURIComponent(m[1])) : null;
-    }
+    const param = extractSharedThemeParam(codeOrUrl);
+    return param ? decodeCustomTheme(param) : null;
   };
 
-  const set = (input: ThemeName | ColorInput | ColorPatch, body?: ColorInput): ColorStateSnapshot => {
+  const applyImportedTheme = (decoded: CustomTheme): ColorStateSnapshot => {
+    const stickerCss = decoded.stickerCss?.trim() ?? '';
+    if (stickerCss && isHtmlMarkup(stickerCss) && typeof window !== 'undefined') {
+      // Explicit console import by the user trusts the sticker's scripts.
+      window.__ghostEngine?.htmlInCanvas.allowHtmlScripts(stickerCss);
+    }
+    bridge.applyCustom(decoded);
+    bridge.applyTheme('custom');
+    return snapshot();
+  };
+
+  const set = (input: ThemeName | ColorInput | ColorPatch, body?: ColorInput): ColorStateSnapshot | Promise<ColorStateSnapshot> => {
     if (typeof input === 'string') {
       const lower = input.trim().toLowerCase();
       if (isBuiltin(lower)) {
@@ -354,12 +358,15 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
         bridge.applyTheme('custom');
         return snapshot();
       }
-      const decoded = extractCode(input);
-      if (decoded) {
-        bridge.applyCustom(decoded);
-        bridge.applyTheme('custom');
-        return snapshot();
+      const rawParam = extractSharedThemeParam(input);
+      if (rawParam && isCompressedThemeCode(rawParam)) {
+        return decodeShareableTheme(rawParam).then((decoded) => {
+          if (!decoded) throw new Error(`Invalid Ghost Cube colour code or URL: ${JSON.stringify(input)}`);
+          return applyImportedTheme(decoded);
+        });
       }
+      const decoded = rawParam ? decodeCustomTheme(rawParam) : null;
+      if (decoded) return applyImportedTheme(decoded);
       if (isSurfaceArt(input)) {
         const patch: Partial<CustomTheme> = {
           stickerAlign: false,
@@ -543,9 +550,11 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       const count = res?.layers.length ?? 0;
       const compact = snap.stickerCss.replace(/\s+/g, ' ').trim();
       const preview = compact.length > 64 ? `${compact.slice(0, 61)}...` : compact;
-      const label = isSvgMarkup(snap.stickerCss)
-        ? `SVG (${res?.layers[0]?.detail ?? 'custom'})`
-        : `CSS → SVG (${count} layer${count === 1 ? '' : 's'})`;
+      const label = isHtmlMarkup(snap.stickerCss)
+        ? (isSvgMarkup(stripHtmlStickerMeta(snap.stickerCss)) ? 'SVG (HTML-in-Canvas)' : 'HTML')
+        : isSvgMarkup(snap.stickerCss)
+          ? `SVG (${res?.layers[0]?.detail ?? 'custom'})`
+          : `CSS → SVG (${count} layer${count === 1 ? '' : 's'})`;
       const modeTag = snap.stickerInset ? ' · inset' : snap.stickerAlign ? ' · aligned' : '';
       line(`  Pattern    ${label}${modeTag} · ${preview}`, 'opacity:0.85;');
     }
@@ -610,7 +619,7 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
   const colors: ColorConsoleApi = {
     get current() { return snapshot(); },
     get code() { return encodeCustomTheme(effectiveCustom()); },
-    get url() { return shareUrlFor(encodeCustomTheme(effectiveCustom())); },
+    get url() { return shareUrlFor(effectiveCustom()); },
     get saved() {
       const slots = bridge.getMainSlots();
       return bridge.getSaved().map((item, index) => {
@@ -705,16 +714,22 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       });
     },
     import(codeOrUrl) {
-      const decoded = extractCode(codeOrUrl);
+      const rawParam = extractSharedThemeParam(codeOrUrl);
+      if (rawParam && isCompressedThemeCode(rawParam)) {
+        return decodeShareableTheme(rawParam).then((decoded) => {
+          if (!decoded) throw new Error(`Invalid Ghost Cube colour code or URL: ${JSON.stringify(codeOrUrl)}`);
+          return applyImportedTheme(decoded);
+        });
+      }
+      const decoded = rawParam ? decodeCustomTheme(rawParam) : null;
       if (!decoded) throw new Error(`Invalid Ghost Cube colour code or URL: ${JSON.stringify(codeOrUrl)}`);
-      bridge.applyCustom(decoded);
-      bridge.applyTheme('custom');
-      return snapshot();
+      return applyImportedTheme(decoded);
     },
     share() {
-      const url = shareUrlFor(encodeCustomTheme(effectiveCustom()));
-      void bridge.copyText(url);
-      return url;
+      const eff = effectiveCustom();
+      const syncUrl = shareUrlFor(eff);
+      void buildThemeShareUrl(eff, bridge.getSize()).then(({ url }) => bridge.copyText(url));
+      return syncUrl;
     },
     save() {
       if (bridge.getTheme() !== 'custom') return null;

@@ -10,6 +10,7 @@
 // - Optional scrolling, color-scheme selection, base reset toggle, and external CSS links
 // - Scoped `document` & `window` proxies for CodePen scripts (`document.body`, `innerWidth`, etc.)
 
+import { SVG_PROLOG_RE, isSvgMarkup } from './css-svg-loader';
 import { mirrorHtmlStickerProperties } from './html-sticker-properties';
 
 // Must match `STICKER_TEX_SIZE` in `src/renderer.ts` (kept local to avoid circular imports).
@@ -175,7 +176,10 @@ const ROOT_SCROLL_RE = /(?<![\w-])scroll\(\s*(?:root(?:\s+(block|inline|x|y))?|(
 const ROOT_SCROLL_AXES = ['block', 'inline', 'x', 'y'];
 const ROOT_SCROLL_TIMELINE_PREFIX = '--ghost-sticker-root-scroll-';
 
-type CssRewriteSettings = Pick<HtmlStickerSettings, 'aliasRoot' | 'mapViewportUnits' | 'viewport'>;
+type CssRewriteSettings = Pick<HtmlStickerSettings, 'aliasRoot' | 'mapViewportUnits' | 'viewport'> & {
+  /** Selector target for `body` when `aliasRoot` is enabled (defaults to `#html-sticker-root`). */
+  readonly bodyTarget?: string;
+};
 
 function isIdentChar(ch: string | undefined): boolean {
   return ch !== undefined && /[a-zA-Z0-9_-]/.test(ch);
@@ -244,7 +248,7 @@ function rewriteDeclarationChunk(chunk: string, options: CssRewriteSettings, map
   return out + rewrite(chunk.slice(start));
 }
 
-function rewriteSelectorList(sel: string): string {
+function rewriteSelectorList(sel: string, bodyTarget = '#html-sticker-root'): string {
   let out = '';
   let i = 0;
   let bracketDepth = 0;
@@ -292,7 +296,7 @@ function rewriteSelectorList(sel: string): string {
           continue;
         }
         if (next4 === 'body' && !isIdentChar(sel[i + 4])) {
-          out += ':where(#html-sticker-root)';
+          out += `:where(${bodyTarget})`;
           i += 4;
           continue;
         }
@@ -361,7 +365,7 @@ export function rewriteHtmlStickerCss(
           out += nextPrelude + '{' + transformBlock(src, i + 1, bodyEnd, nextAllowSelectors) + (depth === 0 ? '}' : '');
         } else {
           const nextPrelude = allowSelectors && options.aliasRoot
-            ? rewriteSelectorList(prelude)
+            ? rewriteSelectorList(prelude, options.bodyTarget)
             : prelude;
           // Inside a rule block, nested rules can contain selectors too (CSS Nesting).
           out += nextPrelude + '{' + transformBlock(src, i + 1, bodyEnd, allowSelectors) + (depth === 0 ? '}' : '');
@@ -452,6 +456,17 @@ ${s.reset ? ':where(*, *::before, *::after) { box-sizing: border-box; }' : ''}
   ${s.reset ? 'margin: 0;' : ''}
   pointer-events: ${surfaceInteractive ? 'auto' : 'none'};
 }
+:where(ghost-sticker-fo-body) {
+  display: block;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+}
+:where(#html-sticker-root > svg[data-ghost-svg-sticker]) {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
 button, input, textarea, select, option, a, label, summary, details,
 [role="button"], [tabindex], [contenteditable], video[controls], audio[controls] {
   pointer-events: auto;
@@ -526,6 +541,82 @@ export function parseExternalJsUrls(raw: string): ExternalStickerScript[] {
     }
   }
   return out;
+}
+
+export interface HtmlStickerScriptSummary {
+  readonly hasScripts: boolean;
+  readonly externalScripts: readonly ExternalStickerScript[];
+  readonly inlineScripts: readonly string[];
+  readonly inlineHandlers: number;
+}
+
+const FO_BLOCK_RE = /(<foreignObject\b[^>]*>)([\s\S]*?)(<\/foreignObject\s*>)/gi;
+const FO_INNER_TOKEN_RE = /(<script\b[\s\S]*?<\/script\s*>|<style\b[\s\S]*?<\/style\s*>)|<body(?=[\s/>])([^>]*)>|<\/body\s*>/gi;
+
+// Preserve `<body xmlns="http://www.w3.org/1999/xhtml">` wrappers inside SVG `<foreignObject>`
+// when parsing through an HTML `<template>` (which would otherwise drop `<body>` and its style/attrs).
+function rewriteForeignObjectBodies(svgHtml: string): string {
+  return svgHtml.replace(FO_BLOCK_RE, (_full, open: string, inner: string, close: string) => {
+    const nextInner = inner.replace(FO_INNER_TOKEN_RE, (_token, preserved?: string, attrs?: string) => {
+      if (preserved) return preserved;
+      if (attrs !== undefined) return `<ghost-sticker-fo-body${attrs}>`;
+      return '</ghost-sticker-fo-body>';
+    });
+    return `${open}${nextInner}${close}`;
+  });
+}
+
+function parseSvgPixelDim(raw: string | null): number | null {
+  if (!raw) return null;
+  const m = /^\s*([+-]?(?:\d*\.\d+|\d+))\s*(px)?\s*$/i.exec(raw);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function readScriptExternalSrc(sc: Element): string | null {
+  const rawSrc = (
+    sc.getAttribute('src')
+    ?? sc.getAttribute('href')
+    ?? sc.getAttribute('xlink:href')
+  )?.trim();
+  if (!rawSrc) return null;
+  if (!/^(?:https?:\/\/|\/\/|\/|\.)/i.test(rawSrc)) return null;
+  if (/^\/\//.test(rawSrc) && !/^\/\/[^\s/]+\./.test(rawSrc)) return null;
+  return rawSrc;
+}
+
+/**
+ * Inspect HTML sticker markup in an inert `<template>` without executing anything
+ * to determine whether it includes external `<script src>`, inline `<script>`, or
+ * inline `on*` event handler attributes (e.g. before approving a shared link).
+ */
+export function inspectHtmlStickerScripts(html: string): HtmlStickerScriptSummary {
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  const externalScripts: ExternalStickerScript[] = [];
+  const inlineScripts: string[] = [];
+  for (const sc of template.content.querySelectorAll('script')) {
+    const rawSrc = readScriptExternalSrc(sc);
+    if (rawSrc) {
+      const type = (sc.getAttribute('type') ?? '').trim().toLowerCase();
+      externalScripts.push({ src: rawSrc, isModule: type === 'module' });
+    } else if (sc.textContent?.trim()) {
+      inlineScripts.push(sc.textContent.trim());
+    }
+  }
+  let inlineHandlers = 0;
+  for (const el of template.content.querySelectorAll('*')) {
+    for (const attr of el.attributes) {
+      if (/^on/i.test(attr.name)) inlineHandlers++;
+    }
+  }
+  return {
+    hasScripts: externalScripts.length > 0 || inlineScripts.length > 0 || inlineHandlers > 0,
+    externalScripts,
+    inlineScripts,
+    inlineHandlers,
+  };
 }
 
 export interface MountedHtmlSticker {
@@ -613,27 +704,46 @@ export function mountHtmlStickerIntoShadow(
     ? normalizeHtmlStickerSettings(options.settingsOverride)
     : parseHtmlStickerSettings(html);
 
-  const htmlAttrs = extractRootTagAttrs(html, 'html');
-  const bodyAttrs = extractRootTagAttrs(html, 'body');
+  const strippedMeta = stripHtmlStickerMeta(html);
+  const svgCandidate = strippedMeta.replace(SVG_PROLOG_RE, '').trim();
+  const isSvgRoot = isSvgMarkup(svgCandidate);
+
+  const htmlAttrs = isSvgRoot ? {} : extractRootTagAttrs(html, 'html');
+  const bodyAttrs = isSvgRoot ? {} : extractRootTagAttrs(html, 'body');
 
   const template = document.createElement('template');
-  template.innerHTML = html;
+  template.innerHTML = isSvgRoot ? rewriteForeignObjectBodies(svgCandidate) : html;
 
-  // Strip ghost-sticker meta tags from the rendered DOM.
-  for (const meta of [...template.content.querySelectorAll('meta[name="ghost-sticker"]')]) {
-    meta.remove();
+  // For standalone `<svg>` stickers (using `<foreignObject>`), fit the SVG cleanly to
+  // the sticker viewport while preserving its intrinsic `viewBox` coordinate system.
+  if (isSvgRoot) {
+    const rootSvg = [...template.content.children].find((el) => el.localName === 'svg');
+    if (rootSvg) {
+      rootSvg.setAttribute('data-ghost-svg-sticker', '');
+      const wPx = parseSvgPixelDim(rootSvg.getAttribute('width'));
+      const hPx = parseSvgPixelDim(rootSvg.getAttribute('height'));
+      if (!rootSvg.hasAttribute('viewBox') && wPx && hPx) {
+        rootSvg.setAttribute('viewBox', `0 0 ${wPx} ${hPx}`);
+      }
+      if (wPx) rootSvg.removeAttribute('width');
+      if (hPx) rootSvg.removeAttribute('height');
+    }
+  }
+
+  // Strip document-level metadata tags (`<meta>`, `<title>`, `<base>`) so full
+  // `<!DOCTYPE html>` pages mount cleanly without leaking head metadata into the body.
+  for (const el of [...template.content.querySelectorAll('meta, title, base')]) {
+    el.remove();
   }
 
   const scripts: string[] = [];
   const externalScripts: ExternalStickerScript[] = [];
   if (options.allowScripts) {
     for (const sc of [...template.content.querySelectorAll('script')]) {
-      const rawSrc = sc.getAttribute('src')?.trim();
+      const rawSrc = readScriptExternalSrc(sc);
       if (rawSrc) {
-        if (/^(?:https?:\/\/|\/\/|\/|\.)/i.test(rawSrc) && (!/^\/\//.test(rawSrc) || /^\/\/[^\s/]+\./.test(rawSrc))) {
-          const type = (sc.getAttribute('type') ?? '').trim().toLowerCase();
-          externalScripts.push({ src: rawSrc, isModule: type === 'module' });
-        }
+        const type = (sc.getAttribute('type') ?? '').trim().toLowerCase();
+        externalScripts.push({ src: rawSrc, isModule: type === 'module' });
       } else if (sc.textContent?.trim()) {
         scripts.push(sc.textContent);
       }
@@ -651,15 +761,26 @@ export function mountHtmlStickerIntoShadow(
     img.setAttribute('loading', 'eager');
   }
 
-  // Hoist `<style>` and `<link rel="stylesheet">` in document order out of `#html-sticker-root`
-  // so they don't interfere with `body > :first-child` / grid / flex layouts, and apply CSS rewrites.
+  // Hoist `<style>` (both HTML and SVG namespace) and `<link rel="stylesheet">` in document
+  // order out of `#html-sticker-root` so they don't interfere with layout, and apply CSS rewrites.
+  const cssRewriteOpts: CssRewriteSettings = isSvgRoot
+    ? { ...settings, bodyTarget: 'ghost-sticker-fo-body' }
+    : settings;
   const hoistedNodes: Node[] = [];
   const rewriteLinks: { link: HTMLLinkElement; href: string }[] = [];
   for (const el of [...template.content.querySelectorAll('style, link')]) {
-    if (el.tagName === 'STYLE') {
+    if (el.localName === 'style') {
       const rawCss = el.textContent ?? '';
-      el.textContent = rewriteHtmlStickerCss(rawCss, settings);
-      hoistedNodes.push(el);
+      const rewritten = rewriteHtmlStickerCss(rawCss, cssRewriteOpts);
+      if (el.namespaceURI === 'http://www.w3.org/1999/xhtml') {
+        el.textContent = rewritten;
+        hoistedNodes.push(el);
+      } else {
+        const htmlStyle = document.createElement('style');
+        htmlStyle.textContent = rewritten;
+        el.remove();
+        hoistedNodes.push(htmlStyle);
+      }
     } else {
       const link = el as HTMLLinkElement;
       const rel = (link.getAttribute('rel') ?? '').toLowerCase();
@@ -719,7 +840,7 @@ export function mountHtmlStickerIntoShadow(
     void fetchExternalCss(absHref).then((rawCss) => {
       if (!rawCss || !link.isConnected) return;
       const resolved = resolveCssRelativeUrls(rawCss, absHref);
-      const rewritten = rewriteHtmlStickerCss(resolved, settings);
+      const rewritten = rewriteHtmlStickerCss(resolved, cssRewriteOpts);
       if (rewritten === resolved) return;
       const inlined = document.createElement('style');
       inlined.dataset.fromHref = absHref;
@@ -1410,6 +1531,87 @@ function adaptImportedModule(
     out.default = wrapGsap(mod.default);
   }
 
+  // 4. MapLibre GL / Mapbox GL (`Map`): resolve string `container` IDs inside ShadowRoot,
+  //    preserve the WebGL drawing buffer for HTML-in-Canvas capture, trigger sticker repaints
+  //    on map WebGL render frames, and auto-remove the map/WebGL context on teardown.
+  type GlMapInstance = {
+    on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+    remove?: () => void;
+    resize?: () => void;
+  };
+  type GlMapCtor = new (options: Record<string, unknown>) => GlMapInstance;
+
+  const isGlMapCtor = (ctor: unknown): ctor is GlMapCtor => {
+    if (typeof ctor !== 'function' || ctor === globalThis.Map) return false;
+    const proto = (ctor as { prototype?: Record<string, unknown> }).prototype;
+    return Boolean(
+      proto
+      && typeof proto.addLayer === 'function'
+      && typeof proto.addSource === 'function'
+      && typeof proto.remove === 'function',
+    );
+  };
+
+  const wrapGlMapCtor = (OrigMap: GlMapCtor): GlMapCtor => class ScopedGlMap extends OrigMap {
+    constructor(opts?: Record<string, unknown>) {
+      const nextOpts: Record<string, unknown> = { ...(opts ?? {}) };
+      if (typeof nextOpts.container === 'string') {
+        const el = shadow.getElementById(nextOpts.container);
+        if (el) nextOpts.container = el;
+      }
+      const existingAttrs = nextOpts.canvasContextAttributes && typeof nextOpts.canvasContextAttributes === 'object'
+        ? (nextOpts.canvasContextAttributes as Record<string, unknown>)
+        : {};
+      nextOpts.canvasContextAttributes = { ...existingAttrs, preserveDrawingBuffer: true };
+      nextOpts.preserveDrawingBuffer = true;
+
+      super(nextOpts);
+
+      let removed = false;
+      let paintQueued = false;
+      const notify = (): void => {
+        if (removed || paintQueued) return;
+        paintQueued = true;
+        window.requestAnimationFrame(() => {
+          paintQueued = false;
+          if (!removed) onMutate();
+        });
+      };
+      try {
+        this.on?.('render', notify);
+        this.on?.('load', notify);
+        this.on?.('idle', notify);
+      } catch { /* ignore */ }
+      const resizeId = window.setTimeout(() => {
+        if (!removed) {
+          try { this.resize?.(); } catch { /* ignore */ }
+          notify();
+        }
+      }, 60);
+      cleanups.push(() => {
+        removed = true;
+        window.clearTimeout(resizeId);
+        try { this.remove?.(); } catch { /* ignore */ }
+      });
+    }
+  };
+
+  if (isGlMapCtor(mod.Map)) {
+    out.Map = wrapGlMapCtor(mod.Map);
+  }
+  if (mod.default && typeof mod.default === 'object') {
+    const defObj = mod.default as Record<string, unknown>;
+    if (isGlMapCtor(defObj.Map)) {
+      const wrappedMap = wrapGlMapCtor(defObj.Map);
+      out.default = new Proxy(defObj, {
+        get(target, prop, receiver) {
+          if (prop === 'Map') return wrappedMap;
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    }
+  }
+
   return out;
 }
 
@@ -1523,6 +1725,21 @@ function buildAdaptedGlobalOverrides(
           return Reflect.get(target, prop, receiver);
         },
       });
+    }
+  }
+  // Also adapt MapLibre GL / Mapbox GL UMD globals (`window.maplibregl`, `window.mapboxgl`).
+  for (const nsName of ['maplibregl', 'mapboxgl'] as const) {
+    const ns = win[nsName] as Record<string, unknown> | undefined;
+    if (ns && typeof ns === 'object' && typeof ns.Map === 'function') {
+      const adaptedNs = adaptImportedModule({ Map: ns.Map }, shadow, mounted, cleanups, onMutate, beforeHeadStyles, measureLayout);
+      if (adaptedNs.Map && adaptedNs.Map !== ns.Map) {
+        globals[nsName] = new Proxy(ns, {
+          get(target, prop, receiver) {
+            if (prop === 'Map') return adaptedNs.Map;
+            return Reflect.get(target, prop, receiver);
+          },
+        });
+      }
     }
   }
   return globals;

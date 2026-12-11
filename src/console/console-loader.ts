@@ -9,6 +9,7 @@
 import type { InspectableCube, SliceName, SliceView, CubeletView } from './console';
 import type { ColorCommand, ColorConsoleApi, ColorConsoleBridge } from './color-console';
 import { BUILTIN_CUSTOM_BASES, THEMES, encodeCustomTheme } from '../renderer';
+import { buildThemeShareUrlSync } from '../textures/theme-share';
 import type { Piece } from '../puzzles/puzzle';
 
 declare global {
@@ -340,11 +341,12 @@ export function installLazyColorConsole(
     return () => {};
   }
 
-  const currentCode = (): string => {
+  const effectiveCustom = () => {
     const theme = bridge.getTheme();
-    const eff = theme === 'custom' ? bridge.getCustom() : BUILTIN_CUSTOM_BASES[theme];
-    return encodeCustomTheme(eff);
+    return theme === 'custom' ? bridge.getCustom() : BUILTIN_CUSTOM_BASES[theme];
   };
+
+  const currentCode = (): string => encodeCustomTheme(effectiveCustom());
 
   target.color = ((input?: Parameters<ColorCommand>[0], body?: Parameters<ColorCommand>[1]) => {
     if (realApi) return realApi.color(input, body);
@@ -362,16 +364,7 @@ export function installLazyColorConsole(
       enumerable: true,
     },
     url: {
-      get: () => {
-        if (realApi) return realApi.colors.url;
-        const url = new URL(location.href);
-        url.search = '';
-        url.hash = '';
-        const size = bridge.getSize();
-        if (size !== '3x3') url.searchParams.set('size', size);
-        url.searchParams.set('color', currentCode());
-        return url.toString();
-      },
+      get: () => (realApi ? realApi.colors.url : buildThemeShareUrlSync(effectiveCustom(), bridge.getSize())),
       enumerable: true,
     },
     pinned: {

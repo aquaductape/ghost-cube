@@ -5,6 +5,7 @@ import type { VoidComponent } from 'solid-js';
 import { AboutDialog } from './components/AboutDialog';
 import { BottomNav } from './components/BottomNav';
 import { PopoverHost } from './components/editors/PopoverHost';
+import { SharedHtmlPrompt } from './components/SharedHtmlPrompt';
 import { Toast } from './components/Toast';
 import { TopTools } from './components/TopTools';
 import { AppContext } from './state/app-context';
@@ -109,6 +110,7 @@ export const App: VoidComponent = () => {
     <AppContext value={{ engine, scheme, cube, theme }}>
       <TopTools onOpenAbout={() => setAboutOpen(true)} />
       <BottomNav />
+      <SharedHtmlPrompt />
       <Toast />
       <AboutDialog open={aboutOpen()} onClose={() => setAboutOpen(false)} />
       <PopoverHost />

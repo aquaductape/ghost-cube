@@ -3,11 +3,14 @@
 // localStorage / ?color= URL sync, favicon updates, and DevTools console API.
 
 import { createSignal, createStore, onSettled } from 'solid-js';
+import { isHtmlInCanvasSupported } from '../html-in-canvas';
 import { isHexColor, stripHexAlpha } from '../textures/color';
 import { installLazyColorConsole } from '../console/console-loader';
 import type { MainSlots, MenuView } from '../console/color-console';
 import { isHtmlMarkup, loadCssToSvg, onCssToSvgLoaded } from '../textures/css-svg-loader';
 import { setFavicon } from '../textures/favicon';
+import { inspectHtmlStickerScripts, stripHtmlStickerMeta } from '../textures/html-sticker-compat';
+import type { HtmlStickerScriptSummary } from '../textures/html-sticker-compat';
 import {
   BUILTIN_CUSTOM_BASES,
   DEFAULT_CUSTOM_THEME,
@@ -20,6 +23,13 @@ import {
 } from '../renderer';
 import type { CustomTheme, ThemeName } from '../renderer';
 import { loadStickerInset, onStickerInsetLoaded } from '../textures/sticker-inset-loader';
+import {
+  buildThemeShareUrl,
+  decodeShareableTheme,
+  isCompressedThemeCode,
+  readSharedThemeParam,
+  stripSharedColorFromUrl,
+} from '../textures/theme-share';
 import type { GhostEngine } from './engine';
 
 export type BuiltinTheme = keyof typeof THEMES;
@@ -272,6 +282,11 @@ export async function copyText(text: string): Promise<boolean> {
   }
 }
 
+export interface PendingSharedHtml {
+  readonly html: string;
+  readonly summary: HtmlStickerScriptSummary;
+}
+
 export interface ThemeStore {
   readonly theme: () => ThemeName;
   readonly custom: CustomTheme;
@@ -285,10 +300,13 @@ export interface ThemeStore {
   readonly patternRevision: () => number;
   readonly shareCopied: () => boolean;
   readonly lastLogoFilmRgb: () => string;
+  readonly pendingSharedHtml: () => PendingSharedHtml | null;
   setLastLogoFilmRgb(hex: string): void;
   getCustomSnapshot(): CustomTheme;
   applyTheme(name: ThemeName, save?: boolean): void;
   applyCustom(next: Partial<CustomTheme>, opts?: { save?: boolean; immediateFavicon?: boolean }): void;
+  approveSharedHtmlScripts(): void;
+  dismissSharedHtmlPrompt(): void;
   setMenuView(view: MenuView, animate?: boolean): void;
   openCustomize(): void;
   openSurfaceMenu(target: SurfaceTarget): void;
@@ -319,9 +337,10 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
   const initialCustom = loadInitialCustom();
   const initialSlots = loadInitialMainSlots(initialSaved, legacyPinned);
 
-  // Check ?color= share parameter before rendering initial theme.
-  const sharedParam = new URLSearchParams(location.search).get('color');
-  const sharedCustom = sharedParam ? decodeCustomTheme(sharedParam) : null;
+  // Check ?color= or #color= share parameter before rendering initial theme.
+  const sharedParam = readSharedThemeParam(location);
+  const sharedCompressedParam = sharedParam && isCompressedThemeCode(sharedParam) ? sharedParam : null;
+  const sharedCustom = sharedParam && !sharedCompressedParam ? decodeCustomTheme(sharedParam) : null;
 
   let bootCustom: CustomTheme = sharedCustom ?? initialCustom;
   let bootTheme: ThemeName = cube.renderer.theme;
@@ -357,6 +376,12 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
   const [patternRevision, setPatternRevision] = createSignal(0);
   const [shareCopied, setShareCopied] = createSignal(false);
   const [lastLogoFilmRgb, setLastLogoFilmRgbSignal] = createSignal(lastFilmRgbNow);
+  let pendingSharedHtmlNow: PendingSharedHtml | null = null;
+  const [pendingSharedHtml, setPendingSharedHtmlSignal] = createSignal<PendingSharedHtml | null>(null);
+  const setPendingSharedHtml = (next: PendingSharedHtml | null): void => {
+    pendingSharedHtmlNow = next;
+    setPendingSharedHtmlSignal(next);
+  };
 
   const prefetchCallbacks = new Set<() => void>();
   let chunksPrefetched = false;
@@ -485,6 +510,21 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
     if (merged.logoFilmColor) setLastLogoFilmRgb(merged.logoFilmColor);
     writeCustomStore(merged);
 
+    // Keep pending shared-script prompt in sync if user edits sticker meta settings
+    // before approving, or clear it when switching to a different sticker/finish.
+    if (pendingSharedHtmlNow) {
+      const nextHtml = !merged.metallic ? merged.stickerCss?.trim() ?? '' : '';
+      if (!nextHtml || !isHtmlMarkup(nextHtml)) {
+        setPendingSharedHtml(null);
+      } else if (nextHtml !== pendingSharedHtmlNow.html) {
+        if (stripHtmlStickerMeta(nextHtml) === stripHtmlStickerMeta(pendingSharedHtmlNow.html)) {
+          setPendingSharedHtml({ ...pendingSharedHtmlNow, html: nextHtml });
+        } else {
+          setPendingSharedHtml(null);
+        }
+      }
+    }
+
     // Close incompatible open popovers when modes switch (e.g. toggling Metallic or hiding Logo).
     const pop = activePopoverNow;
     if (pop?.kind === 'color') {
@@ -512,6 +552,9 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
   const applyTheme = (name: ThemeName, save = true): void => {
     themeNow = name;
     setThemeSignal(name);
+    if (name !== 'custom' && pendingSharedHtmlNow) {
+      setPendingSharedHtml(null);
+    }
     cube.setTheme(name);
     cube.toggleLogo(name === 'custom' ? customNow.logo : true);
     if (name !== 'custom' && activePopoverNow?.kind === 'face-align') {
@@ -695,51 +738,82 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
     return `${kind} (${shortCode(item.code)})`;
   };
 
-  const copyShareLink = (): void => {
-    const code = encodeCustomTheme(customNow);
-    const url = new URL(location.href);
-    url.search = '';
-    url.hash = '';
-    if (cube.size !== '3x3') url.searchParams.set('size', cube.size);
-    url.searchParams.set('color', code);
-    void copyText(url.toString()).then((copied) => {
-      const label = customNow.stickerCss || customNow.plasticCss ? 'pattern' : shortCode(code);
-      const prefix = cube.size !== '3x3' ? `${cube.size.replaceAll('x', '×')} color link copied` : 'Color link copied';
-      say(copied ? `${prefix} (${label})` : `Color code: ${shortCode(code)}`);
-      if (copied) {
-        setShareCopied(true);
-        clearTimeout(shareResetTimer);
-        shareResetTimer = window.setTimeout(() => setShareCopied(false), 1600);
-      }
-    });
+  const approveSharedHtmlScripts = (): void => {
+    const pending = pendingSharedHtmlNow;
+    if (!pending) return;
+    setPendingSharedHtml(null);
+    engine.htmlInCanvas.allowHtmlScripts(pending.html);
+    try {
+      localStorage.setItem(CUSTOM_THEME_KEY, JSON.stringify(customNow));
+      localStorage.setItem(THEME_KEY, 'custom');
+    } catch { /* storage unavailable */ }
+    say('Shared sticker scripts enabled');
   };
 
-  // Boot theme, async texture boot-gate, pattern listeners, and console API on settle.
-  onSettled(() => {
-    if (sharedCustom) {
-      applyCustom(sharedCustom, { save: true });
-      applyTheme('custom', true);
-      try {
-        const clean = new URL(location.href);
-        clean.searchParams.delete('color');
-        history.replaceState(null, '', clean.toString());
-      } catch { /* ignore history restrictions */ }
-    } else {
-      if (customNow.stickerCss && isHtmlMarkup(customNow.stickerCss)) {
-        engine.htmlInCanvas.allowHtmlScripts(customNow.stickerCss);
+  const dismissSharedHtmlPrompt = (): void => {
+    setPendingSharedHtml(null);
+  };
+
+  const copyShareLink = (): void => {
+    const spec = themeNow === 'custom' ? customNow : BUILTIN_CUSTOM_BASES[themeNow];
+    const isHtml = Boolean(!spec.metallic && spec.stickerCss && isHtmlMarkup(spec.stickerCss));
+    void buildThemeShareUrl(spec, cube.size).then(({ url, code }) =>
+      copyText(url).then((copied) => {
+        const label = isHtml
+          ? 'HTML sticker'
+          : (spec.stickerCss || spec.plasticCss ? 'pattern' : shortCode(code));
+        const sizePrefix = cube.size !== '3x3' ? `${cube.size.replaceAll('x', '×')} ` : '';
+        const copiedMsg = isHtml
+          ? `${sizePrefix}HTML sticker link copied`
+          : `${sizePrefix ? `${sizePrefix}color` : 'Color'} link copied (${label})`;
+        say(copied ? copiedMsg : `Color code: ${shortCode(code)}`);
+        if (copied) {
+          setShareCopied(true);
+          clearTimeout(shareResetTimer);
+          shareResetTimer = window.setTimeout(() => setShareCopied(false), 1600);
+        }
+      }),
+    );
+  };
+
+  const applyIncomingSharedTheme = (decoded: CustomTheme): Promise<unknown>[] => {
+    const sCss = decoded.stickerCss?.trim() ?? '';
+    const pCss = decoded.plasticCss?.trim() ?? '';
+    const isHtml = Boolean(!decoded.metallic && sCss && isHtmlMarkup(sCss));
+    let persist = true;
+
+    if (isHtml) {
+      if (!isHtmlInCanvasSupported()) {
+        persist = false;
+        setPendingSharedHtml(null);
+        say('Shared HTML sticker requires Chrome with #canvas-draw-element');
+      } else {
+        const summary = inspectHtmlStickerScripts(sCss);
+        if (summary.hasScripts && !engine.htmlInCanvas.isHtmlScriptsAllowed(sCss)) {
+          // Never auto-execute untrusted URL scripts or poison localStorage before user approval.
+          persist = false;
+          setPendingSharedHtml({ html: sCss, summary });
+        } else {
+          // Pure HTML+CSS (no scripts) or already trusted in this session: safe to run and save.
+          setPendingSharedHtml(null);
+          engine.htmlInCanvas.allowHtmlScripts(sCss);
+        }
       }
-      applyCustom(customNow, { save: false });
-      applyTheme(themeNow, false);
+    } else {
+      setPendingSharedHtml(null);
     }
 
-    // Capped boot gate so initial custom pattern cubes paint already textured without flash.
-    if (themeNow === 'custom' && !customNow.metallic) {
-      const sCss = customNow.stickerCss?.trim() ?? '';
-      const pCss = customNow.plasticCss?.trim() ?? '';
-      const sIsHtml = Boolean(sCss && isHtmlMarkup(sCss));
-      const needed: Promise<unknown>[] = [];
-      if (sCss && !sIsHtml) {
-        if (customNow.stickerInset) {
+    applyCustom(decoded, { save: persist });
+    applyTheme('custom', persist);
+
+    try {
+      history.replaceState(null, '', stripSharedColorFromUrl(location.href));
+    } catch { /* ignore history restrictions */ }
+
+    const needed: Promise<unknown>[] = [];
+    if (!decoded.metallic) {
+      if (sCss && !isHtml) {
+        if (decoded.stickerInset) {
           needed.push(
             loadStickerInset().then((mod) => (
               mod.parseLinearGradientSpec(sCss) ? null : loadCssToSvg()
@@ -750,16 +824,67 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
         }
       }
       if (pCss) needed.push(loadCssToSvg());
-      if (needed.length) {
-        cube.setBootHold(true, 'pattern');
-        let capTimer: number | undefined;
-        const cap = new Promise<void>((resolve) => {
-          capTimer = window.setTimeout(resolve, BOOT_GATE_CAP_MS);
-        });
-        void Promise.race([Promise.allSettled(needed), cap]).then(() => {
-          clearTimeout(capTimer);
-          cube.setBootHold(false, 'pattern');
-        });
+    }
+    return needed;
+  };
+
+  // Boot theme, async texture boot-gate, pattern listeners, and console API on settle.
+  onSettled(() => {
+    const holdBootFor = (tasks: Promise<unknown>[]): void => {
+      if (!tasks.length) return;
+      cube.setBootHold(true, 'pattern');
+      let capTimer: number | undefined;
+      const cap = new Promise<void>((resolve) => {
+        capTimer = window.setTimeout(resolve, BOOT_GATE_CAP_MS);
+      });
+      void Promise.race([Promise.allSettled(tasks), cap]).then(() => {
+        clearTimeout(capTimer);
+        cube.setBootHold(false, 'pattern');
+      });
+    };
+
+    if (sharedCustom) {
+      holdBootFor(applyIncomingSharedTheme(sharedCustom));
+    } else if (sharedCompressedParam) {
+      const decodeTask = decodeShareableTheme(sharedCompressedParam).then(async (decoded) => {
+        if (decoded) {
+          const extra = applyIncomingSharedTheme(decoded);
+          if (extra.length) await Promise.allSettled(extra);
+        } else {
+          if (customNow.stickerCss && isHtmlMarkup(customNow.stickerCss)) {
+            engine.htmlInCanvas.allowHtmlScripts(customNow.stickerCss);
+          }
+          applyCustom(customNow, { save: false });
+          applyTheme(themeNow, false);
+        }
+      });
+      holdBootFor([decodeTask]);
+    } else {
+      if (customNow.stickerCss && isHtmlMarkup(customNow.stickerCss)) {
+        engine.htmlInCanvas.allowHtmlScripts(customNow.stickerCss);
+      }
+      applyCustom(customNow, { save: false });
+      applyTheme(themeNow, false);
+
+      // Capped boot gate so initial custom pattern cubes paint already textured without flash.
+      if (themeNow === 'custom' && !customNow.metallic) {
+        const sCss = customNow.stickerCss?.trim() ?? '';
+        const pCss = customNow.plasticCss?.trim() ?? '';
+        const sIsHtml = Boolean(sCss && isHtmlMarkup(sCss));
+        const needed: Promise<unknown>[] = [];
+        if (sCss && !sIsHtml) {
+          if (customNow.stickerInset) {
+            needed.push(
+              loadStickerInset().then((mod) => (
+                mod.parseLinearGradientSpec(sCss) ? null : loadCssToSvg()
+              )),
+            );
+          } else {
+            needed.push(loadCssToSvg());
+          }
+        }
+        if (pCss) needed.push(loadCssToSvg());
+        holdBootFor(needed);
       }
     }
 
@@ -776,6 +901,14 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
       setPatternRevision((n) => n + 1);
       refreshFavicon(true);
     };
+    const onHashChange = (): void => {
+      const rawParam = readSharedThemeParam(location);
+      if (!rawParam) return;
+      void decodeShareableTheme(rawParam).then((decoded) => {
+        if (decoded) applyIncomingSharedTheme(decoded);
+      });
+    };
+    window.addEventListener('hashchange', onHashChange);
     cube.addEventListener('pattern', onPattern);
     cube.addEventListener('sizechange', onSizeChange);
     onCssToSvgLoaded(bumpPattern);
@@ -807,6 +940,7 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
       clearTimeout(faviconTimer);
       clearTimeout(shareResetTimer);
       disposeColorConsole();
+      window.removeEventListener('hashchange', onHashChange);
       cube.removeEventListener('pattern', onPattern);
       cube.removeEventListener('sizechange', onSizeChange);
     };
@@ -825,10 +959,13 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
     patternRevision,
     shareCopied,
     lastLogoFilmRgb,
+    pendingSharedHtml,
     setLastLogoFilmRgb,
     getCustomSnapshot: () => ({ ...customNow }),
     applyTheme,
     applyCustom,
+    approveSharedHtmlScripts,
+    dismissSharedHtmlPrompt,
     setMenuView,
     openCustomize,
     openSurfaceMenu,

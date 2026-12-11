@@ -78,6 +78,10 @@ export function attachStickerPreviewCanvas(
   // native wheel input through its shadow DOM instead of scrolling the Lab.
   canvas.addEventListener('wheel', requestPaint, { passive: false });
   shadow?.addEventListener('load', requestPaint, true);
+  shadow?.addEventListener('loadeddata', requestPaint, true);
+  shadow?.addEventListener('playing', requestPaint, true);
+  shadow?.addEventListener('seeked', requestPaint, true);
+  shadow?.addEventListener('timeupdate', requestPaint, true);
   shadow?.addEventListener('scroll', requestPaint, true);
   requestPaint();
 
@@ -88,6 +92,10 @@ export function attachStickerPreviewCanvas(
       canvas.removeEventListener('paint', paint);
       canvas.removeEventListener('wheel', requestPaint);
       shadow?.removeEventListener('load', requestPaint, true);
+      shadow?.removeEventListener('loadeddata', requestPaint, true);
+      shadow?.removeEventListener('playing', requestPaint, true);
+      shadow?.removeEventListener('seeked', requestPaint, true);
+      shadow?.removeEventListener('timeupdate', requestPaint, true);
       shadow?.removeEventListener('scroll', requestPaint, true);
       disposeImages?.();
       canvas.clearElementGeometry?.(host);

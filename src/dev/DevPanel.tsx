@@ -9,13 +9,11 @@ import type { ControlSettings } from '../controls';
 import type { GhostCube } from '../cube';
 import { cross, length, mat3, scale, sub } from '../math';
 import type { Vec3 } from '../math';
-import { TEX_INSTANCE_MODES } from '../renderer';
 import { ariaBool } from '../ui/styles';
 import { replayRepairJam } from './repair-repro';
 
 const ORBIT_KEY = 'ghost-cube-dev-orbit';
 const PICK_KEY = 'ghost-cube-dev-pick';
-const TEX_KEY = 'ghost-cube-dev-tex';
 const AXES_KEY = 'ghost-cube-dev-axes';
 const PAINT_KEY = 'ghost-cube-dev-paint';
 const INPUT_LOG_MAX = 200;
@@ -90,18 +88,15 @@ export interface DevPanelProps {
 export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
   const initOrbit = readMode(ORBIT_KEY, ORBIT_MODES, props.settings.orbitMode);
   const initPick = readMode(PICK_KEY, PICK_MODES, props.settings.pickMode);
-  const initTex = readMode(TEX_KEY, TEX_INSTANCE_MODES, props.cube.renderer.texInstanceMode);
 
   // Sync persisted dev modes synchronously before first user interaction.
   props.settings.orbitMode = initOrbit;
   if (initOrbit === 'reset') props.cube.resetSpinUp();
   props.settings.pickMode = initPick;
-  props.cube.renderer.texInstanceMode = initTex;
 
   const [open, setOpen] = createSignal(false);
   const [orbitMode, setOrbitMode] = createSignal(initOrbit);
   const [pickMode, setPickMode] = createSignal(initPick);
-  const [texMode, setTexMode] = createSignal(initTex);
   const [showAxes, setShowAxes] = createSignal(readFlag(AXES_KEY));
   const [showPaint, setShowPaint] = createSignal(readFlag(PAINT_KEY));
   const [recordingInput, setRecordingInput] = createSignal(false);
@@ -135,11 +130,6 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
     writeStore(PICK_KEY, mode);
     setPickMode(mode);
   };
-  const applyTexMode = (mode: typeof initTex): void => {
-    props.cube.renderer.texInstanceMode = mode;
-    writeStore(TEX_KEY, mode);
-    setTexMode(mode);
-  };
 
   let axesSvgEl: SVGSVGElement | undefined;
   let spinGroupEl: SVGGElement | undefined;
@@ -158,15 +148,11 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
       props.settings.pickMode = nextPick;
       setPickMode(nextPick);
 
-      const nextTex = readMode(TEX_KEY, TEX_INSTANCE_MODES, texMode());
-      props.cube.renderer.texInstanceMode = nextTex;
-      setTexMode(nextTex);
-
       setShowAxes(readFlag(AXES_KEY));
       setShowPaint(readFlag(PAINT_KEY));
     };
     const onStorage = (event: StorageEvent): void => {
-      if (!event.key || [ORBIT_KEY, PICK_KEY, TEX_KEY, AXES_KEY, PAINT_KEY].includes(event.key)) {
+      if (!event.key || [ORBIT_KEY, PICK_KEY, AXES_KEY, PAINT_KEY].includes(event.key)) {
         syncFromStorage();
       }
     };
@@ -197,13 +183,6 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
     (mode) => {
       props.settings.pickMode = mode;
       writeStore(PICK_KEY, mode);
-    },
-  );
-  createEffect(
-    () => texMode(),
-    (mode) => {
-      props.cube.renderer.texInstanceMode = mode;
-      writeStore(TEX_KEY, mode);
     },
   );
 
@@ -600,13 +579,6 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
               />
               <span>Show painted areas</span>
             </label>
-          </details>
-
-          <details class="group/sec mt-[8px] pt-[7px] border-t border-dashed border-line">
-            <summary class={summaryCls}>
-              <span id={`${TEX_KEY}-label`} class="mr-[10px]">SVG textures</span>
-            </summary>
-            <ModePicker id={TEX_KEY} modes={TEX_INSTANCE_MODES} value={texMode()} onChange={applyTexMode} />
           </details>
 
           <details class="group/sec mt-[8px] pt-[7px] border-t border-dashed border-line">

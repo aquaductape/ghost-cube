@@ -87,6 +87,12 @@
   .decal .script { font-family: "Snell Roundhand", "Segoe Script", "Brush Script MT", cursive; font-weight: 700; }
 }
 
+/* When HTML-in-Canvas composites live HTML stickers, decals are drawn as crisp
+   vector overlays on top of the HTML stickers so they aren't covered or doubled. */
+:root[data-html-in-canvas="active"] #cube[data-html-sticker="true"] .decal {
+  display: none;
+}
+
 /* ───── The opening ───── */
 
 /* While the puzzle makes its entrance the page's controls are held back.

@@ -12,8 +12,9 @@ import type { Easing, Mat3, Vec2, Vec3 } from './math';
 import { GHOST } from './puzzles/geometry';
 import { Puzzle } from './puzzles/puzzle';
 import type { LayerSigns, Piece } from './puzzles/puzzle';
-import { BUILTIN_CUSTOM_BASES, Renderer, encodeCustomTheme } from './renderer';
+import { BUILTIN_CUSTOM_BASES, Renderer } from './renderer';
 import type { CustomTheme, Staged, ThemeName } from './renderer';
+import { buildThemeShareUrl, buildThemeShareUrlSync } from './textures/theme-share';
 import { BURST, BURST_SECONDS, KICK, KICK_AXIS, OPENING_SECONDS, SNAP, burstAt, kickAt, openingAt } from './sequences/opening';
 import { CELEBRATE_ECHOES, CELEBRATE_SECONDS, celebrateAt } from './sequences/celebration';
 import type { CubeletView, Facing, FacingFrame, SliceView } from './console/console';
@@ -470,7 +471,6 @@ export class GhostCube extends EventTarget {
     const prevZoom = prev.zoom;
     const prevOffsetY = prev.offsetY;
     const prevFitScale = prev.fitScale;
-    const prevTexMode = prev.texInstanceMode;
     const prevOnPatternUpdate = prev.onPatternUpdate;
     const prevOnSurfaceChange = prev.onSurfaceChange;
     const prevOnRender = prev.onRender;
@@ -481,7 +481,6 @@ export class GhostCube extends EventTarget {
     this.#puzzle = new Puzzle(config);
     const next = new Renderer(this.#svg, this.#puzzle);
     next.showLogos = prevShowLogos;
-    next.texInstanceMode = prevTexMode;
     next.onPatternUpdate = prevOnPatternUpdate;
     next.onSurfaceChange = prevOnSurfaceChange;
     next.onRender = prevOnRender;
@@ -526,26 +525,40 @@ export class GhostCube extends EventTarget {
 
   // Build a shareable URL for the current puzzle size (and active custom color, if any).
   shareUrl({ color = this.#renderer.theme === 'custom' } = {}): string {
-    const url = new URL(location.href);
-    url.search = '';
-    url.hash = '';
-    if (this.size !== '3x3') url.searchParams.set('size', this.size);
     if (color) {
       const spec = this.#renderer.theme === 'custom'
         ? this.#renderer.customTheme
         : BUILTIN_CUSTOM_BASES[this.#renderer.theme];
-      url.searchParams.set('color', encodeCustomTheme(spec));
+      return buildThemeShareUrlSync(spec, this.size);
     }
+    const url = new URL(location.href);
+    url.search = '';
+    url.hash = '';
+    if (this.size !== '3x3') url.searchParams.set('size', this.size);
     return url.toString();
+  }
+
+  // Build a compressed shareable URL asynchronously (shortest link for HTML/CSS stickers).
+  async shareUrlAsync({ color = this.#renderer.theme === 'custom' } = {}): Promise<string> {
+    if (color) {
+      const spec = this.#renderer.theme === 'custom'
+        ? this.#renderer.customTheme
+        : BUILTIN_CUSTOM_BASES[this.#renderer.theme];
+      const { url } = await buildThemeShareUrl(spec, this.size);
+      return url;
+    }
+    return this.shareUrl({ color: false });
   }
 
   // Copy a shareable URL for the current puzzle (includes ?size=5x5 when on 5×5).
   share(options?: { color?: boolean }): string {
-    const url = this.shareUrl(options);
-    try {
-      void navigator.clipboard?.writeText(url).catch(() => { /* clipboard unavailable */ });
-    } catch { /* clipboard unavailable */ }
-    return url;
+    const syncUrl = this.shareUrl(options);
+    void this.shareUrlAsync(options).then((url) => {
+      try {
+        void navigator.clipboard?.writeText(url).catch(() => { /* clipboard unavailable */ });
+      } catch { /* clipboard unavailable */ }
+    });
+    return syncUrl;
   }
 
   // The drag going on, if a piece is being dragged: see #grab.

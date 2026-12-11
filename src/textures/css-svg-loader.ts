@@ -12,6 +12,7 @@ const CSS_DECL_RE = /(?:^|[;{\s])(?:--[a-z0-9_-]+|(?:-webkit-)?background(?:-(?:
 const CSS_IMAGE_FN_RE = /(?:-(?:webkit|moz|o)-)?(?:repeating-)?(?:linear|radial|conic)-gradient\s*\(|\burl\s*\(/i;
 export const SVG_PROLOG_RE = /^(?:\s*(?:<\?xml[\s\S]*?\?>|<!DOCTYPE[\s\S]*?>|<!--[\s\S]*?-->))*\s*/i;
 export const SVG_ROOT_RE = /^<svg\b([^>]*)>([\s\S]*)<\/svg\s*>$/i;
+export const SVG_FOREIGN_OBJECT_RE = /<foreignObject\b/i;
 const HTML_LEADING_COMMENTS_RE = /^(?:\s*<!--[\s\S]*?-->)*\s*/;
 const HTML_START_RE = /^<(?:!doctype\s+html\b|[a-z][a-z0-9-]*(?=[\s/>]))/i;
 
@@ -21,9 +22,17 @@ export function isSvgMarkup(raw: string): boolean {
   return SVG_ROOT_RE.test(body);
 }
 
-// True when a string is HTML markup (e.g. `<div>...</div>`, `<style>...`) rather than SVG or CSS.
+// True when a string is standalone `<svg ...>...</svg>` containing `<foreignObject>`,
+// which renders via HTML-in-Canvas instead of SVG `<use>`.
+export function isSvgForeignObjectMarkup(raw: string): boolean {
+  const body = raw.replace(SVG_PROLOG_RE, '').trim();
+  return SVG_ROOT_RE.test(body) && SVG_FOREIGN_OBJECT_RE.test(body);
+}
+
+// True when a string is HTML markup (or `<svg>` containing `<foreignObject>`)
+// rather than pure SVG or CSS.
 export function isHtmlMarkup(raw: string): boolean {
-  if (isSvgMarkup(raw)) return false;
+  if (isSvgMarkup(raw)) return SVG_FOREIGN_OBJECT_RE.test(raw);
   const body = raw.replace(HTML_LEADING_COMMENTS_RE, '').trim();
   if (!body || !HTML_START_RE.test(body)) return false;
   return body.includes('>');
