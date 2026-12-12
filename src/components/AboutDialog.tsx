@@ -81,7 +81,7 @@ export const AboutDialog: VoidComponent<AboutDialogProps> = (props) => {
           <dd class="m-0 text-muted">Pinch to zoom, turn to turn the puzzle on the screen, drag to spin it</dd>
 
           <dt class="whitespace-nowrap">Double-tap / click &amp; drag</dt>
-          <dd class="m-0 text-muted">Hold the second press and drag up/down to zoom or left/right to turn on the screen</dd>
+          <dd class="m-0 text-muted">Hold the second press and drag up/down to zoom or left/right to turn on the screen; with a thumb, repeat it quickly the same way to turn further each time</dd>
 
           <dt class="whitespace-nowrap">Trackpad</dt>
           <dd class="m-0 text-muted">

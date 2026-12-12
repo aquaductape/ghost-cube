@@ -4,7 +4,8 @@
 //   drag the background spin the whole puzzle (Steady turntable)
 //   wheel button        held down, drag anywhere to spin it the same way, pieces too
 //   two fingers         pinch to zoom, turn to turn the puzzle on the screen, drag to spin it
-//   double-tap / click & drag  hold second press and drag vertically to zoom, horizontally to turn on screen
+//   double-tap / click & drag  hold second press and drag vertically to zoom, horizontally to turn on screen;
+//                       with one thumb on a touch screen, repeating it quickly the same way turns further each time
 //   trackpad            drag two fingers to orbit the puzzle (in one of ORBIT_MODES), with Shift
 //                       to turn it on the screen; pinch to zoom, or two-finger tap & slide
 //                       vertically to zoom and horizontally to turn on the screen
@@ -39,6 +40,16 @@ const DOUBLE_TAP_MS = 320;       // max gap (ms) from tap 1 release to tap 2 pre
 const DOUBLE_TAP_DIST = 48;      // max distance (px) between touch tap 1 and tap 2
 const DOUBLE_CLICK_DIST = 24;    // max distance (px) between mouse/trackpad click 1 and click 2
 const ONE_FINGER_ZOOM_SPEED = 0.006;   // log-zoom per vertical pixel (down zooms in, up zooms out)
+// One-thumb roll (touch double-tap, hold and drag sideways). A thumb only
+// reaches so far, so the gesture repeated quickly the same way turns the
+// puzzle further each time: starting within THUMB_STREAK_MS of the last one
+// ending, and rolling the same way, adds THUMB_GAIN_STEP to the roll's gain,
+// up to THUMB_GAIN_MAX. A pause, a roll the other way, or a gesture that only
+// zooms starts over at 1×. Zoom, two fingers and the mouse are unchanged.
+const THUMB_STREAK_MS = 900;           // max gap (ms) from one roll's lift to the next roll's hold
+const THUMB_STREAK_MIN_PX = 24;        // sideways roll travel (px) for a gesture to count toward a streak
+const THUMB_GAIN_STEP = 0.75;          // 1×, 1.75×, 2.5×, 3.25×, then 4×
+const THUMB_GAIN_MAX = 4;
 // Continuous near-axis snap for simultaneous vertical zoom + horizontal
 // screen-roll (single-finger double-tap/click & drag, two-finger tap & slide,
 // double right-click & drag): moving within ±18° of X rolls only, within ±18°
@@ -134,8 +145,15 @@ interface ZoomTrack {
   vy: number;
   travel: number;
   lastAt: number;
+  // Roll multiplier (a one-thumb streak's), the way the streak has been
+  // rolling (0: none), and the sideways pixels rolled so far, unscaled.
+  rollGain: number;
+  rollDir: number;
+  rolled: number;
 }
-const newZoomTrack = (): ZoomTrack => ({ zooming: false, rolling: false, vx: 0, vy: 0, travel: 0, lastAt: 0 });
+const newZoomTrack = (rollGain = 1, rollDir = 0): ZoomTrack => (
+  { zooming: false, rolling: false, vx: 0, vy: 0, travel: 0, lastAt: 0, rollGain, rollDir, rolled: 0 }
+);
 const axisWeight = (minor: number, major: number): number => {
   if (major <= 1e-6) return 1;
   const ratio = minor / major;
@@ -154,7 +172,7 @@ const axisWeight = (minor: number, major: number): number => {
 // still qualify as press 1 of a double-tap/click-and-drag zoom when lifted cleanly.
 type Press = { start: Vec2; background?: boolean; tap?: { at: number; xy: Vec2; touch: boolean } } & (
   | { mode: 'orbit' | 'twist' | 'idle' | 'pinched' }
-  | { mode: 'zoom'; track: ZoomTrack }
+  | { mode: 'zoom'; track: ZoomTrack; touch: boolean }
   | { mode: 'pending'; piece: number; face: number; point: Vec3 }
   | { mode: 'brokenGrab'; piece: number; moved: boolean }
 );
@@ -360,7 +378,29 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     track.rolling = rollW > 0;
     syncZoomCursor(track);
     if (zoomW > 0 && dy) cube.zoomBy(Math.exp(dy * zoomW * ONE_FINGER_ZOOM_SPEED));
-    if (rollW > 0 && dx) cube.turnView(dx * rollW * TURNTABLE_SPEED);
+    if (rollW > 0 && dx) {
+      // A streak's gain holds only if this roll sets off the way the streak went.
+      if (!track.rolled && track.rollDir && Math.sign(dx) !== track.rollDir) track.rollGain = 1;
+      track.rolled += dx * rollW;
+      cube.turnView(dx * rollW * track.rollGain * TURNTABLE_SPEED);
+    }
+  };
+
+  // One-thumb roll streak: how many rolls in a row have gone the same way,
+  // which way, and when the last one lifted.
+  let thumbStreak = { count: 0, dir: 0, endAt: 0 };
+  const thumbTrack = (now: number): ZoomTrack => {
+    if (!thumbStreak.count || now - thumbStreak.endAt > THUMB_STREAK_MS) return newZoomTrack();
+    return newZoomTrack(Math.min(THUMB_GAIN_MAX, 1 + THUMB_GAIN_STEP * thumbStreak.count), thumbStreak.dir);
+  };
+  const endThumbRoll = (track: ZoomTrack, now: number) => {
+    if (Math.abs(track.rolled) < THUMB_STREAK_MIN_PX) {
+      thumbStreak = { count: 0, dir: 0, endAt: 0 };
+      return;
+    }
+    const dir = Math.sign(track.rolled);
+    const kept = track.rollGain > 1 && dir === track.rollDir;
+    thumbStreak = { count: kept ? thumbStreak.count + 1 : 1, dir, endAt: now };
   };
 
   // Trackpad two-finger tap & slide zoom/roll (when OS Smart Zoom is off, a
@@ -494,8 +534,8 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
           // vertically to zoom, horizontally to roll flat on the screen.
           if (event.cancelable) event.preventDefault();
           lastTap = null;
-          const track = newZoomTrack();
-          press = { start: at, mode: 'zoom', track };
+          const track = touch ? thumbTrack(now) : newZoomTrack();
+          press = { start: at, mode: 'zoom', track, touch };
           syncZoomCursor(track);
           return;
         }
@@ -533,6 +573,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
           spun('spinend', dist > DRAG_THRESHOLD);
         }
         const now = performance.now();
+        if (press.mode === 'zoom' && press.touch) endThumbRoll(press.track, now);
         const slop = press.tap?.touch ? TAP_SLOP : CLICK_SLOP;
         if (press.tap && !canceled && press.mode !== 'twist' && press.mode !== 'pinched' && press.mode !== 'zoom'
           && !(press.mode === 'brokenGrab' && press.moved)
@@ -717,6 +758,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     if (spinning && settings.orbitMode === 'reset') cube.resetSpinUp();
     clearTwoFingerZoomState();
     lastTap = null;
+    thumbStreak = { count: 0, dir: 0, endAt: 0 };
     spinning = false;
     gliding = false;
     trail = [];
