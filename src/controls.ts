@@ -1,12 +1,13 @@
 // Pointer and keyboard input.
 //   drag a piece        twist the layer you grabbed (snaps to the nearest rest), which layer
 //                       being chosen in one of PICK_MODES
-//   drag the background spin the whole puzzle (Steady turntable); with one thumb on a
-//                       touch screen, swiping again quickly the same way spins it further each time
+//   drag the background spin the whole puzzle (Steady turntable); on a touch screen,
+//                       travel scales for one-thumb reach, brisk swipes accelerate
+//                       smoothly, and flicking glides to a stop
 //   wheel button        held down, drag anywhere to spin it the same way, pieces too
 //   two fingers         pinch to zoom, turn to turn the puzzle on the screen, drag to spin it
 //   double-tap / click & drag  hold second press and drag vertically to zoom, horizontally to turn on screen;
-//                       with one thumb on a touch screen, repeating it quickly the same way turns further each time
+//                       on a touch screen, horizontal roll uses the same thumb scale & speed curve
 //   trackpad            drag two fingers to orbit the puzzle (in one of ORBIT_MODES), with Shift
 //                       to turn it on the screen; pinch to zoom, or two-finger tap & slide
 //                       vertically to zoom and horizontally to turn on the screen
@@ -18,7 +19,7 @@
 import { Gesture } from '@use-gesture/vanilla';
 import type { GhostCube } from './cube';
 import { mat3 } from './math';
-import type { Vec2, Vec3 } from './math';
+import type { Mat3, Vec2, Vec3 } from './math';
 
 const DRAG_THRESHOLD = 6;        // pixels before a press becomes a drag
 const LINE = 40;                 // pixels a browser scrolls for a line of a mouse wheel
@@ -41,27 +42,39 @@ const DOUBLE_TAP_MS = 320;       // max gap (ms) from tap 1 release to tap 2 pre
 const DOUBLE_TAP_DIST = 48;      // max distance (px) between touch tap 1 and tap 2
 const DOUBLE_CLICK_DIST = 24;    // max distance (px) between mouse/trackpad click 1 and click 2
 const ONE_FINGER_ZOOM_SPEED = 0.006;   // log-zoom per vertical pixel (down zooms in, up zooms out)
-// One thumb on a touch screen: a single-finger drag on the background (spin)
-// and the double-tap, hold and drag sideways (roll). A thumb only reaches so
-// far, so each repeated quickly the same way turns the puzzle further: one
-// starting within THUMB_STREAK_MS of the last one lifting, and going the same
-// way, adds to the gain, up to THUMB_GAIN_MAX: a roll THUMB_GAIN_STEP; a spin
-// more the sooner it follows the last, from THUMB_SPIN_STEP_FAST for one within
-// THUMB_SPIN_FAST_MS down to THUMB_SPIN_STEP_SLOW at THUMB_STREAK_MS. A single
-// drag is unchanged; a pause, a drag the other way, a tap, or a double-tap drag
-// that only zooms starts over at 1×. Zoom, two fingers and the mouse are unchanged.
-const THUMB_STREAK_MS = 900;           // max gap (ms) from one drag's lift to the next one's press
-const THUMB_STREAK_MIN_PX = 24;        // travel (px) for a drag to count toward a streak
-const THUMB_GAIN_STEP = 0.75;          // roll: 1×, 1.75×, 2.5×, 3.25×, then 4×
-const THUMB_GAIN_MAX = 4;
-const THUMB_SPIN_FAST_MS = 150;        // spin gap (ms) at or under which a step is the most
-const THUMB_SPIN_STEP_FAST = 1.5;      // spin: 1×, 2.5×, then 4× when swiped as fast as that
-const THUMB_SPIN_STEP_SLOW = 0.25;     // ...and 1×, 1.25×, 1.5×... with a gap of THUMB_STREAK_MS
-// The touch double-tap roll's own speed, before any streak: twice the mouse's,
-// as a thumb's drag is short. A streak's gain multiplies it.
-const THUMB_ROLL_SPEED = 2;
-const THUMB_DIR_PX = 8;                // spin travel (px) before its way is compared with the streak's
-const THUMB_SAME_WAY = 0.5;            // cos 60°: a spin within this of the streak's way keeps it
+// One-finger touch (thumb) orbit & double-tap roll:
+// 1. Generous starting travel scaled to the viewport's short side: on a phone
+//    a thumb has far less room than a desktop mouse and the cube spans fewer
+//    CSS pixels, so dragging one full short-side width slowly turns 360°
+//    (half-screen = 180°, quarter-screen = 90°; ~2.3× desktop on a 390 px
+//    phone, tapering to 1.4× on tablets).
+// 2. Smooth velocity-based acceleration (stateless pointer acceleration): slow
+//    drags stay at 1× base for fine alignment; brisk swipes ramp smoothly up
+//    to TOUCH_ACCEL_MAX× base on the very first swipe, and fall back to 1× as
+//    soon as the thumb slows or reverses so overshoots are easy to correct.
+// 3. Crisp damped flick momentum (background spin only): lifting while moving
+//    briskly lets the puzzle glide softly to rest; pausing before lift stops
+//    it dead, and touching down catches it immediately (flicking again in the
+//    same direction while still gliding carries part of the spin forward).
+// Zoom, two fingers, mouse, and trackpad are unchanged.
+const TOUCH_REF_PX = 900;              // short-side width where base scale = 1× (900 × 0.4° = 360°)
+const TOUCH_BASE_MIN = 1.4;            // floor on tablets / large touchscreens (0.56°/px)
+const TOUCH_BASE_MAX = 2.5;            // cap on compact phones (1.0°/px)
+const TOUCH_BASE_FALLBACK = 2;         // fallback when viewport size is unavailable
+const TOUCH_VEL_TAU_MS = 35;           // EMA time constant (ms) for instantaneous thumb velocity
+const TOUCH_ACCEL_START = 0.22;        // px/ms (220 px/s): below this, pure 1× base precision
+const TOUCH_ACCEL_FULL = 1.05;         // px/ms (1050 px/s): reaches full velocity acceleration
+const TOUCH_ACCEL_MAX = 1.85;          // peak velocity multiplier on top of base travel
+const TOUCH_FLICK_MIN = 0.32;          // px/ms (320 px/s): below this at lift, no momentum glide
+const TOUCH_FLICK_FULL = 0.95;         // px/ms (950 px/s): reaches full flick carry-through
+const TOUCH_FLICK_CARRY = 0.55;        // peak fraction of release angular speed carried into glide
+const TOUCH_FLICK_GRACE_MS = 28;       // normal touchmove→touchend frame gap kept at full speed
+const TOUCH_FLICK_IDLE_MS = 85;        // ms of pause before lift that fully cancels flick momentum
+const TOUCH_COAST_TAU_MS = 95;         // exponential decay time constant (ms) for flick glide
+const TOUCH_COAST_STOP = 0.04;         // desktop-eq px/ms (~0.27°/frame at 60 Hz) to settle to rest
+const TOUCH_COAST_MAX = 4.2;           // desktop-eq px/ms cap so chained flicks stay controlled
+const TOUCH_CATCH_MS = 260;            // ms window to chain a same-direction flick after catching a spin
+const TOUCH_CATCH_KEEP = 0.55;         // fraction of caught glide velocity carried into a chained flick
 // Continuous near-axis snap for simultaneous vertical zoom + horizontal
 // screen-roll (single-finger double-tap/click & drag, two-finger tap & slide,
 // double right-click & drag): moving within ±18° of X rolls only, within ±18°
@@ -150,6 +163,38 @@ const ROLLS: Record<string, Vec2> = {
   ArrowLeft: [1, -1], ArrowRight: [1, 1], ArrowUp: [0, -1], ArrowDown: [0, 1],
 };
 
+// Smoothed velocity state for a one-finger touch drag (background spin or
+// double-tap roll). Vector smoothing makes acceleration collapse back to 1×
+// automatically whenever the thumb slows down, pauses, or reverses mid-drag.
+interface ThumbVel {
+  base: number;
+  vx: number;
+  vy: number;
+  lastAt: number;
+  moveAt: number;
+  gain: number;
+}
+const smoothstep = (edge0: number, edge1: number, x: number): number => {
+  const t = Math.min(1, Math.max(0, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+};
+const newThumbVel = (base: number, now: number): ThumbVel => (
+  { base, vx: 0, vy: 0, lastAt: now, moveAt: 0, gain: 1 }
+);
+const sampleThumbVel = (vel: ThumbVel, dx: number, dy: number, now: number): number => {
+  const rawDt = Math.max(0, now - vel.lastAt);
+  vel.lastAt = now;
+  if (dx || dy) vel.moveAt = now;
+  const effDt = rawDt > 0 ? rawDt : 16;
+  const dt = Math.max(4, Math.min(80, effDt));
+  const decay = Math.exp(-Math.min(200, effDt) / TOUCH_VEL_TAU_MS);
+  vel.vx = vel.vx * decay + (dx / dt) * (1 - decay);
+  vel.vy = vel.vy * decay + (dy / dt) * (1 - decay);
+  const speed = Math.hypot(vel.vx, vel.vy);
+  vel.gain = 1 + (TOUCH_ACCEL_MAX - 1) * smoothstep(TOUCH_ACCEL_START, TOUCH_ACCEL_FULL, speed);
+  return vel.gain;
+};
+
 interface ZoomTrack {
   zooming: boolean;
   rolling: boolean;
@@ -157,16 +202,12 @@ interface ZoomTrack {
   vy: number;
   travel: number;
   lastAt: number;
-  // Roll speed (THUMB_ROLL_SPEED for a thumb), the multiplier a one-thumb
-  // streak gives it, the way the streak has been rolling (0: none), and the
-  // sideways pixels rolled so far, unscaled.
-  rollSpeed: number;
-  rollGain: number;
-  rollDir: number;
-  rolled: number;
+  // Present only for one-finger touch double-tap drag: scales horizontal roll
+  // for thumb reach and smooth velocity acceleration (mouse/trackpad is null).
+  rollVel: ThumbVel | null;
 }
-const newZoomTrack = (rollGain = 1, rollDir = 0, rollSpeed = 1): ZoomTrack => (
-  { zooming: false, rolling: false, vx: 0, vy: 0, travel: 0, lastAt: 0, rollSpeed, rollGain, rollDir, rolled: 0 }
+const newZoomTrack = (rollVel: ThumbVel | null = null): ZoomTrack => (
+  { zooming: false, rolling: false, vx: 0, vy: 0, travel: 0, lastAt: 0, rollVel }
 );
 const axisWeight = (minor: number, major: number): number => {
   if (major <= 1e-6) return 1;
@@ -184,14 +225,11 @@ const axisWeight = (minor: number, major: number): number => {
 // background, and has yet to say so when it ends (see `spun`).
 // `tap` marks a primary single-pointer press (touch or mouse/trackpad) that can
 // still qualify as press 1 of a double-tap/click-and-drag zoom when lifted cleanly.
-// `spin` marks a one-finger touch press on the background, with the gain its
-// spin streak and the gap since that streak's last swipe give it (see
-// THUMB_STREAK_MS), the way that streak went, how far it has moved, and
-// whether its own way has been compared with the streak's yet.
-type ThumbSpin = { gain: number; dir: Vec2 | null; moved: Vec2; checked: boolean };
-type Press = { start: Vec2; background?: boolean; tap?: { at: number; xy: Vec2; touch: boolean }; spin?: ThumbSpin } & (
+// `thumbVel` marks a one-finger touch press orbiting the background, providing
+// viewport-scaled base travel, real-time velocity acceleration, and flick glide.
+type Press = { start: Vec2; background?: boolean; tap?: { at: number; xy: Vec2; touch: boolean }; thumbVel?: ThumbVel } & (
   | { mode: 'orbit' | 'twist' | 'idle' | 'pinched' }
-  | { mode: 'zoom'; track: ZoomTrack; touch: boolean }
+  | { mode: 'zoom'; track: ZoomTrack }
   | { mode: 'pending'; piece: number; face: number; point: Vec3 }
   | { mode: 'brokenGrab'; piece: number; moved: boolean }
 );
@@ -397,65 +435,133 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     track.rolling = rollW > 0;
     syncZoomCursor(track);
     if (zoomW > 0 && dy) cube.zoomBy(Math.exp(dy * zoomW * ONE_FINGER_ZOOM_SPEED));
-    if (rollW > 0 && dx) {
-      // A streak's gain holds only if this roll sets off the way the streak went.
-      if (!track.rolled && track.rollDir && Math.sign(dx) !== track.rollDir) track.rollGain = 1;
-      track.rolled += dx * rollW;
-      cube.turnView(dx * rollW * track.rollSpeed * track.rollGain * TURNTABLE_SPEED);
+    if (track.rollVel) {
+      const accel = sampleThumbVel(track.rollVel, rollW > 0 ? dx * rollW : 0, 0, now);
+      if (rollW > 0 && dx) cube.turnView(dx * rollW * track.rollVel.base * accel * TURNTABLE_SPEED);
+    } else if (rollW > 0 && dx) {
+      cube.turnView(dx * rollW * TURNTABLE_SPEED);
     }
   };
 
-  // One-thumb roll and spin streaks: how many rolls in a row have gone the
-  // same way (for a spin, the gain its last swipe had), which way, and when
-  // the last one lifted.
-  const thumbGain = (count: number) => Math.min(THUMB_GAIN_MAX, 1 + THUMB_GAIN_STEP * count);
-  // What a spin adds to its streak's gain, more the shorter the gap since the last one lifted.
-  const spinStep = (gap: number) => {
-    const t = Math.min(1, Math.max(0, (gap - THUMB_SPIN_FAST_MS) / (THUMB_STREAK_MS - THUMB_SPIN_FAST_MS)));
-    return THUMB_SPIN_STEP_FAST + (THUMB_SPIN_STEP_SLOW - THUMB_SPIN_STEP_FAST) * t;
+  // Starting one-finger touch travel scale from the viewport's short side:
+  // ~2.3× desktop on a 390 px phone (half-screen = 180°), tapering to 1.4× on tablets.
+  const touchBaseScale = (): number => {
+    const box = svg.getBoundingClientRect();
+    const shortSide = Math.min(box.width, box.height);
+    if (shortSide <= 0) return TOUCH_BASE_FALLBACK;
+    return Math.min(TOUCH_BASE_MAX, Math.max(TOUCH_BASE_MIN, TOUCH_REF_PX / shortSide));
   };
-  let thumbStreak = { count: 0, dir: 0, endAt: 0 };
-  let spinStreak: { gain: number; dir: Vec2; endAt: number } = { gain: 0, dir: [0, 0], endAt: 0 };
-  const thumbTrack = (now: number): ZoomTrack => {
-    if (!thumbStreak.count || now - thumbStreak.endAt > THUMB_STREAK_MS) return newZoomTrack(1, 0, THUMB_ROLL_SPEED);
-    return newZoomTrack(thumbGain(thumbStreak.count), thumbStreak.dir, THUMB_ROLL_SPEED);
+
+  const thumbOrbitStep = (vel: ThumbVel, dx: number, dy: number) => {
+    const accel = sampleThumbVel(vel, dx, dy, performance.now());
+    const scale = vel.base * accel;
+    orbit(dx * scale, dy * scale);
   };
-  const thumbSpin = (now: number): ThumbSpin => {
-    const gap = now - spinStreak.endAt;
-    const live = spinStreak.gain > 0 && gap <= THUMB_STREAK_MS;
-    const gain = live ? Math.min(THUMB_GAIN_MAX, spinStreak.gain + spinStep(gap)) : 1;
-    return { gain, dir: live ? spinStreak.dir : null, moved: [0, 0], checked: !live };
-  };
-  const endThumbSpin = (spin: ThumbSpin, movement: Vec2, now: number) => {
-    const dist = Math.hypot(movement[0], movement[1]);
-    if (dist < THUMB_STREAK_MIN_PX) {
-      spinStreak = { gain: 0, dir: [0, 0], endAt: 0 };
-      return;
+
+  // Damped flick momentum after a brisk one-finger touch background swipe.
+  let coastRaf = 0;
+  let coastVel: Vec2 | null = null;       // current glide velocity (desktop-eq px/ms)
+  let coastLastAt = 0;
+  let coastLastView: Mat3 | null = null;
+  let coastNeedsResetUp = false;
+  let caughtCoast: { vx: number; vy: number; at: number } | null = null;
+
+  const stopCoast = (keepCatch = false) => {
+    if (coastRaf) {
+      cancelAnimationFrame(coastRaf);
+      coastRaf = 0;
     }
-    spinStreak = { gain: spin.gain, dir: [movement[0] / dist, movement[1] / dist], endAt: now };
-  };
-  // A thumb spin's step, scaled by its streak's gain once it has shown it goes the streak's way.
-  const thumbSpinStep = (spin: ThumbSpin, dx: number, dy: number) => {
-    spin.moved = [spin.moved[0] + dx, spin.moved[1] + dy];
-    if (!spin.checked) {
-      const m = Math.hypot(spin.moved[0], spin.moved[1]);
-      if (m < THUMB_DIR_PX) {
-        orbit(dx, dy);
-        return;
+    if (coastVel) {
+      caughtCoast = keepCatch ? { vx: coastVel[0], vy: coastVel[1], at: performance.now() } : null;
+      coastVel = null;
+      coastLastView = null;
+      if (coastNeedsResetUp) {
+        coastNeedsResetUp = false;
+        if (settings.orbitMode === 'reset') cube.resetSpinUp();
       }
-      spin.checked = true;
-      if (spin.dir && (spin.moved[0] * spin.dir[0] + spin.moved[1] * spin.dir[1]) / m < THUMB_SAME_WAY) spin.gain = 1;
+    } else if (!keepCatch) {
+      caughtCoast = null;
     }
-    orbit(dx * spin.gain, dy * spin.gain);
   };
-  const endThumbRoll = (track: ZoomTrack, now: number) => {
-    if (Math.abs(track.rolled) < THUMB_STREAK_MIN_PX) {
-      thumbStreak = { count: 0, dir: 0, endAt: 0 };
+
+  const tickCoast = () => {
+    coastRaf = 0;
+    if (!coastVel) return;
+    if (
+      cube.view !== coastLastView
+      || cube.celebrating
+      || cube.resetting
+      || cube.opening
+      || (cube.busy && !cube.broken)
+      || document.documentElement.dataset.shaderFocused === 'true'
+    ) {
+      // Another animation or interaction took over the view: drop glide cleanly
+      // without clobbering its spinUp axis.
+      coastVel = null;
+      coastLastView = null;
+      coastNeedsResetUp = false;
+      caughtCoast = null;
       return;
     }
-    const dir = Math.sign(track.rolled);
-    const kept = track.rollGain > 1 && dir === track.rollDir;
-    thumbStreak = { count: kept ? thumbStreak.count + 1 : 1, dir, endAt: now };
+    const now = performance.now();
+    const dt = Math.min(48, Math.max(0, now - coastLastAt));
+    coastLastAt = now;
+    if (dt > 0) {
+      // Exact integral of v0 * exp(-t / tau) over [0, dt] keeps total glide
+      // distance identical across 60 Hz, 90 Hz, and 120 Hz screens.
+      const decay = Math.exp(-dt / TOUCH_COAST_TAU_MS);
+      const stepMs = TOUCH_COAST_TAU_MS * (1 - decay);
+      orbit(coastVel[0] * stepMs, coastVel[1] * stepMs);
+      coastLastView = cube.view;
+      coastVel = [coastVel[0] * decay, coastVel[1] * decay];
+    }
+    if (Math.hypot(coastVel[0], coastVel[1]) < TOUCH_COAST_STOP) {
+      stopCoast(false);
+      return;
+    }
+    coastRaf = requestAnimationFrame(tickCoast);
+  };
+
+  const launchCoast = (vel: ThumbVel, dist: number, now: number): boolean => {
+    const caught = caughtCoast;
+    caughtCoast = null;
+    if (dist < DRAG_THRESHOLD || !vel.moveAt) return false;
+    const idle = Math.max(0, now - vel.moveAt);
+    if (idle >= TOUCH_FLICK_IDLE_MS) return false;
+    // Normal 60/120 Hz touchmove→touchend latency (<= 28 ms) keeps full release
+    // speed; holding the thumb still before lifting smoothly cancels the flick.
+    const idleFactor = 1 - smoothstep(TOUCH_FLICK_GRACE_MS, TOUCH_FLICK_IDLE_MS, idle);
+    const fvx = vel.vx * idleFactor;
+    const fvy = vel.vy * idleFactor;
+    const fingerSpeed = Math.hypot(fvx, fvy);
+    const carry = TOUCH_FLICK_CARRY * smoothstep(TOUCH_FLICK_MIN, TOUCH_FLICK_FULL, fingerSpeed);
+    if (carry <= 1e-4) return false;
+    const scale = vel.base * vel.gain * carry;
+    let cvx = fvx * scale;
+    let cvy = fvy * scale;
+    // Flicking again in the same direction (within 60°) while the cube was
+    // visibly still gliding carries part of that spin forward.
+    if (caught && now - caught.at <= TOUCH_CATCH_MS) {
+      const cMag = Math.hypot(caught.vx, caught.vy);
+      const nMag = Math.hypot(cvx, cvy);
+      if (cMag > 0 && nMag > 0 && (caught.vx * cvx + caught.vy * cvy) / (cMag * nMag) >= 0.5) {
+        cvx += caught.vx * TOUCH_CATCH_KEEP;
+        cvy += caught.vy * TOUCH_CATCH_KEEP;
+      }
+    }
+    const speed = Math.hypot(cvx, cvy);
+    if (speed < TOUCH_COAST_STOP) return false;
+    if (speed > TOUCH_COAST_MAX) {
+      const k = TOUCH_COAST_MAX / speed;
+      cvx *= k;
+      cvy *= k;
+    }
+    coastVel = [cvx, cvy];
+    coastLastAt = now;
+    coastLastView = cube.view;
+    coastNeedsResetUp = settings.orbitMode === 'reset';
+    coastRaf = requestAnimationFrame(tickCoast);
+    return true;
   };
 
   // Trackpad two-finger tap & slide zoom/roll (when OS Smart Zoom is off, a
@@ -503,9 +609,18 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     event.preventDefault();
   });
 
+  // Any press anywhere stops a touch flick glide immediately (preserving the
+  // caught spin briefly only if it is a touch landing back on the puzzle).
+  window.addEventListener('pointerdown', (event) => {
+    if (!coastVel) return;
+    const onSvg = event.target instanceof Node && svg.contains(event.target);
+    stopCoast(onSvg && event.pointerType === 'touch');
+  }, { capture: true });
+
   svg.addEventListener('pointerdown', (event) => {
     if (event.button !== SECONDARY_BUTTON || event.pointerType === 'touch' || event.shiftKey) return;
     event.preventDefault();
+    stopCoast(false);
     lastTap = null;
     endWheelZoom();
     if (spinning) {
@@ -574,13 +689,15 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         if (event.type === 'pointerdown') event.preventDefault();
         lastRightTap = null;
         endWheelZoom();
-        if (cube.skipOpening()) { lastTap = null; return; }   // a press during the opening only ends it
-        if (cube.celebrating || cube.resetting) { lastTap = null; return; }   // a celebration or reset plays uninterrupted
-        const at = local(xy);
+        const now = performance.now();
         const touch = isTouch(event);
         const multiTouch = typeof TouchEvent !== 'undefined' && event instanceof TouchEvent && event.touches.length > 1;
         const wheelButton = 'button' in event && event.button === WHEEL_BUTTON;
-        const now = performance.now();
+        const caughtSpin = !!coastVel || !!(caughtCoast && now - caughtCoast.at <= 32);
+        stopCoast(touch && !multiTouch && !wheelButton);
+        if (cube.skipOpening()) { lastTap = null; caughtCoast = null; return; }   // a press during the opening only ends it
+        if (cube.celebrating || cube.resetting) { lastTap = null; caughtCoast = null; return; }   // a celebration or reset plays uninterrupted
+        const at = local(xy);
         const maxDist = touch ? DOUBLE_TAP_DIST : DOUBLE_CLICK_DIST;
         if (!multiTouch && !wheelButton && lastTap && lastTap.touch === touch
           && now - lastTap.at <= DOUBLE_TAP_MS
@@ -589,32 +706,37 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
           // vertically to zoom, horizontally to roll flat on the screen.
           if (event.cancelable) event.preventDefault();
           lastTap = null;
-          const track = touch ? thumbTrack(now) : newZoomTrack();
-          press = { start: at, mode: 'zoom', track, touch };
+          caughtCoast = null;
+          const track = newZoomTrack(touch ? newThumbVel(touchBaseScale(), now) : null);
+          press = { start: at, mode: 'zoom', track };
           syncZoomCursor(track);
           return;
         }
         if (multiTouch || wheelButton) lastTap = null;
-        const tap = !multiTouch && !wheelButton ? { at: now, xy: [xy[0], xy[1]] as Vec2, touch } : undefined;
+        // A tap that catches a gliding spin is a brake, not tap 1 of a double-tap
+        // zoom/roll, so swiping again right after braking still orbits cleanly.
+        const tap = !multiTouch && !wheelButton && !caughtSpin ? { at: now, xy: [xy[0], xy[1]] as Vec2, touch } : undefined;
         // Pressed with the wheel, a piece spins the puzzle as the background does.
         const target = event.target instanceof Element && !wheelButton ? event.target.closest<SVGElement>('[data-p]') : null;
         if (target && cube.broken && !cube.repairing) {
           const piece = Number(target.dataset.p);
           if (cube.beginBrokenGrab(piece, at)) {
+            caughtCoast = null;
             press = { start: at, mode: 'brokenGrab', piece, moved: false, tap };
             svg.classList.add('grabbing');
             return;
           }
         }
-        press = { start: at, mode: 'orbit', background: true, tap };
-        if (touch && !multiTouch && !wheelButton) press.spin = thumbSpin(now);
+        const thumbVel = touch && !multiTouch && !wheelButton ? newThumbVel(touchBaseScale(), now) : undefined;
+        press = { start: at, mode: 'orbit', background: true, tap, thumbVel };
         latchTurntable();
         spun('spinstart');
         if (target && !cube.busy) {
+          caughtCoast = null;
           const piece = Number(target.dataset.p);
           const face = Number(target.dataset.f);
           const point = cube.renderer.hitPoint(piece, face, at[0], at[1]);
-          press = { ...press, mode: 'pending', piece, face, point };
+          press = { ...press, mode: 'pending', piece, face, point, thumbVel: undefined };
         }
         svg.classList.add('grabbing');
         return;
@@ -624,13 +746,14 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         const dist = Math.hypot(...movement);
         if (press.mode === 'twist') cube.endDrag();
         else if (press.mode === 'brokenGrab') cube.endBrokenGrab();
+        const now = performance.now();
+        const coasted = !canceled && press.mode === 'orbit' && !!press.thumbVel
+          && launchCoast(press.thumbVel, dist, now);
+        if (!coasted) caughtCoast = null;
         if (press.background && press.mode === 'orbit') {
-          if (settings.orbitMode === 'reset') cube.resetSpinUp();
+          if (!coasted && settings.orbitMode === 'reset') cube.resetSpinUp();
           spun('spinend', dist > DRAG_THRESHOLD);
         }
-        const now = performance.now();
-        if (press.mode === 'zoom' && press.touch) endThumbRoll(press.track, now);
-        if (press.mode === 'orbit' && press.spin) endThumbSpin(press.spin, [movement[0], movement[1]], now);
         const slop = press.tap?.touch ? TAP_SLOP : CLICK_SLOP;
         if (press.tap && !canceled && press.mode !== 'twist' && press.mode !== 'pinched' && press.mode !== 'zoom'
           && !(press.mode === 'brokenGrab' && press.moved)
@@ -661,7 +784,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         if (cube.broken) press = { start: press.start, mode: 'idle' };
         else cube.moveDrag(movement);
       } else if (press.mode === 'orbit') {
-        if (press.spin) thumbSpinStep(press.spin, delta[0], delta[1]);
+        if (press.thumbVel) thumbOrbitStep(press.thumbVel, delta[0], delta[1]);
         else orbit(delta[0], delta[1]);
       }
     },
@@ -674,6 +797,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       const fingers = type.startsWith('touch') || type.startsWith('pointer');
       let was = memo as Pinch | undefined;
       if (first) {
+        stopCoast(false);
         lastTap = null;
         lastRightTap = null;
         endWheelZoom();
@@ -703,7 +827,12 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       // where it is now, and the drag ends when that one lifts too.
       if (last && type !== 'wheel') {
         if (press?.mode === 'pinched') {
-          press = { start: press.start, mode: 'orbit', background: true };
+          press = {
+            start: press.start,
+            mode: 'orbit',
+            background: true,
+            thumbVel: fingers ? newThumbVel(touchBaseScale(), performance.now()) : undefined,
+          };
           latchTurntable();
         } else {
           if (settings.orbitMode === 'reset') cube.resetSpinUp();
@@ -741,6 +870,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         return;
       }
       event.preventDefault();
+      stopCoast(false);
       lastTap = null;
       if (cube.skipOpening()) { lastRightTap = null; endWheelZoom(); return; }
       const inverted = (event as WheelEvent & { webkitDirectionInvertedFromDevice?: boolean }).webkitDirectionInvertedFromDevice ?? true;
@@ -815,9 +945,8 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     if (press) release();
     if (spinning && settings.orbitMode === 'reset') cube.resetSpinUp();
     clearTwoFingerZoomState();
+    stopCoast(false);
     lastTap = null;
-    thumbStreak = { count: 0, dir: 0, endAt: 0 };
-    spinStreak = { gain: 0, dir: [0, 0], endAt: 0 };
     spinning = false;
     gliding = false;
     trail = [];
@@ -840,6 +969,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     const { key } = event;
     if ((event.metaKey || event.ctrlKey) && key.toLowerCase() === 'z') {
       event.preventDefault();
+      stopCoast(false);
       if (!cube.broken && (cube.busy || !cube.puzzle.isSolved())) cube.undo();
       return;
     }
@@ -853,15 +983,19 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     if (cube.celebrating || cube.resetting) return;
     if (key in ROLLS) {
       event.preventDefault();
+      stopCoast(false);
       cube.roll(...ROLLS[key]);
       return;
     }
     if (cube.broken) return;
     if (/^[rludfbmes]$/i.test(key)) {
+      stopCoast(false);
       cube.twist(key.toUpperCase() + (event.shiftKey ? "'" : ''));
     } else if (/^[xyz]$/i.test(key)) {
+      stopCoast(false);
       cube.twist(key.toLowerCase() + (event.shiftKey ? "'" : ''));
     } else if (key.toLowerCase() === 'g') {
+      stopCoast(false);
       cube.shift();
     }
   });
