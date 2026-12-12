@@ -5,6 +5,7 @@ import type { VoidComponent } from 'solid-js';
 import { AboutDialog } from './components/AboutDialog';
 import { BottomNav } from './components/BottomNav';
 import { PopoverHost } from './components/editors/PopoverHost';
+import { ShaderFocusPill } from './components/ShaderFocusPill';
 import { SharedHtmlPrompt } from './components/SharedHtmlPrompt';
 import { Toast } from './components/Toast';
 import { TopTools } from './components/TopTools';
@@ -111,6 +112,7 @@ export const App: VoidComponent = () => {
       <TopTools onOpenAbout={() => setAboutOpen(true)} />
       <BottomNav />
       <SharedHtmlPrompt />
+      <ShaderFocusPill />
       <Toast />
       <AboutDialog open={aboutOpen()} onClose={() => setAboutOpen(false)} />
       <PopoverHost />

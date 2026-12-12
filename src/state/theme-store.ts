@@ -11,6 +11,7 @@ import { isHtmlMarkup, loadCssToSvg, onCssToSvgLoaded } from '../textures/css-sv
 import { setFavicon } from '../textures/favicon';
 import { inspectHtmlStickerScripts, stripHtmlStickerMeta } from '../textures/html-sticker-compat';
 import type { HtmlStickerScriptSummary } from '../textures/html-sticker-compat';
+import { isShaderMarkup } from '../textures/shader-sticker';
 import {
   BUILTIN_CUSTOM_BASES,
   DEFAULT_CUSTOM_THEME,
@@ -757,15 +758,20 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
   const copyShareLink = (): void => {
     const spec = themeNow === 'custom' ? customNow : BUILTIN_CUSTOM_BASES[themeNow];
     const isHtml = Boolean(!spec.metallic && spec.stickerCss && isHtmlMarkup(spec.stickerCss));
+    const isShader = Boolean(!spec.metallic && spec.stickerCss && isShaderMarkup(spec.stickerCss));
     void buildThemeShareUrl(spec, cube.size).then(({ url, code }) =>
       copyText(url).then((copied) => {
         const label = isHtml
           ? 'HTML sticker'
-          : (spec.stickerCss || spec.plasticCss ? 'pattern' : shortCode(code));
+          : isShader
+            ? 'Shader sticker'
+            : (spec.stickerCss || spec.plasticCss ? 'pattern' : shortCode(code));
         const sizePrefix = cube.size !== '3x3' ? `${cube.size.replaceAll('x', '×')} ` : '';
         const copiedMsg = isHtml
           ? `${sizePrefix}HTML sticker link copied`
-          : `${sizePrefix ? `${sizePrefix}color` : 'Color'} link copied (${label})`;
+          : isShader
+            ? `${sizePrefix}Shader sticker link copied`
+            : `${sizePrefix ? `${sizePrefix}color` : 'Color'} link copied (${label})`;
         say(copied ? copiedMsg : `Color code: ${shortCode(code)}`);
         if (copied) {
           setShareCopied(true);
@@ -780,6 +786,7 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
     const sCss = decoded.stickerCss?.trim() ?? '';
     const pCss = decoded.plasticCss?.trim() ?? '';
     const isHtml = Boolean(!decoded.metallic && sCss && isHtmlMarkup(sCss));
+    const isShader = Boolean(!decoded.metallic && sCss && isShaderMarkup(sCss));
     let persist = true;
 
     if (isHtml) {
@@ -812,7 +819,7 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
 
     const needed: Promise<unknown>[] = [];
     if (!decoded.metallic) {
-      if (sCss && !isHtml) {
+      if (sCss && !isHtml && !isShader) {
         if (decoded.stickerInset) {
           needed.push(
             loadStickerInset().then((mod) => (
@@ -871,8 +878,9 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
         const sCss = customNow.stickerCss?.trim() ?? '';
         const pCss = customNow.plasticCss?.trim() ?? '';
         const sIsHtml = Boolean(sCss && isHtmlMarkup(sCss));
+        const sIsShader = Boolean(sCss && isShaderMarkup(sCss));
         const needed: Promise<unknown>[] = [];
-        if (sCss && !sIsHtml) {
+        if (sCss && !sIsHtml && !sIsShader) {
           if (customNow.stickerInset) {
             needed.push(
               loadStickerInset().then((mod) => (

@@ -27,6 +27,13 @@ import {
 } from '../textures/html-sticker-compat';
 import type { HtmlStickerFit, HtmlStickerScheme, HtmlStickerSettings } from '../textures/html-sticker-compat';
 import { ariaBool } from '../ui/styles';
+import {
+  createHtmlCubeStateBinder,
+  createMockStickerCubeController,
+  detectContinuousCubeCssVars,
+} from '../textures/sticker-cube-api';
+import type { HtmlCubeStateBinder } from '../textures/sticker-cube-api';
+import { CubeStateSimulator } from './CubeStateSimulator';
 import { attachStickerPreviewCanvas } from './sticker-preview-canvas';
 
 const STORAGE_KEY = 'ghost-cube-dev-html-lab-v2';
@@ -300,6 +307,126 @@ button {
     js: `document.getElementById('themeBtn')?.addEventListener('click', () => {
   document.body.classList.toggle('warm');
 });`,
+  },
+  {
+    id: 'cube-telemetry',
+    name: 'Cube HUD (API)',
+    settings: { viewport: 240, scheme: 'dark' },
+    html: `<div class="hud">
+  <div class="top">
+    <span id="stateBadge" class="badge">SOLVED</span>
+    <span id="moves" class="mono">0 moves</span>
+  </div>
+  <div class="level">
+    <div class="bubble"></div>
+    <span class="cross"></span>
+  </div>
+  <div class="meters">
+    <div class="row"><span>Progress</span><span id="progPct" class="mono">100%</span></div>
+    <div class="track"><div class="fill prog"></div></div>
+    <div class="row"><span>Strain</span><span id="strainPct" class="mono">0%</span></div>
+    <div class="track"><div class="fill strain"></div></div>
+  </div>
+  <div id="eventLine" class="evt">Ready · Tilt or twist cube</div>
+</div>`,
+    css: `.hud {
+  width: 240px;
+  height: 240px;
+  padding: 14px;
+  background: radial-gradient(circle at 20% 0%, #1c2438, #0e121c 72%);
+  color: #e2ecff;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  transition: background 180ms ease;
+}
+:host([data-cube-broken]) .hud,
+html[data-cube-broken] .hud {
+  background: radial-gradient(circle at 50% 20%, #4b1220, #16090e 75%);
+}
+:host([data-cube-repairing]) .hud,
+html[data-cube-repairing] .hud {
+  background: radial-gradient(circle at 50% 20%, #0d3a4b, #08141c 75%);
+}
+.top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.badge {
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  background: rgba(16, 185, 129, 0.22);
+  color: #34d399;
+}
+html[data-cube-broken] .badge { background: rgba(244, 63, 94, 0.25); color: #fb7185; }
+html[data-cube-repairing] .badge { background: rgba(56, 189, 248, 0.25); color: #38bdf8; }
+html[data-cube-straining] .badge { background: rgba(251, 146, 60, 0.28); color: #fb923c; }
+.mono { font-family: ui-monospace, monospace; font-size: 11px; color: #94a3b8; }
+.level {
+  position: relative;
+  height: 62px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+}
+.cross {
+  position: absolute;
+  inset: 50% auto auto 50%;
+  width: 10px;
+  height: 10px;
+  transform: translate(-50%, -50%);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 999px;
+}
+.bubble {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: radial-gradient(circle at 35% 35%, #bae6fd, #0284c7);
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.6);
+  transform: translate(
+    calc(-50% + var(--cube-grav-x, 0) * 68px),
+    calc(-50% + var(--cube-grav-z, 0) * 20px)
+  );
+}
+.meters { display: grid; gap: 4px; font-size: 11px; }
+.row { display: flex; justify-content: space-between; }
+.track { height: 6px; border-radius: 999px; background: rgba(255,255,255,0.1); overflow: hidden; }
+.fill { height: 100%; border-radius: inherit; transition: width 80ms linear; }
+.fill.prog { width: calc(var(--cube-progress, 1) * 100%); background: #34d399; }
+.fill.strain { width: calc(var(--cube-strain, 0) * 100%); background: #fb923c; }
+.evt { font-size: 11px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }`,
+    js: `const badge = document.getElementById('stateBadge');
+const moves = document.getElementById('moves');
+const prog = document.getElementById('progPct');
+const strain = document.getElementById('strainPct');
+const evt = document.getElementById('eventLine');
+
+const sync = (label) => {
+  badge.textContent = ghostCube.repairing ? 'REPAIRING'
+    : ghostCube.broken ? 'BROKEN'
+    : ghostCube.straining ? 'STRAINING'
+    : ghostCube.solved ? 'SOLVED'
+    : ghostCube.aligned ? 'ALIGNED' : 'GHOSTED';
+  moves.textContent = ghostCube.moveCount + (ghostCube.moveCount === 1 ? ' move' : ' moves');
+  prog.textContent = Math.round(ghostCube.solvedRatio * 100) + '%';
+  strain.textContent = Math.round(ghostCube.strain * 100) + '%';
+  if (label) evt.textContent = label + ' · speed ' + ghostCube.speed.toFixed(1);
+};
+
+sync();
+for (const name of ['change', 'turn', 'solved', 'broken', 'repairing', 'repaired', 'strain', 'blocked']) {
+  ghostCube.on(name, () => sync('event: ' + name));
+}`,
   },
   {
     id: 'counter',
@@ -1252,6 +1379,9 @@ export const HtmlStickerLab: VoidComponent = () => {
     const next = scheme() === 'dark' ? 'light' : 'dark';
     document.documentElement.dataset.scheme = next;
     try { localStorage.setItem('ghost-cube-scheme', next); } catch { /* ignore */ }
+    mockCube.state.scheme = next;
+    previewCubeBinder?.sync(mockCube.state);
+    mockCube.emit('scheme', { scheme: next });
     setScheme(next);
   };
 
@@ -1319,7 +1449,11 @@ export const HtmlStickerLab: VoidComponent = () => {
   let previewMo: MutationObserver | null = null;
   let disposePreviewProperties: (() => void) | null = null;
   let disposePreviewScripts: (() => void) | null = null;
+  let disposePreviewCubeApi: (() => void) | null = null;
+  let previewCubeBinder: HtmlCubeStateBinder | null = null;
   let previewCanvas: ReturnType<typeof attachStickerPreviewCanvas> = null;
+  const [usesContinuousCss, setUsesContinuousCss] = createSignal(false);
+  const mockCube = createMockStickerCubeController({ scheme: readScheme() });
 
   const checkCanvasPreviewDepth = (): void => {
     const root = previewShadow?.getElementById('html-sticker-root');
@@ -1357,6 +1491,9 @@ export const HtmlStickerLab: VoidComponent = () => {
     previewMo = null;
     disposePreviewScripts?.();
     disposePreviewScripts = null;
+    disposePreviewCubeApi?.();
+    disposePreviewCubeApi = null;
+    previewCubeBinder = null;
     disposePreviewProperties?.();
     disposePreviewProperties = null;
   };
@@ -1396,6 +1533,15 @@ export const HtmlStickerLab: VoidComponent = () => {
     disposePreviewProperties = mounted.disposeProperties;
     if (previewCanvas) checkCanvasPreviewDepth();
 
+    const usedCont = detectContinuousCubeCssVars(previewMarkup);
+    setUsesContinuousCss(usedCont.size > 0);
+    previewCubeBinder = createHtmlCubeStateBinder(
+      [previewHostEl, mounted.htmlEl, mounted.rootEl],
+      mounted.htmlEl,
+      usedCont,
+    );
+    previewCubeBinder.sync(mockCube.state);
+
     previewMo = new MutationObserver(() => bumpPaint());
     previewMo.observe(shadow, { subtree: true, childList: true, attributes: true, characterData: true });
 
@@ -1404,9 +1550,12 @@ export const HtmlStickerLab: VoidComponent = () => {
     const inlineScripts = trimmedJs ? [trimmedJs] : [];
     if (extScripts.length === 0 && inlineScripts.length === 0) return;
 
+    const scopedCube = mockCube.createScopedApi();
+    disposePreviewCubeApi = scopedCube.dispose;
     disposePreviewScripts = runHtmlStickerScripts(shadow, mounted, inlineScripts, {
       externalScripts: extScripts,
       onRequestPaint: bumpPaint,
+      cubeApi: scopedCube.api,
       onError: (err) => {
         setRuntimeError(err instanceof Error ? err.message : String(err));
       },
@@ -1560,6 +1709,9 @@ export const HtmlStickerLab: VoidComponent = () => {
           </a>
           <a href="./dev-gradients.html" class="text-muted no-underline font-[550] hover:text-ink">
             Gradient Lab
+          </a>
+          <a href="./dev-shader-stickers.html" class="text-muted no-underline font-[550] hover:text-ink">
+            Shader Lab
           </a>
           <button type="button" class={ACTION_BTN_CLS} onClick={toggleScheme}>
             {scheme() === 'dark' ? 'Light mode' : 'Dark mode'}
@@ -2491,6 +2643,20 @@ export const HtmlStickerLab: VoidComponent = () => {
               Use <code>&lt;button&gt;</code>, <code>&lt;input&gt;</code>, <code>role=&quot;button&quot;</code>, or{' '}
               <code>pointer-events: auto</code> on clickable elements so blank areas still drag-rotate the cube.
             </p>
+
+            <div class="mt-[10px]">
+              <CubeStateSimulator
+                mode="html"
+                controller={mockCube}
+                statusNote={usesContinuousCss() ? 'continuous --cube-* opt-in' : 'discrete attrs only (0 idle cost)'}
+                onChange={() => {
+                  if (previewCubeBinder?.sync(mockCube.state)) {
+                    if (previewCanvas) previewCanvas.requestPaint();
+                    else countPaint();
+                  }
+                }}
+              />
+            </div>
           </section>
 
           {/* Combined Output HTML panel */}

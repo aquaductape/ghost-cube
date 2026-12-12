@@ -735,6 +735,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     const pathTarget = typeof event.composedPath === 'function' ? event.composedPath()[0] : event.target;
     const activeTarget = pathTarget instanceof Element ? pathTarget : (event.target instanceof Element ? event.target : null);
     if (activeTarget && (activeTarget.closest('input, textarea, select, dialog, .color-popover, [contenteditable]') || activeTarget.id === 'cube-html-sticker')) return;
+    if (document.documentElement.dataset.shaderFocused === 'true') return;
     const { key } = event;
     if ((event.metaKey || event.ctrlKey) && key.toLowerCase() === 'z') {
       event.preventDefault();

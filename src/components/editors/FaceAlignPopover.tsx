@@ -9,6 +9,13 @@ import { hexAlpha, stripHexAlpha } from '../../textures/color';
 import { getCssToSvg, isHtmlMarkup, loadCssToSvg } from '../../textures/css-svg-loader';
 import type { ImageSize } from '../../textures/css-svg-loader';
 import { parseHtmlStickerSettings } from '../../textures/html-sticker-compat';
+import {
+  SHADER_FACE_ATLAS_PAD,
+  computeShaderBlitRect,
+  isShaderMarkup,
+  parseShaderStickerSettings,
+} from '../../textures/shader-sticker';
+import { WHOLE_CUBE_WRAP_TILE } from '../../textures/sticker-overlay-blit';
 import { dot } from '../../math';
 import type { Vec2, Vec3 } from '../../math';
 import type { Puzzle } from '../../puzzles/puzzle';
@@ -366,8 +373,12 @@ export const FaceAlignPopover: VoidComponent<FaceAlignPopoverProps> = (props) =>
       const stickerCss = !custom.metallic ? (custom.stickerCss?.trim() || null) : null;
       const plasticCss = !custom.metallic ? (custom.plasticCss?.trim() || null) : null;
       const stickerIsHtml = Boolean(stickerCss && isHtmlMarkup(stickerCss));
-      const useHtmlCanvas = stickersMode && stickerIsHtml;
-      const htmlFit = stickerIsHtml && stickerCss ? parseHtmlStickerSettings(stickerCss).fit : 'sticker';
+      const stickerIsShader = Boolean(stickerCss && isShaderMarkup(stickerCss));
+      const useLiveCanvas = stickersMode && (stickerIsHtml || stickerIsShader);
+      const shaderSettings = stickerIsShader && stickerCss ? parseShaderStickerSettings(stickerCss) : null;
+      const liveFit = stickerIsShader && shaderSettings
+        ? shaderSettings.fit
+        : (stickerIsHtml && stickerCss ? parseHtmlStickerSettings(stickerCss).fit : 'sticker');
       const pAlign = Boolean(custom.plasticAlign);
       const pRot = normalizeFaceRot(custom.plasticFaceRot) ?? ([0, 0, 0, 0, 0, 0] as const);
       const sAlign = Boolean(custom.stickerAlign);
@@ -386,12 +397,12 @@ export const FaceAlignPopover: VoidComponent<FaceAlignPopoverProps> = (props) =>
       const svg = svgEl('svg', {
         class: 'block w-full h-auto overflow-visible',
         viewBox: `0 0 ${VB_W} ${VB_H}`,
-        ...(useHtmlCanvas ? { 'aria-hidden': 'true' } : { role: 'group', 'aria-label': 'Unfolded Ghost Cube faces' }),
+        ...(useLiveCanvas ? { 'aria-hidden': 'true' } : { role: 'group', 'aria-label': 'Unfolded Ghost Cube faces' }),
       });
       const defs = svgEl('defs');
       svg.append(defs);
 
-      const topSvg = useHtmlCanvas
+      const topSvg = useLiveCanvas
         ? svgEl('svg', {
           class: 'absolute inset-0 block w-full h-full overflow-visible',
           viewBox: `0 0 ${VB_W} ${VB_H}`,
@@ -401,7 +412,9 @@ export const FaceAlignPopover: VoidComponent<FaceAlignPopoverProps> = (props) =>
         : null;
 
       const plasticArt = plasticCss ? mountCssArt(defs, plasticCss, `fa-pl-${seq}`, plArtId, imageSizes) : null;
-      const stickerArt = stickerCss && !stickerIsHtml ? mountCssArt(defs, stickerCss, `fa-st-${seq}`, stArtId, imageSizes) : null;
+      const stickerArt = stickerCss && !stickerIsHtml && !stickerIsShader
+        ? mountCssArt(defs, stickerCss, `fa-st-${seq}`, stArtId, imageSizes)
+        : null;
 
       for (let i = 0; i < KOCIEMBA_FACES.length; i++) {
         const spec = KOCIEMBA_FACES[i];
@@ -439,7 +452,7 @@ export const FaceAlignPopover: VoidComponent<FaceAlignPopoverProps> = (props) =>
           bodyLayer.append(plWrap);
         }
 
-        if (useHtmlCanvas) {
+        if (useLiveCanvas) {
           svg.append(bodyLayer);
         } else {
           faceGroup.append(bodyLayer);
@@ -513,23 +526,26 @@ export const FaceAlignPopover: VoidComponent<FaceAlignPopoverProps> = (props) =>
         else svg.append(faceGroup);
       }
 
-      if (useHtmlCanvas && topSvg) {
+      if (useLiveCanvas && topSvg) {
         const wrap = document.createElement('div');
         wrap.className = 'relative';
-        const htmlCanvas = document.createElement('canvas');
-        htmlCanvas.className = 'absolute inset-0 block w-full h-full pointer-events-none';
+        const liveCanvas = document.createElement('canvas');
+        liveCanvas.className = 'absolute inset-0 block w-full h-full pointer-events-none';
         const dpr = Math.min(3, Math.max(2, window.devicePixelRatio || 2));
         const cw = Math.round(VB_W * dpr);
         const ch = Math.round(VB_H * dpr);
-        htmlCanvas.width = cw;
-        htmlCanvas.height = ch;
+        liveCanvas.width = cw;
+        liveCanvas.height = ch;
 
-        const paintHtmlNet = (): void => {
-          const c2d = htmlCanvas.getContext('2d');
+        const paintLiveNet = (): void => {
+          const c2d = liveCanvas.getContext('2d');
           if (!c2d) return;
           c2d.setTransform(1, 0, 0, 1, 0, 0);
           c2d.clearRect(0, 0, cw, ch);
-          const snap = engine.htmlInCanvas.getHtmlStickerSnapshot();
+          const shaderSnap = stickerIsShader ? engine.shaderHost.getSnapshotInfo() : null;
+          const snap = stickerIsShader
+            ? (shaderSnap?.canvas ?? null)
+            : engine.htmlInCanvas.getHtmlStickerSnapshot();
           const sxC = cw / VB_W;
           const syC = ch / VB_H;
           for (let i = 0; i < KOCIEMBA_FACES.length; i++) {
@@ -548,12 +564,59 @@ export const FaceAlignPopover: VoidComponent<FaceAlignPopoverProps> = (props) =>
             }
             c2d.clip();
             if (snap && snap.width > 0 && snap.height > 0) {
-              const fitBounds = htmlFit === 'sticker' ? geom.stickerFit : geom.bodyFit;
-              const [a, b, c, d, e, f] = faceTexMatrixCoeffs(
-                spec, sAlign, sRot[geom.shell], snap.width, snap.height, fitBounds,
-              );
-              c2d.setTransform(a * sxC, b * syC, c * sxC, d * syC, e * sxC, f * syC);
-              c2d.drawImage(snap, 0, 0);
+              const fitBounds = liveFit === 'sticker' ? geom.stickerFit : geom.bodyFit;
+              if (stickerIsShader && shaderSettings && shaderSnap) {
+                const [a, b, c, d, e, f] = faceTexMatrixCoeffs(
+                  spec, sAlign, sRot[geom.shell], STICKER_TEX_SIZE, STICKER_TEX_SIZE, fitBounds,
+                );
+                c2d.setTransform(a * sxC, b * syC, c * sxC, d * syC, e * sxC, f * syC);
+                const rect = computeShaderBlitRect(shaderSnap.tileW, shaderSnap.tileH, shaderSettings.aspect, STICKER_TEX_SIZE);
+                if (shaderSettings.aspect === 'contain' && (rect.x > 0.5 || rect.y > 0.5)) {
+                  c2d.fillStyle = '#16181f';
+                  c2d.fillRect(0, 0, STICKER_TEX_SIZE, STICKER_TEX_SIZE);
+                }
+                const s = geom.shell >= 0 && geom.shell < 6 ? geom.shell : 2;
+                if (shaderSnap.faceAtlas) {
+                  const cols = Math.max(1, shaderSnap.atlasCols);
+                  const col = s % cols;
+                  const row = Math.floor(s / cols);
+                  const pad = Math.min(SHADER_FACE_ATLAS_PAD, Math.floor(Math.min(shaderSnap.tileW, shaderSnap.tileH) * 0.1));
+                  c2d.drawImage(
+                    snap,
+                    col * shaderSnap.tileW + pad,
+                    row * shaderSnap.tileH + pad,
+                    shaderSnap.tileW - pad * 2,
+                    shaderSnap.tileH - pad * 2,
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                  );
+                } else if (shaderSnap.mapping === 'cube') {
+                  const [col, row] = WHOLE_CUBE_WRAP_TILE[s];
+                  const cellW = snap.width / 3;
+                  const cellH = snap.height / 2;
+                  c2d.drawImage(
+                    snap,
+                    col * cellW,
+                    row * cellH,
+                    cellW,
+                    cellH,
+                    0,
+                    0,
+                    STICKER_TEX_SIZE,
+                    STICKER_TEX_SIZE,
+                  );
+                } else {
+                  c2d.drawImage(snap, rect.x, rect.y, rect.w, rect.h);
+                }
+              } else {
+                const [a, b, c, d, e, f] = faceTexMatrixCoeffs(
+                  spec, sAlign, sRot[geom.shell], snap.width, snap.height, fitBounds,
+                );
+                c2d.setTransform(a * sxC, b * syC, c * sxC, d * syC, e * sxC, f * syC);
+                c2d.drawImage(snap, 0, 0);
+              }
             } else {
               c2d.fillStyle = stripHexAlpha(custom.stickers);
               c2d.fillRect(0, 0, cw, ch);
@@ -562,10 +625,12 @@ export const FaceAlignPopover: VoidComponent<FaceAlignPopoverProps> = (props) =>
           }
         };
 
-        wrap.append(svg, htmlCanvas, topSvg);
+        wrap.append(svg, liveCanvas, topSvg);
         host.replaceChildren(wrap);
-        paintHtmlNet();
-        const unsub = engine.htmlInCanvas.onHtmlSnapshot(paintHtmlNet);
+        paintLiveNet();
+        const unsub = stickerIsShader
+          ? engine.shaderHost.onSnapshot(paintLiveNet)
+          : engine.htmlInCanvas.onHtmlSnapshot(paintLiveNet);
         if (restoreShell !== null) {
           host.querySelector<SVGElement>(`.fa-face[data-shell="${restoreShell}"]`)?.focus();
         }

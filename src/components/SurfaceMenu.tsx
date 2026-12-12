@@ -20,6 +20,17 @@ import {
   upsertHtmlStickerMeta,
 } from '../textures/html-sticker-compat';
 import type { HtmlStickerScheme, HtmlStickerSettings } from '../textures/html-sticker-compat';
+import {
+  SHADER_GRAVITY_TILT_DEFAULT,
+  SHADER_GRAVITY_TILT_MAX,
+  SHADER_GRAVITY_TILT_MIN,
+  SHADER_RESOLUTION_PRESETS,
+  isShaderMarkup,
+  parseShaderStickerSettings,
+  upsertShaderStickerSettings,
+} from '../textures/shader-sticker';
+import type { ShaderStickerSettings } from '../textures/shader-sticker';
+import type { ShaderRunnerStatus } from '../textures/shader-runner';
 import { isHtmlInCanvasSupported } from '../html-in-canvas';
 import { STICKER_TEX_SIZE } from '../renderer';
 import type { CustomTheme } from '../renderer';
@@ -68,13 +79,40 @@ export const SurfaceMenu: VoidComponent = () => {
     return parseHtmlStickerSettings(css);
   });
 
+  const activeShaderSettings = createMemo<ShaderStickerSettings | null>(() => {
+    if (!isStickers()) return null;
+    const css = activeCss();
+    if (!css || !isShaderMarkup(css)) return null;
+    return parseShaderStickerSettings(css);
+  });
+
+  const [shaderStatus, setShaderStatus] = createSignal<ShaderRunnerStatus | null>(
+    engine.shaderHost.getStatus(),
+  );
+  const shaderError = createMemo(() => {
+    if (!activeShaderSettings()) return null;
+    const st = shaderStatus();
+    if (!st || st.ok) return null;
+    return st.errors.map((e) => `[${e.pass}] ${e.message}`).join('\n') || 'Shader failed to compile';
+  });
+
   const updateHtmlSettings = (patch: Partial<HtmlStickerSettings>): void => {
     const prev = activeCss();
     if (!prev || !isHtmlMarkup(prev)) return;
     const next = upsertHtmlStickerMeta(prev, patch);
     if (next === prev) return;
-    preservedRawHtml = null;
+    preservedRawCode = null;
     engine.htmlInCanvas.inheritScriptTrust(prev, next);
+    if (theme.theme() !== 'custom') theme.applyTheme('custom');
+    theme.applyCustom({ stickerCss: next }, { immediateFavicon: false });
+  };
+
+  const updateShaderSettings = (patch: Partial<ShaderStickerSettings>): void => {
+    const prev = activeCss();
+    if (!prev || !isShaderMarkup(prev)) return;
+    const next = upsertShaderStickerSettings(prev, patch);
+    if (next === prev) return;
+    preservedRawCode = null;
     if (theme.theme() !== 'custom') theme.applyTheme('custom');
     theme.applyCustom({ stickerCss: next }, { immediateFavicon: false });
   };
@@ -100,14 +138,19 @@ export const SurfaceMenu: VoidComponent = () => {
   let codeTimer: number | undefined;
   let applySeq = 0;
   let insetToggleSeq = 0;
-  // Preserve multi-line HTML (especially <script> newlines / comments) while the
-  // single-line input displays a collapsed preview.
-  let preservedRawHtml: { compact: string; raw: string } | null = null;
+  // Preserve multi-line HTML (especially <script> newlines / comments) and GLSL
+  // (#define / `//` comments / `// @pass` directives) while the single-line input
+  // displays a collapsed preview.
+  let preservedRawCode: { compact: string; raw: string } | null = null;
 
   const resolvePreservedCode = (val: string): string => {
-    if (preservedRawHtml && val === preservedRawHtml.compact) return preservedRawHtml.raw;
+    if (preservedRawCode && val === preservedRawCode.compact) return preservedRawCode.raw;
     const current = activeCss();
-    if (current && isHtmlMarkup(current) && current.replace(/\s+/g, ' ').trim() === val.trim()) {
+    if (
+      current
+      && (isHtmlMarkup(current) || isShaderMarkup(current))
+      && current.replace(/\s+/g, ' ').trim() === val.trim()
+    ) {
       return current;
     }
     return val;
@@ -121,8 +164,13 @@ export const SurfaceMenu: VoidComponent = () => {
     },
   );
 
-  onSettled(() => () => {
-    clearTimeout(codeTimer);
+  onSettled(() => {
+    setShaderStatus(engine.shaderHost.getStatus());
+    const unsubShader = engine.shaderHost.onStatusChange((st) => setShaderStatus(st));
+    return () => {
+      clearTimeout(codeTimer);
+      unsubShader();
+    };
   });
 
   const applySurfaceCode = (raw: string, { commit = false } = {}): void => {
@@ -155,6 +203,15 @@ export const SurfaceMenu: VoidComponent = () => {
       if (theme.theme() !== 'custom') theme.applyTheme('custom');
       theme.applyCustom(
         { stickers: '#f5f6f8', stickerCss: trimmed, stickerInset: false, metallic: false },
+        { immediateFavicon: commit },
+      );
+      return;
+    }
+
+    if (stickersMode && isShaderMarkup(trimmed)) {
+      if (theme.theme() !== 'custom') theme.applyTheme('custom');
+      theme.applyCustom(
+        { stickers: '#16181f', stickerCss: trimmed, stickerInset: false, metallic: false },
         { immediateFavicon: commit },
       );
       return;
@@ -310,9 +367,16 @@ export const SurfaceMenu: VoidComponent = () => {
 
   const tagInfo = createMemo<{ text: string; invalid: boolean } | null>(() => {
     if (invalidInput()) return { text: 'Invalid', invalid: true };
+    if (shaderError()) return { text: 'GLSL err', invalid: true };
     const css = activeCss();
     if (css) {
-      const text = isSvgMarkup(stripHtmlStickerMeta(css)) ? 'SVG' : isHtmlMarkup(css) ? 'HTML' : 'CSS';
+      const text = isShaderMarkup(css)
+        ? 'GLSL'
+        : isSvgMarkup(stripHtmlStickerMeta(css))
+          ? 'SVG'
+          : isHtmlMarkup(css)
+            ? 'HTML'
+            : 'CSS';
       return { text, invalid: false };
     }
     if (pasteDraft().trim()) return { text: surfaceHex(), invalid: false };
@@ -381,7 +445,7 @@ export const SurfaceMenu: VoidComponent = () => {
           <span>Color</span>
         </button>
 
-        <Show when={showInsetToggle()}>
+        <Show when={showInsetToggle() && !activeShaderSettings()}>
           <button
             type="button"
             id="surface-inset"
@@ -424,13 +488,13 @@ export const SurfaceMenu: VoidComponent = () => {
           </button>
         </Show>
 
-        <Show when={activeHtmlSettings()}>
+        <Show when={activeHtmlSettings() || activeShaderSettings()}>
           <button
             id="surface-share"
             type="button"
             data-copied={theme.shareCopied() ? 'true' : undefined}
-            aria-label="Share HTML sticker link"
-            title="Copy shareable HTML sticker link"
+            aria-label={activeShaderSettings() ? 'Share shader sticker link' : 'Share HTML sticker link'}
+            title={activeShaderSettings() ? 'Copy shareable shader sticker link' : 'Copy shareable HTML sticker link'}
             class={[
               BTN_ICON,
               { '!text-good !border-good': theme.shareCopied() },
@@ -678,6 +742,208 @@ export const SurfaceMenu: VoidComponent = () => {
         )}
       </Show>
 
+      <Show when={activeShaderSettings()}>
+        {(ss) => (
+          <div id="surface-shader-settings" class="grid gap-[6px] min-w-0">
+            <div class="flex items-center gap-[5px] min-w-0 flex-wrap">
+              <span class="text-[0.76rem] font-medium text-muted mr-auto pl-[2px] whitespace-nowrap">Resolution</span>
+              <For each={SHADER_RESOLUTION_PRESETS}>
+                {(preset) => (
+                  <button
+                    type="button"
+                    class={BTN_PILL}
+                    aria-pressed={ariaBool(ss().width === preset.width && ss().height === preset.height)}
+                    title={`Render shader at ${preset.width}×${preset.height}px`}
+                    onClick={() => updateShaderSettings({ width: preset.width, height: preset.height })}
+                  >
+                    {preset.label}
+                  </button>
+                )}
+              </For>
+            </div>
+
+            <div class="flex items-center gap-[5px] min-w-0 flex-wrap">
+              <span class="text-[0.76rem] font-medium text-muted mr-auto pl-[2px] whitespace-nowrap">Apply to</span>
+              <button
+                type="button"
+                id="surface-shader-map-face"
+                class={BTN_PILL}
+                aria-pressed={ariaBool(ss().mapping === 'face')}
+                title="Repeat the shader independently on each of the 6 cube faces"
+                onClick={() => updateShaderSettings({ mapping: 'face' })}
+              >
+                Per face
+              </button>
+              <button
+                type="button"
+                id="surface-shader-map-cube"
+                class={BTN_PILL}
+                aria-pressed={ariaBool(ss().mapping === 'cube')}
+                title="Span one unified shader across the whole cube (3D 6-face atlas for Cube API shaders, 3×2 wrap for 2D shaders)"
+                onClick={() => updateShaderSettings({ mapping: 'cube' })}
+              >
+                Whole cube
+              </button>
+            </div>
+
+            <div class="flex items-center gap-[5px] min-w-0 flex-wrap">
+              <span class="text-[0.76rem] font-medium text-muted mr-auto pl-[2px] whitespace-nowrap">Gravity</span>
+              <button
+                type="button"
+                id="surface-shader-gravity-off"
+                class={BTN_PILL}
+                aria-pressed={ariaBool(!ss().gravity)}
+                title="Lock shader orientation to the cube (does not tilt when rolling the cube)"
+                onClick={() => updateShaderSettings({ gravity: false })}
+              >
+                Off
+              </button>
+              <button
+                type="button"
+                id="surface-shader-gravity-on"
+                class={BTN_PILL}
+                aria-pressed={ariaBool(ss().gravity)}
+                title="Align shader gravity to the default starting view so water & liquids adjust as the cube rolls"
+                onClick={() => updateShaderSettings({ gravity: true })}
+              >
+                On
+              </button>
+            </div>
+
+            <Show when={ss().gravity}>
+              <div class="flex items-center gap-[5px] min-w-0 flex-wrap pl-[10px]">
+                <span class="text-[0.74rem] font-medium text-muted mr-auto pl-[2px] whitespace-nowrap">Mixed pieces</span>
+                <button
+                  type="button"
+                  id="surface-shader-mixed-fixed"
+                  class={BTN_PILL}
+                  aria-pressed={ariaBool(!ss().gravityMixed)}
+                  title="Keep scrambled pieces locked to their face's water slice while the whole cube obeys gravity"
+                  onClick={() => updateShaderSettings({ gravityMixed: false })}
+                >
+                  Fixed
+                </button>
+                <button
+                  type="button"
+                  id="surface-shader-mixed-adjust"
+                  class={BTN_PILL}
+                  aria-pressed={ariaBool(ss().gravityMixed)}
+                  title="Adjust gravity per rotated/mixed piece so liquids stay level across scrambled layers (Whole cube)"
+                  onClick={() => updateShaderSettings({ gravityMixed: true })}
+                >
+                  Adjust
+                </button>
+              </div>
+              <div class="flex items-center gap-[5px] min-w-0 flex-wrap pl-[10px]">
+                <span class="text-[0.74rem] font-medium text-muted mr-auto pl-[2px] whitespace-nowrap">Axis tilt</span>
+                <button
+                  type="button"
+                  id="surface-shader-gravity-tilt-0"
+                  class={BTN_PILL}
+                  aria-pressed={ariaBool(ss().gravityTilt === 0)}
+                  title="0° — vertical to the screen (flat when viewing the cube at eye level)"
+                  onClick={() => updateShaderSettings({ gravityTilt: 0 })}
+                >
+                  0°
+                </button>
+                <button
+                  type="button"
+                  id="surface-shader-gravity-tilt-31"
+                  class={BTN_PILL}
+                  aria-pressed={ariaBool(ss().gravityTilt === SHADER_GRAVITY_TILT_DEFAULT)}
+                  title="31° — matches the default starting view"
+                  onClick={() => updateShaderSettings({ gravityTilt: SHADER_GRAVITY_TILT_DEFAULT })}
+                >
+                  31°
+                </button>
+                <div class="inline-flex items-center gap-[3px]">
+                  <input
+                    id="surface-shader-gravity-tilt"
+                    type="number"
+                    min={SHADER_GRAVITY_TILT_MIN}
+                    max={SHADER_GRAVITY_TILT_MAX}
+                    step="1"
+                    aria-label="Gravity axis tilt in degrees"
+                    title="Gravity axis pitch tilt in degrees (-90° to 90°)"
+                    value={ss().gravityTilt}
+                    onInput={(e) => {
+                      const raw = e.currentTarget.value.trim();
+                      if (!raw || raw === '-') return;
+                      const n = Number(raw);
+                      if (Number.isFinite(n)) updateShaderSettings({ gravityTilt: n });
+                    }}
+                    onBlur={(e) => {
+                      const n = Number(e.currentTarget.value);
+                      const next = Number.isFinite(n)
+                        ? Math.round(Math.min(SHADER_GRAVITY_TILT_MAX, Math.max(SHADER_GRAVITY_TILT_MIN, n)))
+                        : SHADER_GRAVITY_TILT_DEFAULT;
+                      e.currentTarget.value = String(next);
+                      updateShaderSettings({ gravityTilt: next });
+                    }}
+                    class="w-[54px] h-[26px] px-[6px] rounded-[7px] border border-line bg-well text-ink font-mono text-[0.72rem] text-center outline-none focus:border-accent"
+                  />
+                  <span class="text-[0.72rem] text-muted">°</span>
+                </div>
+              </div>
+            </Show>
+
+            <div class="flex items-center gap-[5px] min-w-0 flex-wrap">
+              <span class="text-[0.76rem] font-medium text-muted mr-auto pl-[2px] whitespace-nowrap">Fit</span>
+              <button
+                type="button"
+                id="surface-shader-fit-sticker"
+                class={BTN_PILL}
+                aria-pressed={ariaBool(ss().fit === 'sticker')}
+                title="Zoom shader to fit the outer sticker edges of each cube face"
+                onClick={() => updateShaderSettings({ fit: 'sticker' })}
+              >
+                Sticker edge
+              </button>
+              <button
+                type="button"
+                id="surface-shader-fit-body"
+                class={BTN_PILL}
+                aria-pressed={ariaBool(ss().fit === 'body')}
+                title="Span shader edge-to-edge across the full cube body face"
+                onClick={() => updateShaderSettings({ fit: 'body' })}
+              >
+                Body
+              </button>
+            </div>
+
+            <Show when={ss().width !== ss().height}>
+              <div class="flex items-center gap-[5px] min-w-0 flex-wrap">
+                <span class="text-[0.76rem] font-medium text-muted mr-auto pl-[2px] whitespace-nowrap">Aspect</span>
+                <For each={(['contain', 'cover', 'stretch'] as const)}>
+                  {(mode) => (
+                    <button
+                      type="button"
+                      id={`surface-shader-aspect-${mode}`}
+                      class={BTN_PILL}
+                      aria-pressed={ariaBool(ss().aspect === mode)}
+                      onClick={() => updateShaderSettings({ aspect: mode })}
+                    >
+                      {mode[0].toUpperCase() + mode.slice(1)}
+                    </button>
+                  )}
+                </For>
+              </div>
+            </Show>
+
+            <Show when={shaderError()}>
+              {(err) => (
+                <div
+                  id="surface-shader-error"
+                  class="px-[8px] py-[5px] rounded-[7px] border border-danger-line bg-well text-danger font-mono text-[0.7rem] leading-[1.35] break-words max-h-[76px] overflow-auto"
+                >
+                  {err()}
+                </div>
+              )}
+            </Show>
+          </div>
+        )}
+      </Show>
+
       <div class="flex items-center min-w-0">
         <div
           id="surface-input-wrap"
@@ -720,22 +986,27 @@ export const SurfaceMenu: VoidComponent = () => {
               const isFullSelection = start === 0 && end === curVal.length;
               const isPartialSelection = start !== end && !isFullSelection;
               const pasteIsHtml = isStickers() && isHtmlMarkup(trimmedPaste);
+              const pasteIsShader = isStickers() && isShaderMarkup(trimmedPaste);
               const pasteIsStandalone = pasteIsHtml
+                || pasteIsShader
                 || isSvgMarkup(trimmedPaste)
                 || isCssBackgroundInput(trimmedPaste)
                 || Boolean(parseColorInput(trimmedPaste));
               const curIsHtml = isHtmlMarkup(curVal);
+              const curIsShader = isShaderMarkup(curVal) || activeShaderSettings() !== null;
               const curIsStandalone = curIsHtml
+                || curIsShader
                 || isSvgMarkup(curVal)
                 || isCssBackgroundInput(curVal)
                 || Boolean(parseColorInput(curVal));
-              // Replace the entire field when pasting a complete HTML snippet (even over a
-              // partial selection, since splicing into collapsed single-line HTML corrupts it)
+              // Replace the entire field when pasting a complete HTML/GLSL snippet (even over a
+              // partial selection, since splicing into collapsed single-line code corrupts it)
               // or when pasting standalone SVG/CSS/color without a partial sub-selection.
               const replaceAll = isFullSelection
                 || !curVal.trim()
                 || pasteIsHtml
-                || (!isPartialSelection && pasteIsStandalone && (curIsHtml || curIsStandalone));
+                || pasteIsShader
+                || (!isPartialSelection && pasteIsStandalone && (curIsHtml || curIsShader || curIsStandalone));
               const rawNext = replaceAll ? text : curVal.slice(0, start) + text + curVal.slice(end);
               const compact = text.replace(/\s+/g, ' ').trim();
               const nextVal = replaceAll ? compact : curVal.slice(0, start) + compact + curVal.slice(end);
@@ -743,33 +1014,37 @@ export const SurfaceMenu: VoidComponent = () => {
               pasteEl.value = nextVal;
               const caret = replaceAll ? nextVal.length : start + compact.length;
               pasteEl.setSelectionRange(caret, caret);
-              if (isStickers() && isHtmlMarkup(rawNext)) {
+              if (isStickers() && (isHtmlMarkup(rawNext) || isShaderMarkup(rawNext))) {
                 const rawTrimmed = rawNext.trim();
-                preservedRawHtml = { compact: nextVal, raw: rawTrimmed };
+                preservedRawCode = { compact: nextVal, raw: rawTrimmed };
                 applySurfaceCode(rawTrimmed, { commit: true });
               } else {
-                preservedRawHtml = null;
+                preservedRawCode = null;
                 applySurfaceCode(nextVal, { commit: true });
               }
             }}
             onInput={(event) => {
               clearTimeout(codeTimer);
               codeTimer = undefined;
-              preservedRawHtml = null;
+              preservedRawCode = null;
               const el = event.currentTarget;
               let val = el.value;
               if (/[\r\n]/.test(val)) {
+                const rawTrimmed = val.trim();
                 const pos = el.selectionStart ?? val.length;
                 const before = val.slice(0, pos).replace(/\r?\n\s*/g, ' ');
                 val = val.replace(/\r?\n\s*/g, ' ');
                 el.value = val;
                 el.setSelectionRange(before.length, before.length);
+                if (isStickers() && (isHtmlMarkup(rawTrimmed) || isShaderMarkup(rawTrimmed))) {
+                  preservedRawCode = { compact: val, raw: rawTrimmed };
+                }
               }
               setLocalDraft(val);
               setInvalidInput(false);
               codeTimer = window.setTimeout(() => {
                 codeTimer = undefined;
-                applySurfaceCode(val, { commit: !val.trim() });
+                applySurfaceCode(resolvePreservedCode(val), { commit: !val.trim() });
               }, 160);
             }}
             onKeyDown={(event) => {
@@ -816,7 +1091,7 @@ export const SurfaceMenu: VoidComponent = () => {
               onClick={() => {
                 clearTimeout(codeTimer);
                 codeTimer = undefined;
-                preservedRawHtml = null;
+                preservedRawCode = null;
                 setInvalidInput(false);
                 setLocalDraft('');
                 applySurfaceCode('', { commit: true });

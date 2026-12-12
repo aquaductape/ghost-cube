@@ -6,6 +6,7 @@ import type { Puzzle } from '../puzzles/puzzle';
 import { chromaForLightness, compositeHex, hexAlpha, hexToOklch, isDarkHex, isDarkOklch, oklchCss } from './color';
 import { getCssToSvg, isHtmlMarkup, loadCssToSvg } from './css-svg-loader';
 import type { ImageSize } from './css-svg-loader';
+import { isShaderMarkup } from './shader-sticker';
 import { STICKER_TEX_SIZE } from '../renderer';
 import type { CustomTheme, ThemeName } from '../renderer';
 import { getStickerInset, loadStickerInset } from './sticker-inset-loader';
@@ -172,7 +173,7 @@ export function ghostOrbSvg(
   const id = `go${++nextId}`;
   const dilate = '0.068';
   const rawStickerCss = typeof spec !== 'string' && !spec.metallic ? (spec.stickerCss?.trim() || null) : null;
-  const cssPattern = rawStickerCss && !isHtmlMarkup(rawStickerCss) ? rawStickerCss : null;
+  const cssPattern = rawStickerCss && !isHtmlMarkup(rawStickerCss) && !isShaderMarkup(rawStickerCss) ? rawStickerCss : null;
   const wantInset = typeof spec !== 'string' && !spec.metallic && Boolean(spec.stickerInset) && Boolean(cssPattern);
   const insetMod = wantInset ? getStickerInset() : null;
   const awaitingInset = wantInset && !insetMod;

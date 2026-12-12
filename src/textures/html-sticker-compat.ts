@@ -12,6 +12,7 @@
 
 import { SVG_PROLOG_RE, isSvgMarkup } from './css-svg-loader';
 import { mirrorHtmlStickerProperties } from './html-sticker-properties';
+import type { GhostCubeStickerApi } from './sticker-cube-api';
 
 // Must match `STICKER_TEX_SIZE` in `src/renderer.ts` (kept local to avoid circular imports).
 const STICKER_TEX_SIZE = 240;
@@ -1752,6 +1753,8 @@ export interface RunStickerScriptsOptions {
   readonly measureFlat?: MeasureLayout;
   /** External scripts to load sequentially before running inline scripts (defaults to `mounted.externalScripts`). */
   readonly externalScripts?: readonly ExternalStickerScript[];
+  /** Optional read-only Ghost Cube state & event API exposed as `ghostCube` / `window.ghostCube`. */
+  readonly cubeApi?: GhostCubeStickerApi;
 }
 
 function readStickerClientRect(element: Element, viewport: HTMLElement): DOMRect {
@@ -1863,6 +1866,7 @@ export function runHtmlStickerScripts(
     clearTimeout: trackedClearTimeout,
     requestAnimationFrame: trackedRaf,
     cancelAnimationFrame: trackedCancelRaf,
+    ...(options.cubeApi ? { ghostCube: options.cubeApi } : {}),
   };
   const scopedWin = createScopedStickerWindow(scopedDoc, mounted.settings, windowOverrides);
   const { viewportEl } = mounted;
@@ -1943,6 +1947,7 @@ export function runHtmlStickerScripts(
           trackedCancelRaf,
         ];
         const globals: Record<string, unknown> = { ...adaptedGlobals };
+        if (options.cubeApi) globals.ghostCube = options.cubeApi;
         if (code.includes('innerWidth')) globals.innerWidth = scopedWin.innerWidth;
         if (code.includes('innerHeight')) globals.innerHeight = scopedWin.innerHeight;
         const globalEntries = Object.entries(globals);

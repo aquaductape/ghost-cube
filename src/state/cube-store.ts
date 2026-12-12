@@ -41,6 +41,7 @@ export interface CubeStore {
   realign(): void;
   repair(): void;
   toggleCubelet(type: PieceKind): void;
+  setCubeletFilter(type: PieceKind | null): void;
   playOpening(): void;
 }
 
@@ -386,6 +387,11 @@ export function createCubeStore(
     setCubelet(activeCubeletNow === type ? null : type);
   };
 
+  const setCubeletFilter = (type: PieceKind | null): void => {
+    if (cube.broken) return;
+    setCubelet(type);
+  };
+
   const playOpening = (): void => { cube.playOpening(); };
 
   return {
@@ -413,6 +419,7 @@ export function createCubeStore(
     realign,
     repair,
     toggleCubelet,
+    setCubeletFilter,
     playOpening,
   };
 }

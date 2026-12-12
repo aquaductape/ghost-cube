@@ -13,6 +13,7 @@ import type { CubeSize } from '../cube';
 import type { CustomTheme, FaceRotations, ThemeName } from '../renderer';
 import { defaultInsetCss } from '../textures/sticker-inset-loader';
 import { stripHtmlStickerMeta } from '../textures/html-sticker-compat';
+import { isShaderMarkup } from '../textures/shader-sticker';
 import {
   buildThemeShareUrl,
   buildThemeShareUrlSync,
@@ -42,6 +43,7 @@ export interface ColorPatch {
   css?: string | null;
   svg?: string | null;
   html?: string | null;
+  shader?: string | null;
   pattern?: string | null;
   align?: boolean;
   stickerAlign?: boolean;
@@ -238,14 +240,19 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
   };
 
   const isSurfaceArt = (value: string, target: 'stickers' | 'plastic' = 'stickers'): boolean =>
-    isSvgMarkup(value) || isCssBackgroundInput(value) || (target === 'stickers' && isHtmlMarkup(value));
+    isSvgMarkup(value)
+    || isCssBackgroundInput(value)
+    || (target === 'stickers' && (isHtmlMarkup(value) || isShaderMarkup(value)));
 
-  // Parse a pasted CSS background/gradient/image string, raw <svg>, or live HTML markup into a CustomTheme patch.
+  // Parse a pasted CSS background/gradient/image string, raw <svg>, live HTML, or GLSL shader into a CustomTheme patch.
   const patchFromArt = (raw: string, target: 'stickers' | 'plastic' = 'stickers'): Partial<CustomTheme> => {
     const trimmed = raw.trim();
     if (target === 'stickers' && isHtmlMarkup(trimmed)) {
       if (typeof window !== 'undefined') window.__ghostEngine?.htmlInCanvas.allowHtmlScripts(trimmed);
       return { stickers: '#f5f6f8', stickerCss: trimmed, metallic: false };
+    }
+    if (target === 'stickers' && isShaderMarkup(trimmed)) {
+      return { stickers: '#16181f', stickerCss: trimmed, stickerInset: false, metallic: false };
     }
     const rawSvg = isSvgMarkup(trimmed);
     const normalized = rawSvg ? trimmed : normalizeCssBackground(trimmed);
@@ -404,7 +411,9 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       }
       const rec = input as ColorPatch;
       const patch: Partial<CustomTheme> = {};
-      const artInput = 'html' in rec ? rec.html : ('svg' in rec ? rec.svg : ('css' in rec ? rec.css : ('pattern' in rec ? rec.pattern : undefined)));
+      const artInput = 'shader' in rec
+        ? rec.shader
+        : ('html' in rec ? rec.html : ('svg' in rec ? rec.svg : ('css' in rec ? rec.css : ('pattern' in rec ? rec.pattern : undefined))));
       const bodyArtInput = 'bodySvg' in rec ? rec.bodySvg : ('bodyCss' in rec ? rec.bodyCss : ('plasticCss' in rec ? rec.plasticCss : undefined));
       const stickerInput = rec.stickers ?? rec.finish;
       const bodyInput = rec.body ?? rec.plastic;
@@ -550,11 +559,13 @@ export function createColorConsole(bridge: ColorConsoleBridge): {
       const count = res?.layers.length ?? 0;
       const compact = snap.stickerCss.replace(/\s+/g, ' ').trim();
       const preview = compact.length > 64 ? `${compact.slice(0, 61)}...` : compact;
-      const label = isHtmlMarkup(snap.stickerCss)
-        ? (isSvgMarkup(stripHtmlStickerMeta(snap.stickerCss)) ? 'SVG (HTML-in-Canvas)' : 'HTML')
-        : isSvgMarkup(snap.stickerCss)
-          ? `SVG (${res?.layers[0]?.detail ?? 'custom'})`
-          : `CSS → SVG (${count} layer${count === 1 ? '' : 's'})`;
+      const label = isShaderMarkup(snap.stickerCss)
+        ? 'GLSL'
+        : isHtmlMarkup(snap.stickerCss)
+          ? (isSvgMarkup(stripHtmlStickerMeta(snap.stickerCss)) ? 'SVG (HTML-in-Canvas)' : 'HTML')
+          : isSvgMarkup(snap.stickerCss)
+            ? `SVG (${res?.layers[0]?.detail ?? 'custom'})`
+            : `CSS → SVG (${count} layer${count === 1 ? '' : 's'})`;
       const modeTag = snap.stickerInset ? ' · inset' : snap.stickerAlign ? ' · aligned' : '';
       line(`  Pattern    ${label}${modeTag} · ${preview}`, 'opacity:0.85;');
     }

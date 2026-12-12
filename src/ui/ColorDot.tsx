@@ -5,6 +5,7 @@ import { createEffect } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
 import { getCssToSvg, isHtmlMarkup, loadCssToSvg } from '../textures/css-svg-loader';
 import type { ImageSize } from '../textures/css-svg-loader';
+import { isShaderMarkup } from '../textures/shader-sticker';
 import { STICKER_TEX_SIZE } from '../renderer';
 import { getStickerInset, loadStickerInset } from '../textures/sticker-inset-loader';
 import type { Edge2d, LinearGradientSpec, StickerInsetModule } from '../textures/sticker-inset-loader';
@@ -102,7 +103,7 @@ export const ColorDot: VoidComponent<ColorDotProps> = (props) => {
       if (!el) return;
       el.style.setProperty('--dot-bg', color);
       el.querySelector('.dot-svg')?.remove();
-      if (!cssPattern || isHtmlMarkup(cssPattern)) return;
+      if (!cssPattern || isHtmlMarkup(cssPattern) || isShaderMarkup(cssPattern)) return;
       if (inset) {
         const insetMod = getStickerInset();
         if (!insetMod) {

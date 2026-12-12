@@ -11,6 +11,10 @@ import { GhostCube, parseCubeSize } from '../cube';
 import type { CubeSize } from '../cube';
 import { attachHtmlInCanvas } from '../html-in-canvas';
 import type { HtmlInCanvasController, HtmlInCanvasMode, HtmlInCanvasStatus } from '../html-in-canvas';
+import { attachShaderStickerHost } from '../shader-sticker-host';
+import type { ShaderStickerHost } from '../shader-sticker-host';
+import { createStickerCubeBridge } from '../textures/sticker-cube-api';
+import type { StickerCubeBridge } from '../textures/sticker-cube-api';
 import { Story } from '../sequences/story';
 
 const SIZE_BOOT_CAP_MS = 1500;
@@ -41,6 +45,8 @@ export interface GhostEngine {
   readonly cube: GhostCube;
   readonly consoleCube: ConsoleCube;
   readonly htmlInCanvas: HtmlInCanvasController;
+  readonly shaderHost: ShaderStickerHost;
+  readonly cubeBridge: StickerCubeBridge;
   readonly input: ControlSettings;
   readonly story: Story;
 }
@@ -65,6 +71,8 @@ export function getOrCreateEngine(): GhostEngine {
   const sharedSize = requestedUrlSize();
   const sharedCustomSize = sharedSize !== null && sharedSize !== '3x3';
   const cube = new GhostCube(svg, sharedCustomSize ? { opening: false } : undefined);
+  const cubeBridge = createStickerCubeBridge(cube);
+  let shaderHostRef: ShaderStickerHost | null = null;
   const htmlInCanvas = attachHtmlInCanvas(
     svg,
     () => cube.renderer.resize(),
@@ -79,9 +87,23 @@ export function getOrCreateEngine(): GhostEngine {
     },
     () => cube.renderer.shadowScene,
     () => cube.renderer.htmlStickerScene,
+    () => shaderHostRef?.getOverlaySource() ?? null,
+    cubeBridge,
   );
+  const shaderHost = attachShaderStickerHost(
+    svg,
+    () => cube.renderer.htmlStickerScene,
+    () => htmlInCanvas.requestPaint(),
+    () => htmlInCanvas.status().active,
+    cubeBridge,
+  );
+  shaderHostRef = shaderHost;
   cube.renderer.onSurfaceChange = (metallic) => htmlInCanvas.syncMetallic(metallic);
-  cube.renderer.onRender = () => htmlInCanvas.requestPaint();
+  cube.renderer.onRender = () => {
+    cubeBridge.sample();
+    shaderHost.syncScene();
+    htmlInCanvas.requestPaint();
+  };
   htmlInCanvas.syncMetallic(cube.renderer.isPlated);
   if (sharedCustomSize) {
     cube.setBootHold(true, 'size');
@@ -116,7 +138,11 @@ export function getOrCreateEngine(): GhostEngine {
     enumerable: true,
     configurable: true,
   });
-  consoleCube.setHtmlInCanvas = (mode: HtmlInCanvasMode) => htmlInCanvas.setMode(mode);
+  consoleCube.setHtmlInCanvas = (mode: HtmlInCanvasMode) => {
+    const res = htmlInCanvas.setMode(mode);
+    shaderHost.syncScene();
+    return res;
+  };
   consoleCube.setShader = (enabled: boolean) => htmlInCanvas.setShader(enabled);
   consoleCube.setMetallicShader = (enabled: boolean) => htmlInCanvas.setShader(enabled);
   consoleCube.setRoundedBevels = (enabled: boolean) => htmlInCanvas.setRoundedBevels(enabled);
@@ -130,7 +156,7 @@ export function getOrCreateEngine(): GhostEngine {
   });
   welcome();
 
-  const engine: GhostEngine = { svg, cube, consoleCube, htmlInCanvas, input, story };
+  const engine: GhostEngine = { svg, cube, consoleCube, htmlInCanvas, shaderHost, cubeBridge, input, story };
   window.__ghostEngine = engine;
   return engine;
 }

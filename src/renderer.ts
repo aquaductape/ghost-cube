@@ -14,6 +14,7 @@ import { getCssToSvg, isHtmlMarkup, loadCssToSvg } from './textures/css-svg-load
 import type { CssToSvgResult, ImageSize } from './textures/css-svg-loader';
 import { DEFAULT_HTML_STICKER_SETTINGS, parseHtmlStickerSettings } from './textures/html-sticker-compat';
 import type { HtmlStickerFit } from './textures/html-sticker-compat';
+import { isShaderMarkup, parseShaderStickerSettings } from './textures/shader-sticker';
 import {
   INSET_SVG_SCALE,
   getStickerInset,
@@ -73,6 +74,10 @@ export interface HtmlStickerWall {
 export interface HtmlStickerDraw {
   readonly pieceIndex: number;
   readonly faceIndex: number;
+  readonly shell: number;
+  readonly nx: number;
+  readonly ny: number;
+  readonly nz: number;
   readonly orderIndex: number;
   readonly isBack?: boolean;
   readonly poly: Float32Array;
@@ -88,6 +93,7 @@ export interface HtmlStickerDraw {
   readonly f: number;
   readonly lit: number;
   readonly opacity: number;
+  readonly pieceView?: readonly number[];
   readonly walls?: readonly HtmlStickerWall[];
 }
 
@@ -131,7 +137,10 @@ export interface HtmlOccluderHull {
 
 export interface HtmlStickerScene {
   readonly html: string | null;
+  readonly shader: string | null;
   readonly inset: boolean;
+  readonly align: boolean;
+  readonly faceRot: readonly number[] | null;
   readonly originX: number;
   readonly originY: number;
   readonly viewW: number;
@@ -1297,10 +1306,12 @@ export class Renderer {
   readonly #stickerSlot = makeCssTexSlot('sticker');
   readonly #plasticSlot = makeCssTexSlot('plastic');
   #stickerHtml: string | null = null;
+  #stickerShader: string | null = null;
   #htmlStickerFit: HtmlStickerFit = DEFAULT_HTML_STICKER_SETTINGS.fit;
   readonly #htmlPieceDraws: Omit<HtmlStickerDraw, 'orderIndex' | 'opacity'>[][];
   readonly #htmlPieceDecals: Omit<HtmlStickerDecalDraw, 'orderIndex' | 'opacity'>[][];
   readonly #htmlPieceHulls: (Omit<HtmlOccluderHull, 'orderIndex'> | null)[];
+  readonly #toUprightLocal: Mat3[];
   #decalStyle: {
     color: string;
     filmColor: string | null;
@@ -1426,6 +1437,14 @@ export class Renderer {
     this.#htmlPieceDraws = puzzle.pieces.map(() => []);
     this.#htmlPieceDecals = puzzle.pieces.map(() => []);
     this.#htmlPieceHulls = puzzle.pieces.map(() => null);
+    // Maps upright shell coordinates (+X right, +Y up, +Z front) into each piece's local home frame:
+    // toUprightLocal = toLocal * rotX(-90deg), so `world * toUprightLocal` is the piece's exact upright view matrix.
+    const rotXNeg90: Mat3 = [1, 0, 0, 0, 0, 1, 0, -1, 0];
+    this.#toUprightLocal = puzzle.pieces.map((piece) => {
+      const theta = puzzle.ghostOf(piece.home[1]);
+      const toShell = mat3.mul(puzzle.frame, mat3.rotation([0, 1, 0], theta));
+      return mat3.mul(mat3.transpose(toShell), rotXNeg90);
+    });
     this.#maxRadius = Math.max(
       ...this.#corners.flatMap((cs) => cs.map((v) => Math.hypot(v[0], v[1], v[2]))),
     );
@@ -1670,6 +1689,12 @@ export class Renderer {
   get #hasActiveStickerHtml(): boolean {
     return this.#theme === 'custom' && !this.#custom.metallic && this.#stickerHtml !== null;
   }
+  get #hasActiveStickerShader(): boolean {
+    return this.#theme === 'custom' && !this.#custom.metallic && this.#stickerShader !== null;
+  }
+  get #hasActiveStickerOverlay(): boolean {
+    return this.#hasActiveStickerHtml || this.#hasActiveStickerShader;
+  }
   get #hasActiveStickerInsetContour(): boolean {
     return this.#theme === 'custom' && !this.#custom.metallic && Boolean(this.#custom.stickerInset) && this.#stickerInsetSpec !== null;
   }
@@ -1685,6 +1710,8 @@ export class Renderer {
     this.#svg.dataset.surface = dark ? 'dark' : 'light';
     if (this.#hasActiveStickerHtml) this.#svg.dataset.htmlSticker = 'true';
     else delete this.#svg.dataset.htmlSticker;
+    if (this.#hasActiveStickerShader) this.#svg.dataset.shaderSticker = 'true';
+    else delete this.#svg.dataset.shaderSticker;
 
     let decalColor = dark ? '#ebe9e4' : '#14161b';
     if (this.#theme === 'custom' && this.#custom.logoColor) {
@@ -2580,15 +2607,36 @@ export class Renderer {
         this.#destroySlotTextures('sticker');
         this.#clearStickerInsetDefs();
         this.#clearCssSlot(this.#stickerSlot);
+        if (this.#stickerShader !== null) {
+          this.#stickerShader = null;
+          this.#cssRevision++;
+          this.#drawn.fill(null);
+        }
         if (this.#stickerHtml !== stickerCss) {
           this.#stickerHtml = stickerCss;
           this.#htmlStickerFit = parseHtmlStickerSettings(stickerCss).fit;
           this.#cssRevision++;
           this.#drawn.fill(null);
         }
-      } else {
+      } else if (isShaderMarkup(stickerCss)) {
+        this.#destroySlotTextures('sticker');
+        this.#clearStickerInsetDefs();
+        this.#clearCssSlot(this.#stickerSlot);
         if (this.#stickerHtml !== null) {
           this.#stickerHtml = null;
+          this.#cssRevision++;
+          this.#drawn.fill(null);
+        }
+        if (this.#stickerShader !== stickerCss) {
+          this.#stickerShader = stickerCss;
+          this.#htmlStickerFit = parseShaderStickerSettings(stickerCss).fit;
+          this.#cssRevision++;
+          this.#drawn.fill(null);
+        }
+      } else {
+        if (this.#stickerHtml !== null || this.#stickerShader !== null) {
+          this.#stickerHtml = null;
+          this.#stickerShader = null;
           this.#cssRevision++;
           this.#drawn.fill(null);
         }
@@ -2621,8 +2669,9 @@ export class Renderer {
     } else {
       // Tear down texture <use>/<clipPath> and <defs> nodes completely so
       // built-in and solid finishes run with zero leftover SVG/Shadow DOM overhead.
-      if (this.#stickerHtml !== null) {
+      if (this.#stickerHtml !== null || this.#stickerShader !== null) {
         this.#stickerHtml = null;
+        this.#stickerShader = null;
         this.#cssRevision++;
         this.#drawn.fill(null);
       }
@@ -2948,10 +2997,14 @@ export class Renderer {
 
   get htmlStickerScene(): HtmlStickerScene {
     const html = this.#hasActiveStickerHtml ? this.#stickerHtml : null;
-    if (!html || !this.#viewW || !this.#viewH) {
+    const shader = this.#hasActiveStickerShader ? this.#stickerShader : null;
+    if ((!html && !shader) || !this.#viewW || !this.#viewH) {
       return {
         html: null,
+        shader: null,
         inset: false,
+        align: false,
+        faceRot: null,
         originX: this.#viewW * 0.5,
         originY: this.#viewH * 0.5 + this.offsetY,
         viewW: this.#viewW,
@@ -2981,7 +3034,10 @@ export class Renderer {
     }
     return {
       html,
+      shader,
       inset: Boolean(this.#custom.stickerInset),
+      align: Boolean(this.#custom.stickerAlign),
+      faceRot: this.#custom.stickerFaceRot ?? null,
       originX: this.#viewW * 0.5,
       originY: this.#viewH * 0.5 + this.offsetY,
       viewW: this.#viewW,
@@ -3218,7 +3274,7 @@ export class Renderer {
       this.#drawn[p] = { world, shift };
       this.#left[p] = left;
 
-      if (this.#hasActiveStickerHtml) {
+      if (this.#hasActiveStickerOverlay) {
         this.#htmlPieceDraws[p].length = 0;
         this.#htmlPieceDecals[p].length = 0;
         const pts: Vec2[] = [];
@@ -3310,7 +3366,7 @@ export class Renderer {
               world,
               lit,
               screen,
-              this.#hasActiveStickerHtml ? this.#htmlPieceDecals[p] : undefined,
+              this.#hasActiveStickerOverlay ? this.#htmlPieceDecals[p] : undefined,
             );
           }
         }
@@ -3793,7 +3849,7 @@ export class Renderer {
 
   #usesStickerChamfer(): boolean {
     if (activeMetallicEnv === 'default') return false;
-    if (this.#hasActiveStickerHtml) return false;
+    if (this.#hasActiveStickerOverlay) return false;
     if (this.#theme === 'white') return false;
     if (this.#theme === 'black') return true;
     if (this.#hasActiveStickerCss || this.#hasActiveStickerInsetContour) return true;
@@ -3803,7 +3859,7 @@ export class Renderer {
 
   #usesStickerSheen(): boolean {
     if (activeMetallicEnv === 'default') return false;
-    if (this.#hasActiveStickerHtml) return false;
+    if (this.#hasActiveStickerOverlay) return false;
     if (this.#theme === 'white') return false;
     if (this.#hasActiveStickerCss || this.#hasActiveStickerInsetContour) return false;
     if (this.#theme === 'black') return true;
@@ -4490,7 +4546,7 @@ export class Renderer {
           isDarkSticker && stickerOnLightPlastic ? (isLight ? 0.74 : 0.64) : (isDarkSticker ? 0.9 : stickerEdgeDark),
         ),
       };
-    const htmlFolded = this.#hasActiveStickerHtml
+    const htmlFolded = this.#hasActiveStickerOverlay
       && this.#theme === 'custom'
       && this.#custom.stickerEdge === 'folded';
     const stickerMode: TileMode = node.sticker && face.sticker
@@ -4507,7 +4563,7 @@ export class Renderer {
       )
       : 'hidden';
     const stickerShown = stickerMode === 'front';
-    if ((stickerShown || (stickerMode === 'back' && htmlFolded)) && node.sticker && face.sticker && this.#hasActiveStickerHtml && face.shell >= 0) {
+    if ((stickerShown || (stickerMode === 'back' && htmlFolded)) && node.sticker && face.sticker && this.#hasActiveStickerOverlay && face.shell >= 0) {
       const htmlFrame = this.#custom.stickerInset && node.sticker.localFrame
         ? node.sticker.localFrame
         : this.#tileFrame(node.sticker, Boolean(this.#custom.stickerAlign), sRot, this.#htmlStickerFit === 'sticker');
@@ -4524,31 +4580,85 @@ export class Renderer {
 
         let uvA = 0, uvB = 0, uvC = 0, uvD = 0, uvE = 0, uvF = 0;
         if (stickerShown) {
-          const step = 0.25;
-          const pxPerStep = step * pxPerCubie;
           const ox = origin[0], oy = origin[1], oz = origin[2];
-          const fsx = stickerShift[0], fsy = stickerShift[1], fsz = stickerShift[2];
-          const focal = this.focal;
-          const os = focal / (CAMERA - (m6 * ox + m7 * oy + m8 * oz + fsz));
-          const opx = (m0 * ox + m1 * oy + m2 * oz + fsx) * os;
-          const opy = -(m3 * ox + m4 * oy + m5 * oz + fsy) * os;
+          const topVerts = face.sticker.top;
+          const topLen = topVerts.length;
+          const spots = this.#spots;
+          let rawA = 0, rawB = 0, rawC = 0, rawD = 0, rawE = 0, rawF = 0;
+          let fitted = false;
 
-          const ax3 = ox + across[0] * step, ay3 = oy + across[1] * step, az3 = oz + across[2] * step;
-          const as = focal / (CAMERA - (m6 * ax3 + m7 * ay3 + m8 * az3 + fsz));
-          const apx = (m0 * ax3 + m1 * ay3 + m2 * az3 + fsx) * as;
-          const apy = -(m3 * ax3 + m4 * ay3 + m5 * az3 + fsy) * as;
+          // Fit the 2D affine UV transform via least-squares directly to the projected
+          // sticker polygon vertices so perspective error is balanced evenly instead of
+          // drifting past [0..240] along the near edge of outer stickers.
+          if (topLen >= 3) {
+            let sumU = 0, sumV = 0, sumX = 0, sumY = 0;
+            for (let i = 0, j = 0; i < topLen; i++, j += 2) {
+              const tv = topVerts[i];
+              const rx = tv[0] - ox, ry = tv[1] - oy, rz = tv[2] - oz;
+              sumU += (rx * across[0] + ry * across[1] + rz * across[2]) * pxPerCubie;
+              sumV += (rx * down[0] + ry * down[1] + rz * down[2]) * pxPerCubie;
+              sumX += spots[j];
+              sumY += spots[j + 1];
+            }
+            const invN = 1 / topLen;
+            const meanU = sumU * invN, meanV = sumV * invN;
+            const meanX = sumX * invN, meanY = sumY * invN;
+            let suu = 0, suv = 0, svv = 0, sux = 0, svx = 0, suy = 0, svy = 0;
+            for (let i = 0, j = 0; i < topLen; i++, j += 2) {
+              const tv = topVerts[i];
+              const rx = tv[0] - ox, ry = tv[1] - oy, rz = tv[2] - oz;
+              const du = (rx * across[0] + ry * across[1] + rz * across[2]) * pxPerCubie - meanU;
+              const dv = (rx * down[0] + ry * down[1] + rz * down[2]) * pxPerCubie - meanV;
+              const dx = spots[j] - meanX;
+              const dy = spots[j + 1] - meanY;
+              suu += du * du;
+              suv += du * dv;
+              svv += dv * dv;
+              sux += du * dx;
+              svx += dv * dx;
+              suy += du * dy;
+              svy += dv * dy;
+            }
+            const det = suu * svv - suv * suv;
+            if (det > 1e-4) {
+              const invDet = 1 / det;
+              rawA = (svv * sux - suv * svx) * invDet;
+              rawC = (-suv * sux + suu * svx) * invDet;
+              rawB = (svv * suy - suv * svy) * invDet;
+              rawD = (-suv * suy + suu * svy) * invDet;
+              const cu = u0 + meanU, cv = v0 + meanV;
+              rawE = meanX - cu * rawA - cv * rawC;
+              rawF = meanY - cu * rawB - cv * rawD;
+              fitted = true;
+            }
+          }
 
-          const dx3 = ox + down[0] * step, dy3 = oy + down[1] * step, dz3 = oz + down[2] * step;
-          const ds = focal / (CAMERA - (m6 * dx3 + m7 * dy3 + m8 * dz3 + fsz));
-          const dpx = (m0 * dx3 + m1 * dy3 + m2 * dz3 + fsx) * ds;
-          const dpy = -(m3 * dx3 + m4 * dy3 + m5 * dz3 + fsy) * ds;
+          if (!fitted) {
+            const step = 0.25;
+            const pxPerStep = step * pxPerCubie;
+            const fsx = stickerShift[0], fsy = stickerShift[1], fsz = stickerShift[2];
+            const focal = this.focal;
+            const os = focal / (CAMERA - (m6 * ox + m7 * oy + m8 * oz + fsz));
+            const opx = (m0 * ox + m1 * oy + m2 * oz + fsx) * os;
+            const opy = -(m3 * ox + m4 * oy + m5 * oz + fsy) * os;
 
-          const rawA = (apx - opx) / pxPerStep;
-          const rawB = (apy - opy) / pxPerStep;
-          const rawC = (dpx - opx) / pxPerStep;
-          const rawD = (dpy - opy) / pxPerStep;
-          const rawE = opx - u0 * rawA - v0 * rawC;
-          const rawF = opy - u0 * rawB - v0 * rawD;
+            const ax3 = ox + across[0] * step, ay3 = oy + across[1] * step, az3 = oz + across[2] * step;
+            const as = focal / (CAMERA - (m6 * ax3 + m7 * ay3 + m8 * az3 + fsz));
+            const apx = (m0 * ax3 + m1 * ay3 + m2 * az3 + fsx) * as;
+            const apy = -(m3 * ax3 + m4 * ay3 + m5 * az3 + fsy) * as;
+
+            const dx3 = ox + down[0] * step, dy3 = oy + down[1] * step, dz3 = oz + down[2] * step;
+            const ds = focal / (CAMERA - (m6 * dx3 + m7 * dy3 + m8 * dz3 + fsz));
+            const dpx = (m0 * dx3 + m1 * dy3 + m2 * dz3 + fsx) * ds;
+            const dpy = -(m3 * dx3 + m4 * dy3 + m5 * dz3 + fsy) * ds;
+
+            rawA = (apx - opx) / pxPerStep;
+            rawB = (apy - opy) / pxPerStep;
+            rawC = (dpx - opx) / pxPerStep;
+            rawD = (dpy - opy) / pxPerStep;
+            rawE = opx - u0 * rawA - v0 * rawC;
+            rawF = opy - u0 * rawB - v0 * rawD;
+          }
 
           if (foldScale !== 1) {
             const oneMinusS = 1 - foldScale;
@@ -4589,9 +4699,15 @@ export class Renderer {
             if (py < minY) minY = py;
             if (py > maxY) maxY = py;
           }
-          this.#htmlPieceDraws[node.sticker.pieceIndex].push({
-            pieceIndex: node.sticker.pieceIndex,
+          const pIdx = node.sticker.pieceIndex;
+          const pieceView = mat3.mul(world, this.#toUprightLocal[pIdx]);
+          this.#htmlPieceDraws[pIdx].push({
+            pieceIndex: pIdx,
             faceIndex: node.sticker.faceIndex,
+            shell: face.shell,
+            nx,
+            ny,
+            nz,
             poly,
             minX,
             minY,
@@ -4604,6 +4720,7 @@ export class Renderer {
             e: uvE,
             f: uvF,
             lit,
+            pieceView,
             walls: walls && walls.length > 0 ? walls : undefined,
           });
         } else if (walls && walls.length > 0) {
@@ -4615,9 +4732,15 @@ export class Renderer {
             if (w.minY < minY) minY = w.minY;
             if (w.maxY > maxY) maxY = w.maxY;
           }
-          this.#htmlPieceDraws[node.sticker.pieceIndex].push({
-            pieceIndex: node.sticker.pieceIndex,
+          const pIdx = node.sticker.pieceIndex;
+          const pieceView = mat3.mul(world, this.#toUprightLocal[pIdx]);
+          this.#htmlPieceDraws[pIdx].push({
+            pieceIndex: pIdx,
             faceIndex: node.sticker.faceIndex,
+            shell: face.shell,
+            nx,
+            ny,
+            nz,
             isBack: true,
             poly: EMPTY_POLY,
             minX,
@@ -4631,6 +4754,7 @@ export class Renderer {
             e: 0,
             f: 0,
             lit,
+            pieceView,
             walls,
           });
         }

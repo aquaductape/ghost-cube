@@ -7,10 +7,11 @@
 import type { Vec2 } from '../math';
 import type { Puzzle } from '../puzzles/puzzle';
 import { chromaForLightness, hexAlpha, hexToOklch, oklchToHex, stripHexAlpha } from './color';
-import { getCssToSvg, loadCssToSvg } from './css-svg-loader';
+import { getCssToSvg, isHtmlMarkup, loadCssToSvg } from './css-svg-loader';
 import type { ImageSize } from './css-svg-loader';
 import { DEFAULT_CUSTOM_THEME, STICKER_TEX_SIZE } from '../renderer';
 import type { CustomTheme, ThemeName } from '../renderer';
+import { isShaderMarkup } from './shader-sticker';
 import { getStickerInset, loadStickerInset } from './sticker-inset-loader';
 
 const FRONT = 2;   // the shell's +Y face, which the default view shows as the front
@@ -60,7 +61,8 @@ export function faviconSvg(
   imageSizes?: Readonly<Record<string, ImageSize>>,
 ): string {
   const plated = theme === 'silver' || (theme === 'custom' && custom.metallic);
-  const cssPattern = theme === 'custom' && !custom.metallic ? (custom.stickerCss?.trim() || null) : null;
+  const rawStickerCss = theme === 'custom' && !custom.metallic ? (custom.stickerCss?.trim() || null) : null;
+  const cssPattern = rawStickerCss && !isHtmlMarkup(rawStickerCss) && !isShaderMarkup(rawStickerCss) ? rawStickerCss : null;
   const wantInset = theme === 'custom' && !custom.metallic && Boolean(custom.stickerInset) && Boolean(cssPattern);
   const insetMod = wantInset ? getStickerInset() : null;
   const awaitingInset = wantInset && !insetMod;

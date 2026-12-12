@@ -9,6 +9,7 @@
 import { decodeCustomTheme, decodeCustomThemeParts, encodeCustomTheme } from '../renderer';
 import type { CustomTheme } from '../renderer';
 import { isHtmlMarkup } from './css-svg-loader';
+import { isShaderMarkup } from './shader-sticker';
 
 const COMPRESS_THRESHOLD_BYTES = 160;
 const HASH_URL_LENGTH_THRESHOLD = 1200;
@@ -193,7 +194,7 @@ function formatShareUrl(
 
 function shouldUseHashForTheme(custom: CustomTheme, code: string): boolean {
   const sCss = custom.stickerCss?.trim() ?? '';
-  return Boolean((sCss && isHtmlMarkup(sCss)) || code.length > HASH_URL_LENGTH_THRESHOLD);
+  return Boolean((sCss && (isHtmlMarkup(sCss) || isShaderMarkup(sCss))) || code.length > HASH_URL_LENGTH_THRESHOLD);
 }
 
 /** Build a shareable URL synchronously (uses `#color=` hash for HTML or large payloads). */

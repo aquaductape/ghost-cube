@@ -1,14 +1,16 @@
 // Dev-only settings overlay shown in the top-left while running `npm run dev`.
 // Lazy-imported strictly behind `import.meta.env.DEV` so production builds exclude it.
 
-import { For, Show, createEffect, createSignal, onSettled } from 'solid-js';
+import { For, Show, createEffect, createSignal, onSettled, useContext } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
 import { Portal } from '@solidjs/web';
 import { ORBIT_MODES, PICK_MODES } from '../controls';
 import type { ControlSettings } from '../controls';
 import type { GhostCube } from '../cube';
-import { cross, length, mat3, scale, sub } from '../math';
-import type { Vec3 } from '../math';
+import { add, mat3, scale, sub } from '../math';
+import type { Vec2, Vec3 } from '../math';
+import { AppContext } from '../state/app-context';
+import type { PieceKind } from '../state/cube-store';
 import { ariaBool } from '../ui/styles';
 import { replayRepairJam } from './repair-repro';
 
@@ -16,9 +18,67 @@ const ORBIT_KEY = 'ghost-cube-dev-orbit';
 const PICK_KEY = 'ghost-cube-dev-pick';
 const AXES_KEY = 'ghost-cube-dev-axes';
 const PAINT_KEY = 'ghost-cube-dev-paint';
+const CUBIE_IDS_KEY = 'ghost-cube-dev-cubie-ids';
 const INPUT_LOG_MAX = 200;
 const AXIS_REACH = 2.7;
 const NS = 'http://www.w3.org/2000/svg';
+
+const CUBIE_FILTER_OPTIONS: readonly {
+  readonly value: PieceKind | null;
+  readonly label: string;
+  readonly dot?: string;
+}[] = [
+  { value: null, label: 'All' },
+  { value: 'edge', label: 'Edges', dot: '#38bdf8' },
+  { value: 'corner', label: 'Corners', dot: '#fbbf24' },
+  { value: 'center', label: 'Center', dot: '#f87171' },
+];
+
+const PIECE_BADGE_FILL: Record<PieceKind, string> = {
+  center: '#dc2626',
+  edge: '#0284c7',
+  corner: '#d97706',
+};
+
+function polyArea2D(pts: readonly Vec2[]): number {
+  let sum = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % pts.length];
+    sum += a[0] * b[1] - b[0] * a[1];
+  }
+  return sum * 0.5;
+}
+
+function polyCentroid2D(pts: readonly Vec2[]): Vec2 {
+  const area2 = polyArea2D(pts) * 2;
+  if (Math.abs(area2) < 1e-4) {
+    let x = 0, y = 0;
+    for (let i = 0; i < pts.length; i++) { x += pts[i][0]; y += pts[i][1]; }
+    return [x / pts.length, y / pts.length];
+  }
+  let cx = 0, cy = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % pts.length];
+    const f = a[0] * b[1] - b[0] * a[1];
+    cx += (a[0] + b[0]) * f;
+    cy += (a[1] + b[1]) * f;
+  }
+  return [cx / (3 * area2), cy / (3 * area2)];
+}
+
+function pointInPoly2D(x: number, y: number, pts: readonly Vec2[]): boolean {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const xi = pts[i][0], yi = pts[i][1];
+    const xj = pts[j][0], yj = pts[j][1];
+    if (((yi > y) !== (yj > y)) && (x < ((xj - xi) * (y - yi)) / (yj - yi) + xi)) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
 
 function describeTarget(target: EventTarget | null): string {
   if (!(target instanceof Element)) return target === window ? 'window' : target === document ? 'document' : String(target);
@@ -86,6 +146,7 @@ export interface DevPanelProps {
 }
 
 export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
+  const app = useContext(AppContext);
   const initOrbit = readMode(ORBIT_KEY, ORBIT_MODES, props.settings.orbitMode);
   const initPick = readMode(PICK_KEY, PICK_MODES, props.settings.pickMode);
 
@@ -99,6 +160,7 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
   const [pickMode, setPickMode] = createSignal(initPick);
   const [showAxes, setShowAxes] = createSignal(readFlag(AXES_KEY));
   const [showPaint, setShowPaint] = createSignal(readFlag(PAINT_KEY));
+  const [showCubieIds, setShowCubieIds] = createSignal(readFlag(CUBIE_IDS_KEY));
   const [recordingInput, setRecordingInput] = createSignal(false);
   const [inputLogs, setInputLogs] = createSignal<string[]>([]);
   const [copiedLog, setCopiedLog] = createSignal(false);
@@ -132,6 +194,7 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
   };
 
   let axesSvgEl: SVGSVGElement | undefined;
+  let idsSvgEl: SVGSVGElement | undefined;
   let spinGroupEl: SVGGElement | undefined;
   let tipGroupEl: SVGGElement | undefined;
   let logPreEl: HTMLPreElement | undefined;
@@ -150,9 +213,10 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
 
       setShowAxes(readFlag(AXES_KEY));
       setShowPaint(readFlag(PAINT_KEY));
+      setShowCubieIds(readFlag(CUBIE_IDS_KEY));
     };
     const onStorage = (event: StorageEvent): void => {
-      if (!event.key || [ORBIT_KEY, PICK_KEY, AXES_KEY, PAINT_KEY].includes(event.key)) {
+      if (!event.key || [ORBIT_KEY, PICK_KEY, AXES_KEY, PAINT_KEY, CUBIE_IDS_KEY].includes(event.key)) {
         syncFromStorage();
       }
     };
@@ -242,8 +306,10 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
       if (!active) return;
 
       const svg = document.querySelector<SVGSVGElement>('svg#cube');
-      const pieces = props.cube.puzzle.pieces;
-      const isCentre = (p: number) => pieces[p].type === 'center';
+      const isCentre = (p: number) => {
+        const piece = props.cube.puzzle.pieces[p];
+        return piece?.type === 'center';
+      };
       const centreUnder = (event: Event): number | null => {
         const target = event.target instanceof Element ? event.target.closest<SVGElement>('[data-p]') : null;
         const p = target ? Number(target.dataset.p) : -1;
@@ -263,29 +329,38 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
       window.addEventListener('pointerup', onUp);
       window.addEventListener('pointercancel', onUp);
 
-      const faceCentroid = (verts: readonly Vec3[]): Vec3 => {
-        const v0 = verts[0];
-        let totalArea = 0, cx = 0, cy = 0, cz = 0;
-        for (let i = 1; i < verts.length - 1; i++) {
-          const v1 = verts[i], v2 = verts[i + 1];
-          const area = length(cross(sub(v1, v0), sub(v2, v0)));
-          totalArea += area;
-          cx += area * (v0[0] + v1[0] + v2[0]) / 3;
-          cy += area * (v0[1] + v1[1] + v2[1]) / 3;
-          cz += area * (v0[2] + v1[2] + v2[2]) / 3;
-        }
-        return totalArea > 1e-12 ? [cx / totalArea, cy / totalArea, cz / totalArea] : v0;
+      const clipPoly = (poly: readonly Vec3[], f: (v: Vec3) => number): Vec3[] => {
+        const out: Vec3[] = [];
+        poly.forEach((a, i) => {
+          const b = poly[(i + 1) % poly.length];
+          const fa = f(a), fb = f(b);
+          if (fa >= 0) out.push(a);
+          if ((fa >= 0) !== (fb >= 0)) out.push(add(a, scale(sub(b, a), fa / (fa - fb))));
+        });
+        return out.length >= 3 ? out : [];
       };
 
       const further = (p: number, poly: readonly Vec3[], o: number, t: number): Vec3[][] => {
-        if (poly.length < 3) return [];
-        const c = mat3.apply(props.cube.puzzle.pieces[p].rot, faceCentroid(poly));
-        return Math.abs(c[o]) >= Math.abs(c[t]) ? [[...poly]] : [];
+        const pieces = props.cube.puzzle.pieces;
+        const dims = props.cube.puzzle.dims;
+        const { rot } = pieces[p];
+        const at = (axis: number) => (v: Vec3) => mat3.apply(rot, v)[axis] / dims[axis];
+        const along = at(o), across = at(t);
+        const parts: Vec3[][] = [];
+        for (const so of [1, -1]) for (const st of [1, -1]) {
+          const part = clipPoly(
+            clipPoly(clipPoly(poly, (v) => so * along(v)), (v) => st * across(v)),
+            (v) => so * along(v) - st * across(v),
+          );
+          if (part.length) parts.push(part);
+        }
+        return parts;
       };
 
       const textPts = (points: readonly (readonly number[])[]) => points.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
       const whole = (verts: readonly Vec3[]) => [[...verts]];
       const outAlong = (p: number) => {
+        const pieces = props.cube.puzzle.pieces;
         const axis = pieces[p].pos.findIndex((v) => v !== 0);
         return { axis, side: pieces[p].pos[axis] };
       };
@@ -294,6 +369,7 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
       let paintFrame = 0;
 
       const tickPaint = (): void => {
+        const pieces = props.cube.puzzle.pieces;
         const marks = new Map<number, { owner: string[]; owned: string[] }>();
         const mark = (p: number, kind: 'owner' | 'owned', region: (verts: readonly Vec3[]) => Vec3[][]) => {
           const mine = marks.get(p) ?? { owner: [], owned: [] };
@@ -307,7 +383,7 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
         };
 
         const grab = props.cube.grab;
-        if (grab) {
+        if (grab && pieces[grab.piece]) {
           const { piece, axis, row } = grab;
           if (props.settings.pickMode === 'far' && row !== null && row !== axis) {
             mark(piece, 'owned', (verts) => further(piece, verts, 3 - row - axis, axis));
@@ -318,17 +394,25 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
           });
         } else {
           const centre = held ?? pointed;
-          if (centre !== null && props.settings.pickMode === 'far') {
+          if (centre !== null && pieces[centre] && props.settings.pickMode === 'far') {
             const { axis, side } = outAlong(centre);
-            mark(centre, 'owner', whole);
-            pieces.forEach((other, p) => {
-              if (p === centre || other.pos[axis] !== side) return;
-              mark(p, 'owned', (verts) => [0, 1, 2].filter((o) => o !== axis).flatMap((o) => further(p, verts, o, axis)));
-            });
+            if (axis >= 0) {
+              mark(centre, 'owner', whole);
+              pieces.forEach((other, p) => {
+                if (p === centre || other.pos[axis] !== side) return;
+                mark(p, 'owned', (verts) => [0, 1, 2].filter((o) => o !== axis).flatMap((o) => further(p, verts, o, axis)));
+              });
+            }
           }
         }
 
+        let anyChanged = false;
         for (const p of new Set([...layers.keys(), ...marks.keys()])) {
+          if (p >= pieces.length) {
+            const old = layers.get(p);
+            if (old) { old.g.remove(); layers.delete(p); anyChanged = true; }
+            continue;
+          }
           const mine = marks.get(p);
           const html = mine ? (['owned', 'owner'] as const).map((kind) => (
             mine[kind].length
@@ -344,8 +428,12 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
           }
           const group = props.cube.renderer.pieceGroup(p);
           if (group.lastChild !== layer.g) group.append(layer.g);
-          if (layer.written !== html) layer.g.innerHTML = layer.written = html;
+          if (layer.written !== html) {
+            layer.g.innerHTML = layer.written = html;
+            anyChanged = true;
+          }
         }
+        if (anyChanged) app?.engine.htmlInCanvas.requestPaint();
 
         paintFrame = requestAnimationFrame(tickPaint);
       };
@@ -356,11 +444,141 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
         cancelAnimationFrame(paintFrame);
         for (const layer of layers.values()) layer.g.remove();
         layers.clear();
+        app?.engine.htmlInCanvas.requestPaint();
         svg?.removeEventListener('pointermove', onMove);
         svg?.removeEventListener('pointerleave', onLeave);
         svg?.removeEventListener('pointerdown', onDown);
         window.removeEventListener('pointerup', onUp);
         window.removeEventListener('pointercancel', onUp);
+      };
+    },
+  );
+
+  // Live cubie ID badges overlay (rendered on top of SVG + HTML-in-Canvas + shaders).
+  createEffect(
+    () => showCubieIds(),
+    (active) => {
+      writeStore(CUBIE_IDS_KEY, active ? 'on' : 'off');
+      if (!active) {
+        if (idsSvgEl) idsSvgEl.innerHTML = '';
+        return;
+      }
+
+      let idFrame = 0;
+      let lastHtml = '';
+
+      const tickIds = (): void => {
+        const overlay = idsSvgEl;
+        if (!overlay) return;
+        const { width, height } = overlay.getBoundingClientRect();
+        if (width > 0 && height > 0) {
+          const vb = `${-width / 2} ${-height / 2 - props.cube.renderer.offsetY} ${width} ${height}`;
+          if (overlay.getAttribute('viewBox') !== vb) overlay.setAttribute('viewBox', vb);
+        }
+
+        const pieces = props.cube.puzzle.pieces;
+        const activeFilter = app?.cube.activeCubelet() ?? null;
+        const root = props.cube.renderer.pieceGroup(0)?.parentElement;
+        const domOrder = new Map<Element, number>();
+        if (root) {
+          let idx = 0;
+          for (let child = root.firstElementChild; child; child = child.nextElementSibling) {
+            domOrder.set(child, idx++);
+          }
+        }
+
+        interface PieceVis {
+          p: number;
+          type: PieceKind;
+          order: number;
+          occluderPolys: Vec2[][];
+          bestArea: number;
+          bestCenter: Vec2 | null;
+        }
+        const entries: PieceVis[] = [];
+
+        for (let p = 0; p < pieces.length; p++) {
+          const piece = pieces[p];
+          const group = props.cube.renderer.pieceGroup(p);
+          if (!group || group.style.display === 'none') continue;
+          const order = domOrder.get(group) ?? p;
+          const occluderPolys: Vec2[][] = [];
+          let bestOuterArea = 0;
+          let bestOuterCenter: Vec2 | null = null;
+          let bestAnyArea = 0;
+          let bestAnyCenter: Vec2 | null = null;
+
+          for (let f = 0; f < piece.faces.length; f++) {
+            const face = piece.faces[f];
+            const pts = props.cube.renderer.onFace(p, f, face.verts);
+            if (!pts || pts.length < 3) continue;
+            const area = Math.abs(polyArea2D(pts));
+            if (area < 8) continue;
+            occluderPolys.push(pts);
+            if (face.shell >= 0 && area > bestOuterArea) {
+              bestOuterArea = area;
+              bestOuterCenter = polyCentroid2D(pts);
+            }
+            if (area > bestAnyArea) {
+              bestAnyArea = area;
+              bestAnyCenter = polyCentroid2D(pts);
+            }
+          }
+
+          const bestArea = bestOuterCenter ? bestOuterArea : bestAnyArea;
+          const bestCenter = bestOuterCenter ?? bestAnyCenter;
+          if (occluderPolys.length) {
+            entries.push({ p, type: piece.type, order, occluderPolys, bestArea, bestCenter });
+          }
+        }
+
+        entries.sort((a, b) => a.order - b.order);
+
+        const parts: string[] = [];
+        for (let i = 0; i < entries.length; i++) {
+          const e = entries[i];
+          if (activeFilter && e.type !== activeFilter) continue;
+          if (!e.bestCenter || e.bestArea < 160) continue;
+          const [cx, cy] = e.bestCenter;
+
+          // Skip IDs hidden behind closer opaque cubies (dimmed non-matching pieces stay see-through).
+          let occluded = false;
+          for (let j = i + 1; j < entries.length; j++) {
+            const closer = entries[j];
+            if (activeFilter && closer.type !== activeFilter) continue;
+            for (let k = 0; k < closer.occluderPolys.length; k++) {
+              if (pointInPoly2D(cx, cy, closer.occluderPolys[k])) {
+                occluded = true;
+                break;
+              }
+            }
+            if (occluded) break;
+          }
+          if (occluded) continue;
+
+          const label = String(e.p);
+          const w = label.length > 1 ? 22 : 16;
+          const fill = PIECE_BADGE_FILL[e.type];
+          parts.push(
+            `<g transform="translate(${cx.toFixed(1)},${cy.toFixed(1)})">`
+            + `<rect x="${(-w / 2).toFixed(1)}" y="-9" width="${w}" height="18" rx="9" fill="${fill}" fill-opacity="0.92" stroke="rgba(0,0,0,0.65)" stroke-width="1.2"/>`
+            + `<text y="0.5" fill="#fff" font-size="10.5" font-weight="700" text-anchor="middle" dominant-baseline="central">${label}</text>`
+            + `</g>`,
+          );
+        }
+
+        const html = parts.join('');
+        if (html !== lastHtml) {
+          lastHtml = html;
+          overlay.innerHTML = html;
+        }
+        idFrame = requestAnimationFrame(tickIds);
+      };
+
+      tickIds();
+      return () => {
+        cancelAnimationFrame(idFrame);
+        if (idsSvgEl) idsSvgEl.innerHTML = '';
       };
     },
   );
@@ -579,6 +797,52 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
               />
               <span>Show painted areas</span>
             </label>
+            <label
+              class="flex items-center gap-[5px] mt-[5px] cursor-pointer"
+              title="Display piece index IDs (color-coded by center, edge, corner) on visible cubies"
+            >
+              <input
+                id="dev-show-cubie-ids"
+                type="checkbox"
+                checked={showCubieIds()}
+                class="m-0 accent-[#d9822b]"
+                onChange={(e) => setShowCubieIds(e.currentTarget.checked)}
+              />
+              <span>Show cubie IDs</span>
+            </label>
+            <Show when={app}>
+              {(ctx) => (
+                <div class="mt-[7px]">
+                  <div class="text-[0.72rem] text-muted mb-[4px]">Filter cubies</div>
+                  <div class="flex flex-wrap gap-[4px]" role="radiogroup" aria-label="Filter cubies">
+                    <For each={CUBIE_FILTER_OPTIONS}>
+                      {(opt) => (
+                        <button
+                          type="button"
+                          id={`dev-cubie-filter-${opt.value ?? 'all'}`}
+                          role="radio"
+                          aria-checked={ariaBool(ctx().cube.activeCubelet() === opt.value)}
+                          disabled={ctx().cube.broken()}
+                          class="inline-flex items-center gap-[4px] px-[8px] py-[3px] border border-line rounded-full bg-transparent text-inherit text-[inherit] cursor-pointer transition-colors duration-150 hover:border-line-strong aria-[checked=true]:border-transparent aria-[checked=true]:bg-ink aria-[checked=true]:text-ink-inverse disabled:opacity-40"
+                          onClick={() => ctx().cube.setCubeletFilter(opt.value)}
+                        >
+                          <Show when={opt.dot}>
+                            {(color) => (
+                              <span
+                                aria-hidden="true"
+                                class="w-[6px] h-[6px] rounded-full flex-none"
+                                style={{ background: color() }}
+                              />
+                            )}
+                          </Show>
+                          <span>{opt.label}</span>
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </div>
+              )}
+            </Show>
           </details>
 
           <details class="group/sec mt-[8px] pt-[7px] border-t border-dashed border-line">
@@ -655,6 +919,12 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
             >
               HTML Sticker Lab →
             </a>
+            <a
+              href="./dev-shader-stickers.html"
+              class="block text-muted no-underline font-[550] hover:text-ink"
+            >
+              Shader Sticker Lab →
+            </a>
           </div>
         </div>
       </Show>
@@ -679,6 +949,13 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
             <text fill="currentColor" stroke="rgb(0 0 0 / 0.55)" stroke-width="3" style={{ 'paint-order': 'stroke' }}>tip</text>
           </g>
         </svg>
+        <svg
+          ref={(el) => { idsSvgEl = el; }}
+          id="dev-cubie-ids-overlay"
+          aria-hidden="true"
+          style={{ display: showCubieIds() ? undefined : 'none' }}
+          class="fixed inset-0 w-full h-full pointer-events-none overflow-visible font-mono z-[15]"
+        />
       </Portal>
     </>
   );

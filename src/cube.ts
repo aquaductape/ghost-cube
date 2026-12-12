@@ -7,7 +7,7 @@
 // puzzle turns by viewSign · angle. A face turn moves one outer layer; a
 // middle-slice turn moves both outer layers backwards and the view forwards.
 
-import { AXES, DEG, QUARTER, add, cross, ease, clamp, length, mat3, normalize, scale, sub } from './math';
+import { AXES, DEG, QUARTER, add, ease, clamp, mat3, normalize, scale } from './math';
 import type { Easing, Mat3, Vec2, Vec3 } from './math';
 import { GHOST } from './puzzles/geometry';
 import { Puzzle } from './puzzles/puzzle';
@@ -255,22 +255,6 @@ function upright(view: Mat3): Vec3 {
 }
 const PERMUTATIONS = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
 const MOVE = /(\d+)?([RLUDFBMESrludfbmesXYZxyz])(w)?(2|'|’)?/g;
-
-// Area-weighted 3D centroid of a convex face polygon in piece-local coordinates.
-function faceCentroid(verts: readonly Vec3[]): Vec3 {
-  const v0 = verts[0];
-  let totalArea = 0;
-  let cx = 0, cy = 0, cz = 0;
-  for (let i = 1; i < verts.length - 1; i++) {
-    const v1 = verts[i], v2 = verts[i + 1];
-    const area = length(cross(sub(v1, v0), sub(v2, v0)));
-    totalArea += area;
-    cx += area * (v0[0] + v1[0] + v2[0]) / 3;
-    cy += area * (v0[1] + v1[1] + v2[1]) / 3;
-    cz += area * (v0[2] + v1[2] + v2[2]) / 3;
-  }
-  return totalArea > 1e-12 ? [cx / totalArea, cy / totalArea, cz / totalArea] : v0;
-}
 
 // Events: 'change' (detail: { solved }), 'solved' and 'blocked'; 'home' when
 // the view comes to or leaves where realigning takes it (detail: { home },
@@ -576,6 +560,24 @@ export class GhostCube extends EventTarget {
     return Math.abs(this.renderer.zoom - 1) < 1e-6 && this.view.every((v, i) => Math.abs(v - this.#homeView[i]) < 1e-6);
   }
   get straining(): boolean { return !!this.#strain?.dragging; }
+  get strain(): number { return this.#strain ? clamp(this.#strain.stress, 0, 1) : 0; }
+  get activeTurn(): { readonly axis: number; readonly angle: number } | null {
+    return this.#active ? { axis: this.#active.axis, angle: this.#active.angle } : null;
+  }
+  // Outer-shell view matrix with middle-slice core-frame turns (`#homeView`)
+  // cancelled out so turning a middle layer never jumps sticker/shader orientation
+  // when the layer snaps and commits, while still tracking orbits and whole-cube turns.
+  get shellView(): Mat3 {
+    const tw = this.#active;
+    let live = tw && tw.viewSign && !tw.signs.some(Boolean)
+      ? this.#turned(this.view, tw.axis, tw.viewSign * tw.angle)
+      : this.view;
+    if (this.#strain && Math.abs(this.#strain.angle) > 1e-5) {
+      live = this.#turned(live, this.#strain.axis, this.#strain.angle * 0.18);
+    }
+    if (this.#homeView === this.views.cube) return live;
+    return mat3.mul(mat3.mul(live, mat3.transpose(this.#homeView)), this.views.cube);
+  }
   redraw(): void { this.#dirty = true; }
 
   // Briefly pause first-frame rendering while an initial ?size=5x5 or ?color=
@@ -1157,17 +1159,17 @@ export class GhostCube extends EventTarget {
   //
   //   far    First the row the drag runs along, of the three through the
   //          piece (one along each axis, as the piece's layer sits). That row
-  //          is in two layers, and it is the one further from the clicked face
-  //          (evaluated at that face's area-weighted centroid when `face` is
-  //          known, so a single flat sticker never flips axis halfway across)
-  //          that turns: on an ordinary cube, dragging along the front's top
-  //          row turns the top, and dragging along that row's top stickers
-  //          turns the front. Should the turn chosen hardly follow the drag as
-  //          the puzzle is seen now, the other one of the two is taken, and
-  //          failing that the closest match. A face the offset layers block
-  //          strains against them, rather than giving way to the other.
+  //          is in two layers, and it is the one further from the spot pressed
+  //          (`cell`) that turns: pressing the near half to one center turns
+  //          the other shared center (the halves meet along |p[a]|/dims[a] ==
+  //          |p[b]|/dims[b], so diagonal Ghost Cube stickers naturally turn
+  //          whichever center lies on the far side of the spot you pressed).
+  //          Should the turn chosen hardly follow the drag as the puzzle is
+  //          seen now, the other one of the two is taken, and failing that the
+  //          closest match. A face the offset layers block strains against
+  //          them, rather than giving way to the other.
   // `row` is the axis of the row the drag ran along, for the far side.
-  turnFor(piece: number, point: Vec3, drag: Vec2, rule: DragRule = 'far', face?: number): { axis: number; speed: Vec2; size: number; blocked: boolean; row: number | null } | null {
+  turnFor(piece: number, point: Vec3, drag: Vec2, rule: DragRule = 'far', _face?: number): { axis: number; speed: Vec2; size: number; blocked: boolean; row: number | null } | null {
     const travel = Math.hypot(...drag);
     // How nearly a movement across the screen lies along the drag, either way: 1 is along it.
     const along = (v: Vec2): number => {
@@ -1187,12 +1189,10 @@ export class GhostCube extends EventTarget {
     let rowAxis: number | null = null;
     let chosen = false;   // whether Far side chose between the row's two faces
     if (rule === 'far') {
-      const { pos, rot, faces } = this.puzzle.pieces[piece];
+      const { pos } = this.puzzle.pieces[piece];
       // An outer Y layer at the ghost offset sits turned, its rows with it.
       const sits = mat3.rotation(AXES[1], this.puzzle.baseAngle(1, pos[1]));
       const cell = mat3.apply(mat3.transpose(sits), point);
-      const hitFace = face !== undefined ? faces[face] : undefined;
-      const ref = hitFace?.verts.length ? mat3.apply(rot, faceCentroid(hitFace.verts)) : cell;
       const rows = [0, 1, 2].map((axis) => {
         const run = this.renderer.screenTravel(point, mat3.apply(sits, AXES[axis]));
         return { axis, size: Math.hypot(...run), match: along(run) };
@@ -1201,20 +1201,12 @@ export class GhostCube extends EventTarget {
       const row = rows.filter((r) => r.size > seen).sort((a, b) => b.match - a.match)[0];
       rowAxis = row.axis;
       const [a, b] = [0, 1, 2].filter((axis) => axis !== row.axis);
-      const pickFrom = (p: Vec3) => {
-        const order = Math.abs(p[b]) >= Math.abs(p[a]) ? [a, b] : [b, a];
-        return order.filter(eligible).map((axis) => options[axis]).find((o) => o.size > reach && o.match > FAR_MATCH);
-      };
-      // Turning about one of the two carries the face along the row as fast
-      // as the face sits far along the other: so the further one first, using
-      // the clicked face's centroid for uniform per-sticker behavior. When
-      // layers are offset and the centroid's axis is blocked, honor the actual
-      // click point if it lies on the free Y side of the row.
-      let facePick = pickFrom(ref);
-      if (facePick && !this.puzzle.canTurn(facePick.axis) && ref !== cell) {
-        const pointPick = pickFrom(cell);
-        if (pointPick && this.puzzle.canTurn(pointPick.axis)) facePick = pointPick;
-      }
+      const { dims } = this.puzzle;
+      // Turning about one of the two carries the spot along the row as fast as
+      // the spot sits far along the other: so the further face from the spot
+      // pressed goes first (normalized by axis span for non-cubic cuboids).
+      const order = Math.abs(cell[b]) / dims[b] >= Math.abs(cell[a]) / dims[a] ? [a, b] : [b, a];
+      const facePick = order.filter(eligible).map((axis) => options[axis]).find((o) => o.size > reach && o.match > FAR_MATCH);
       chosen = !!facePick;
       pick = facePick ?? pick;
     }

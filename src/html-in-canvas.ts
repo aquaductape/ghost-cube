@@ -5,9 +5,9 @@
 // WebGL2 metallic chrome or glossy ABS/vinyl + 3D self-shadow post-processing.
 
 import type { Mat3 } from './math';
-import type { Decal } from './puzzles/geometry';
 import { STICKER_TEX_SIZE } from './renderer';
-import type { HtmlStickerDecalDraw, HtmlStickerDraw, HtmlStickerScene, MetallicEnv, ShadowScene } from './renderer';
+import type { HtmlStickerDraw, HtmlStickerScene, MetallicEnv, ShadowScene } from './renderer';
+import type { ShaderOverlaySource } from './shader-sticker-host';
 import { prepareCanvasImages } from './textures/canvas-image-cors';
 import { createMetallicShader } from './metallic-shader';
 import type { MetallicShaderPass } from './metallic-shader';
@@ -19,6 +19,16 @@ import {
   upsertHtmlStickerMeta,
 } from './textures/html-sticker-compat';
 import type { HtmlStickerSettings } from './textures/html-sticker-compat';
+import {
+  createHtmlCubeStateBinder,
+  detectContinuousCubeCssVars,
+} from './textures/sticker-cube-api';
+import type { HtmlCubeStateBinder, StickerCubeBridge } from './textures/sticker-cube-api';
+import {
+  drawStickerSceneOverlays,
+  makeShaderBitmapBlit,
+  pointInPoly,
+} from './textures/sticker-overlay-blit';
 
 export type HtmlInCanvasMode = 'always' | 'metallic' | 'off';
 export type HtmlInCanvasShaderKind = 'metallic' | 'plastic' | 'off';
@@ -75,172 +85,11 @@ const LIVE_EVENTS = [
   'loadeddata', 'playing', 'seeked',
 ] as const;
 
-const DECAL_SCALE = 1000;
-
-interface CompiledDecalShape {
-  readonly path: Path2D;
-  readonly fill: string | null;
-  readonly fillRule: CanvasFillRule;
-  readonly stroke: string | null;
-  readonly lineWidth: number;
-  readonly lineCap: CanvasLineCap;
-  readonly lineJoin: CanvasLineJoin;
-}
-
-interface CompiledDecalArt {
-  readonly cutout: Path2D | null;
-  readonly cutoutPathStr: string | null;
-  readonly svg: {
-    readonly tx: number;
-    readonly ty: number;
-    readonly sx: number;
-    readonly sy: number;
-    readonly shapes: readonly CompiledDecalShape[];
-  } | null;
-}
-
-const compiledDecalCache = new WeakMap<Decal, CompiledDecalArt>();
-
-function collectSvgDecalShapes(
-  node: Element,
-  inherited: {
-    fill: string | null;
-    fillRule: CanvasFillRule;
-    stroke: string | null;
-    lineWidth: number;
-    lineCap: CanvasLineCap;
-    lineJoin: CanvasLineJoin;
-  },
-  out: CompiledDecalShape[],
-): void {
-  const rawFill = node.getAttribute('fill');
-  const fill = rawFill === null ? inherited.fill : rawFill === 'none' ? null : rawFill;
-  const rawFillRule = node.getAttribute('fill-rule');
-  const fillRule: CanvasFillRule = rawFillRule === 'evenodd'
-    ? 'evenodd'
-    : rawFillRule === 'nonzero'
-      ? 'nonzero'
-      : inherited.fillRule;
-  const rawStroke = node.getAttribute('stroke');
-  const stroke = rawStroke === null ? inherited.stroke : rawStroke === 'none' ? null : rawStroke;
-  const rawWidth = node.getAttribute('stroke-width');
-  const parsedWidth = rawWidth !== null ? Number(rawWidth) : NaN;
-  const lineWidth = Number.isFinite(parsedWidth) ? parsedWidth : inherited.lineWidth;
-  const rawCap = node.getAttribute('stroke-linecap');
-  const lineCap: CanvasLineCap = rawCap === 'round' || rawCap === 'square' || rawCap === 'butt'
-    ? rawCap
-    : inherited.lineCap;
-  const rawJoin = node.getAttribute('stroke-linejoin');
-  const lineJoin: CanvasLineJoin = rawJoin === 'round' || rawJoin === 'bevel' || rawJoin === 'miter'
-    ? rawJoin
-    : inherited.lineJoin;
-  const style = { fill, fillRule, stroke, lineWidth, lineCap, lineJoin };
-
-  const tag = node.tagName.toLowerCase();
-  if (tag === 'g' || tag === 'svg') {
-    for (const child of node.children) collectSvgDecalShapes(child, style, out);
-    return;
-  }
-
-  let path: Path2D | null = null;
-  if (tag === 'path') {
-    const d = node.getAttribute('d');
-    if (d) path = new Path2D(d);
-  } else if (tag === 'circle') {
-    const cx = Number(node.getAttribute('cx') ?? 0);
-    const cy = Number(node.getAttribute('cy') ?? 0);
-    const r = Number(node.getAttribute('r') ?? 0);
-    if (r > 0) {
-      path = new Path2D();
-      path.arc(cx, cy, r, 0, Math.PI * 2);
-    }
-  } else if (tag === 'ellipse') {
-    const cx = Number(node.getAttribute('cx') ?? 0);
-    const cy = Number(node.getAttribute('cy') ?? 0);
-    const rx = Number(node.getAttribute('rx') ?? 0);
-    const ry = Number(node.getAttribute('ry') ?? 0);
-    if (rx > 0 && ry > 0) {
-      path = new Path2D();
-      path.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
-    }
-  } else if (tag === 'rect') {
-    const x = Number(node.getAttribute('x') ?? 0);
-    const y = Number(node.getAttribute('y') ?? 0);
-    const w = Number(node.getAttribute('width') ?? 0);
-    const h = Number(node.getAttribute('height') ?? 0);
-    if (w > 0 && h > 0) {
-      path = new Path2D();
-      path.rect(x, y, w, h);
-    }
-  } else if (tag === 'polygon' || tag === 'polyline') {
-    const nums = (node.getAttribute('points') ?? '').trim().split(/[\s,]+/).map(Number).filter(Number.isFinite);
-    if (nums.length >= 4) {
-      path = new Path2D();
-      path.moveTo(nums[0], nums[1]);
-      for (let i = 2; i + 1 < nums.length; i += 2) path.lineTo(nums[i], nums[i + 1]);
-      if (tag === 'polygon') path.closePath();
-    }
-  } else if (tag === 'line') {
-    const x1 = Number(node.getAttribute('x1') ?? 0);
-    const y1 = Number(node.getAttribute('y1') ?? 0);
-    const x2 = Number(node.getAttribute('x2') ?? 0);
-    const y2 = Number(node.getAttribute('y2') ?? 0);
-    path = new Path2D();
-    path.moveTo(x1, y1);
-    path.lineTo(x2, y2);
-  }
-
-  if (path && (style.fill || style.stroke)) {
-    out.push({ path, ...style });
-  }
-}
-
-function getCompiledDecal(decal: Decal, cutoutPathStr: string | null): CompiledDecalArt {
-  const cached = compiledDecalCache.get(decal);
-  if (cached && cached.cutoutPathStr === cutoutPathStr) return cached;
-
-  const cutout = cutoutPathStr ? new Path2D(cutoutPathStr) : null;
-  let svg: CompiledDecalArt['svg'] = null;
-  if ('svg' in decal) {
-    const w = decal.width * DECAL_SCALE;
-    const h = decal.height * DECAL_SCALE;
-    const doc = new DOMParser().parseFromString(
-      decal.svg.replaceAll('#14161b', 'currentColor'),
-      'image/svg+xml',
-    );
-    const root = doc.documentElement;
-    const [vx = 0, vy = 0, vw = w, vh = h] = (root.getAttribute('viewBox') ?? '')
-      .trim()
-      .split(/[\s,]+/)
-      .map(Number);
-    const sx = w / (vw || 1);
-    const sy = h / (vh || 1);
-    const shapes: CompiledDecalShape[] = [];
-    collectSvgDecalShapes(
-      root,
-      { fill: 'currentColor', fillRule: 'nonzero', stroke: null, lineWidth: 1, lineCap: 'butt', lineJoin: 'miter' },
-      shapes,
-    );
-    svg = { tx: -w / 2 - vx * sx, ty: -h / 2 - vy * sy, sx, sy, shapes };
-  }
-
-  const compiled: CompiledDecalArt = { cutout, cutoutPathStr, svg };
-  compiledDecalCache.set(decal, compiled);
-  return compiled;
-}
-
-function pointInPoly(x: number, y: number, poly: Float32Array): boolean {
-  let inside = false;
-  const len = poly.length;
-  for (let i = 0, j = len - 2; i < len; j = i, i += 2) {
-    const xi = poly[i], yi = poly[i + 1];
-    const xj = poly[j], yj = poly[j + 1];
-    if (((yi > y) !== (yj > y)) && (x < ((xj - xi) * (y - yi)) / (yj - yi) + xi)) {
-      inside = !inside;
-    }
-  }
-  return inside;
-}
+// Quantized offscreen snapshot sizes (physical px) for HTML stickers so text and
+// vector UI stay Retina-sharp at default zoom and when zoomed in without reallocating
+// on every orbit frame.
+const HTML_SNAP_BUCKETS = [512, 768, 1024, 1440, 2048, 2560] as const;
+const HTML_SNAP_MAX = HTML_SNAP_BUCKETS[HTML_SNAP_BUCKETS.length - 1];
 
 export function isHtmlInCanvasSupported(): boolean {
   return typeof CanvasRenderingContext2D !== 'undefined'
@@ -271,6 +120,8 @@ export function attachHtmlInCanvas(
   onRoundedBevelsChange?: (enabled: boolean) => void,
   getShadowScene?: () => ShadowScene,
   getHtmlStickerScene?: () => HtmlStickerScene,
+  getShaderOverlaySource?: () => ShaderOverlaySource | null,
+  cubeBridge?: StickerCubeBridge,
 ): HtmlInCanvasController {
   const supported = isHtmlInCanvasSupported();
   let mode: HtmlInCanvasMode = 'always';
@@ -320,6 +171,9 @@ export function attachHtmlInCanvas(
   let disposeHtmlProperties: (() => void) | null = null;
   let disposeHtmlScripts: (() => void) | null = null;
   let disposeHtmlImages: (() => void) | null = null;
+  let disposeHtmlCubeApi: (() => void) | null = null;
+  let unsubHtmlCubeState: (() => void) | null = null;
+  let htmlCubeBinder: HtmlCubeStateBinder | null = null;
   let lastHtmlScene: HtmlStickerScene | null = null;
   let activeStickerKey: string | null = null;
   const trustedScriptHtml = new Set<string>();
@@ -462,6 +316,11 @@ export function attachHtmlInCanvas(
   const clearHtmlRuntime = (): void => {
     disposeHtmlScripts?.();
     disposeHtmlScripts = null;
+    disposeHtmlCubeApi?.();
+    disposeHtmlCubeApi = null;
+    unsubHtmlCubeState?.();
+    unsubHtmlCubeState = null;
+    htmlCubeBinder = null;
     disposeHtmlProperties?.();
     disposeHtmlProperties = null;
     disposeHtmlImages?.();
@@ -617,6 +476,26 @@ export function attachHtmlInCanvas(
     mountedHtmlRootEl = mounted.rootEl;
     disposeHtmlImages = prepareCanvasImages(shadow);
 
+    // Bind live Ghost Cube discrete attributes (`data-cube-*`), opt-in continuous
+    // CSS custom properties (`--cube-*`), and read-only JS `ghostCube` API.
+    let scopedCubeApi: ReturnType<StickerCubeBridge['createScopedApi']> | null = null;
+    if (cubeBridge && htmlHost) {
+      const usedContinuous = detectContinuousCubeCssVars(html);
+      htmlCubeBinder = createHtmlCubeStateBinder(
+        [htmlHost, mounted.htmlEl, mounted.rootEl],
+        mounted.htmlEl,
+        usedContinuous,
+      );
+      htmlCubeBinder.sync(cubeBridge.state);
+      unsubHtmlCubeState = cubeBridge.onUpdate(() => {
+        if (htmlCubeBinder?.sync(cubeBridge.state)) markHtmlDirty();
+      });
+      if (mounted.scripts.length > 0 || mounted.externalScripts.length > 0) {
+        scopedCubeApi = cubeBridge.createScopedApi();
+        disposeHtmlCubeApi = scopedCubeApi.dispose;
+      }
+    }
+
     htmlMo = new MutationObserver(() => markHtmlDirty());
     htmlMo.observe(shadow, { subtree: true, childList: true, attributes: true, characterData: true });
 
@@ -624,6 +503,7 @@ export function attachHtmlInCanvas(
       disposeHtmlScripts = runHtmlStickerScripts(shadow, mounted, mounted.scripts, {
         onRequestPaint: markHtmlDirty,
         measureFlat: measureFlatHtml,
+        cubeApi: scopedCubeApi?.api,
       });
     }
 
@@ -834,12 +714,53 @@ export function attachHtmlInCanvas(
     markHtmlDirty();
   };
 
-  const ensureHtmlSnapshot = (host: HTMLDivElement): HTMLCanvasElement | null => {
-    if (!canvas || !ctx) return null;
+  const computeTargetHtmlSnapSize = (
+    scene: HtmlStickerScene,
+    baseW: number,
+    baseH: number,
+    currentSize: number,
+  ): number => {
+    const baseMax = Math.max(baseW, baseH);
+    if (!canvas || !scene.viewW || !scene.viewH) {
+      return Math.min(HTML_SNAP_MAX, Math.max(HTML_SNAP_BUCKETS[0], baseMax));
+    }
+    const scaleX = canvas.width / scene.viewW;
+    const scaleY = canvas.height / scene.viewH;
+    let maxFacePhys = 0;
+    for (let i = 0; i < scene.draws.length; i++) {
+      const d = scene.draws[i];
+      if (d.isBack || d.poly.length < 6) continue;
+      const fw = STICKER_TEX_SIZE * Math.hypot(d.a * scaleX, d.b * scaleY);
+      const fh = STICKER_TEX_SIZE * Math.hypot(d.c * scaleX, d.d * scaleY);
+      if (fw > maxFacePhys) maxFacePhys = fw;
+      if (fh > maxFacePhys) maxFacePhys = fh;
+    }
+    // Hysteresis prevents reallocating/re-capturing while orbiting at a fixed zoom.
+    if (
+      currentSize >= baseMax
+      && currentSize >= maxFacePhys * 1.05
+      && (currentSize <= maxFacePhys * 2.1 || currentSize <= HTML_SNAP_BUCKETS[0])
+    ) {
+      return currentSize;
+    }
+    const desired = Math.min(HTML_SNAP_MAX, Math.max(baseMax, maxFacePhys * 1.25));
+    for (let i = 0; i < HTML_SNAP_BUCKETS.length; i++) {
+      if (HTML_SNAP_BUCKETS[i] >= desired) return HTML_SNAP_BUCKETS[i];
+    }
+    return HTML_SNAP_MAX;
+  };
+
+  const ensureHtmlSnapshot = (host: HTMLDivElement, scene: HtmlStickerScene): HTMLCanvasElement | null => {
+    if (!canvas || !ctx || canvas.width <= 0 || canvas.height <= 0) return null;
     const defSize = canvas.getElementImageDefaultSize?.(host);
-    const w = Math.round(defSize && defSize.width > 0 ? defSize.width : STICKER_TEX_SIZE * (window.devicePixelRatio || 1));
-    const h = Math.round(defSize && defSize.height > 0 ? defSize.height : STICKER_TEX_SIZE * (window.devicePixelRatio || 1));
-    if (w <= 0 || h <= 0 || canvas.width < w || canvas.height < h) return null;
+    const baseW = Math.round(defSize && defSize.width > 0 ? defSize.width : STICKER_TEX_SIZE * (window.devicePixelRatio || 1));
+    const baseH = Math.round(defSize && defSize.height > 0 ? defSize.height : STICKER_TEX_SIZE * (window.devicePixelRatio || 1));
+    if (baseW <= 0 || baseH <= 0) return null;
+
+    const currentSize = htmlCacheReady && htmlCacheCanvas ? htmlCacheCanvas.width : 0;
+    const snapSize = computeTargetHtmlSnapSize(scene, baseW, baseH, currentSize);
+    const w = snapSize;
+    const h = snapSize;
 
     if (!htmlCacheCanvas || !htmlCacheCtx) {
       htmlCacheCanvas = document.createElement('canvas');
@@ -857,10 +778,21 @@ export function attachHtmlInCanvas(
     if (!htmlCacheCtx) return null;
 
     if (htmlSnapshotDirty || !htmlCacheReady) {
-      ctx.reset();
-      ctx.drawElementImage(host, 0, 0, { preserveElementGeometry: true });
+      const capScaleX = w / baseW;
+      const capScaleY = h / baseH;
       htmlCacheCtx.clearRect(0, 0, w, h);
-      htmlCacheCtx.drawImage(canvas, 0, 0, w, h, 0, 0, w, h);
+      // Capture in a single pass when the snapshot fits in `canvas`, or tile cleanly when
+      // zoomed way in on a shorter viewport so text stays full vector sharpness up to 2560px.
+      for (let ty = 0; ty < h; ty += canvas.height) {
+        const tileH = Math.min(canvas.height, h - ty);
+        for (let tx = 0; tx < w; tx += canvas.width) {
+          const tileW = Math.min(canvas.width, w - tx);
+          ctx.reset();
+          ctx.setTransform(capScaleX, 0, 0, capScaleY, -tx, -ty);
+          ctx.drawElementImage(host, 0, 0, { preserveElementGeometry: true });
+          htmlCacheCtx.drawImage(canvas, 0, 0, tileW, tileH, tx, ty, tileW, tileH);
+        }
+      }
       htmlSnapshotDirty = false;
       htmlCacheReady = true;
       notifySnapshotListeners();
@@ -875,248 +807,40 @@ export function attachHtmlInCanvas(
     const host = htmlHost;
     const scaleX = cv.width / scene.viewW;
     const scaleY = cv.height / scene.viewH;
-    // `drawElementImage` renders the element at its physical device-pixel bitmap size
-    // (`getElementImageDefaultSize`, e.g. 480×480 on 2× Retina), so divide the 2×2 linear
-    // transform by the element's device-pixel ratio to map 240×240 CSS px 1:1 onto the face.
-    const defSize = cv.getElementImageDefaultSize?.(host);
-    const elemScaleX = defSize && defSize.width > 0 ? defSize.width / STICKER_TEX_SIZE : scaleX;
-    const elemScaleY = defSize && defSize.height > 0 ? defSize.height / STICKER_TEX_SIZE : scaleY;
+    // Map the snapshot's actual pixel dimensions (or the element's default device-pixel
+    // size on direct fallback) 1:1 onto the 240×240 sticker texture coordinate space.
+    const defSize = snapshot ? null : cv.getElementImageDefaultSize?.(host);
+    const elemScaleX = snapshot
+      ? snapshot.width / STICKER_TEX_SIZE
+      : (defSize && defSize.width > 0 ? defSize.width / STICKER_TEX_SIZE : scaleX);
+    const elemScaleY = snapshot
+      ? snapshot.height / STICKER_TEX_SIZE
+      : (defSize && defSize.height > 0 ? defSize.height / STICKER_TEX_SIZE : scaleY);
     const uxScale = scaleX / elemScaleX;
     const uyScale = scaleY / elemScaleX;
     const vxScale = scaleX / elemScaleY;
     const vyScale = scaleY / elemScaleY;
-    const ox = scene.originX;
-    const oy = scene.originY;
-    const { draws, decals, occluders } = scene;
-    let activeDraw: HtmlStickerDraw | null = null;
 
-    const clipOutPoly = (op: Float32Array): void => {
-      c2d.beginPath();
-      c2d.rect(0, 0, cv.width, cv.height);
-      c2d.moveTo((op[0] + ox) * scaleX, (op[1] + oy) * scaleY);
-      for (let m = 2; m < op.length; m += 2) {
-        c2d.lineTo((op[m] + ox) * scaleX, (op[m + 1] + oy) * scaleY);
-      }
-      c2d.closePath();
-      c2d.clip('evenodd');
-    };
-
-    const blitSticker = (a: number, b: number, c: number, dMat: number, e: number, f: number): void => {
-      c2d.setTransform(
-        a * uxScale, b * uyScale,
-        c * vxScale, dMat * vyScale,
-        (e + ox) * scaleX, (f + oy) * scaleY,
-      );
-      if (snapshot) {
-        c2d.drawImage(snapshot, 0, 0);
-      } else {
-        c2d.drawElementImage(host, 0, 0, { preserveElementGeometry: true });
-      }
-    };
-
-    for (let i = 0; i < draws.length; i++) {
-      const d = draws[i];
-      if (!d.isBack && activeStickerKey && `${d.pieceIndex}:${d.faceIndex}` === activeStickerKey) {
-        activeDraw = d;
-      }
-
-      // Draw folded 3D sidewalls first so the top polygon cleanly seals the crease tuck.
-      const walls = d.walls;
-      if (walls && walls.length > 0) {
-        for (let wi = 0; wi < walls.length; wi++) {
-          const w = walls[wi];
-          const wp = w.poly;
-          if (wp.length < 6) continue;
-          ctx.save();
-          if (d.opacity < 0.999) ctx.globalAlpha = d.opacity;
-
-          ctx.beginPath();
-          ctx.moveTo((wp[0] + ox) * scaleX, (wp[1] + oy) * scaleY);
-          for (let j = 2; j < wp.length; j += 2) {
-            ctx.lineTo((wp[j] + ox) * scaleX, (wp[j + 1] + oy) * scaleY);
-          }
-          ctx.closePath();
-          ctx.clip();
-
-          // Mask out closer pieces (and for back-peeking rims, own piece's plastic body hull).
-          for (let k = occluders.length - 1; k >= 0; k--) {
-            const occ = occluders[k];
-            if (occ.orderIndex < d.orderIndex) break;
-            if (occ.orderIndex === d.orderIndex) {
-              if (d.isBack && occ.bodyPoly && occ.bodyPoly.length >= 6) {
-                clipOutPoly(occ.bodyPoly);
-              }
-              break;
-            }
-            if (occ.maxX < w.minX || occ.minX > w.maxX || occ.maxY < w.minY || occ.minY > w.maxY) continue;
-            if (occ.poly.length >= 6) clipOutPoly(occ.poly);
-          }
-
-          blitSticker(w.a, w.b, w.c, w.d, w.e, w.f);
-
-          if (w.shadeAlpha > 0.005) {
-            ctx.setTransform(1, 0, 0, 1, 0, 0);
-            ctx.fillStyle = w.shadeFill === '#fff'
-              ? `rgba(255,255,255,${w.shadeAlpha.toFixed(3)})`
-              : `rgba(0,0,0,${w.shadeAlpha.toFixed(3)})`;
-            ctx.fillRect(
-              (w.minX + ox) * scaleX - 1,
-              (w.minY + oy) * scaleY - 1,
-              (w.maxX - w.minX) * scaleX + 2,
-              (w.maxY - w.minY) * scaleY + 2,
-            );
-          }
-          ctx.restore();
-        }
-      }
-
-      const poly = d.poly;
-      if (d.isBack || poly.length < 6) continue;
-
-      ctx.save();
-      if (d.opacity < 0.999) ctx.globalAlpha = d.opacity;
-
-      // Clip to the rounded sticker polygon.
-      ctx.beginPath();
-      ctx.moveTo((poly[0] + ox) * scaleX, (poly[1] + oy) * scaleY);
-      for (let j = 2; j < poly.length; j += 2) {
-        ctx.lineTo((poly[j] + ox) * scaleX, (poly[j + 1] + oy) * scaleY);
-      }
-      ctx.closePath();
-      ctx.clip();
-
-      // Mask out each closer piece silhouette individually: combining multiple overlapping
-      // occluders in one `evenodd` path flips parity back to visible wherever two foreground
-      // pieces overlap each other on screen.
-      for (let k = occluders.length - 1; k >= 0; k--) {
-        const occ = occluders[k];
-        if (occ.orderIndex <= d.orderIndex) break;
-        if (occ.maxX < d.minX || occ.minX > d.maxX || occ.maxY < d.minY || occ.minY > d.maxY) continue;
-        if (occ.poly.length >= 6) clipOutPoly(occ.poly);
-      }
-
-      // Clone the single live HTML element onto this sticker using its exact 2D affine UV matrix.
-      blitSticker(d.a, d.b, d.c, d.d, d.e, d.f);
-
-      // Apply subtle directional 3D face shading matching the rest of the cube.
-      if (d.lit < 0.72 || d.lit > 0.78) {
-        ctx.setTransform(1, 0, 0, 1, 0, 0);
-        if (d.lit < 0.72) {
-          const alpha = ((0.72 - d.lit) / 0.72) * 0.30;
-          ctx.fillStyle = `rgba(0,0,0,${alpha.toFixed(3)})`;
-        } else {
-          const alpha = ((d.lit - 0.78) / 0.22) * 0.065;
-          ctx.fillStyle = `rgba(255,255,255,${alpha.toFixed(3)})`;
-        }
-        ctx.fillRect(
-          (d.minX + ox) * scaleX - 1,
-          (d.minY + oy) * scaleY - 1,
-          (d.maxX - d.minX) * scaleX + 2,
-          (d.maxY - d.minY) * scaleY + 2,
+    const activeDraw = drawStickerSceneOverlays(
+      c2d,
+      cv,
+      scene,
+      (ctx2, a, b, c, dMat, e, f, ox, oy, sx, sy) => {
+        ctx2.imageSmoothingEnabled = true;
+        ctx2.imageSmoothingQuality = 'high';
+        ctx2.setTransform(
+          a * uxScale, b * uyScale,
+          c * vxScale, dMat * vyScale,
+          (e + ox) * sx, (f + oy) * sy,
         );
-      }
-      ctx.restore();
-    }
-
-    // Draw logo decals on top of the HTML stickers with matching piece occlusion and vinyl film.
-    for (let i = 0; i < decals.length; i++) {
-      const item: HtmlStickerDecalDraw = decals[i];
-      const art = getCompiledDecal(item.decal, item.cutoutPath);
-      c2d.save();
-      c2d.setTransform(1, 0, 0, 1, 0, 0);
-      if (item.opacity < 0.999) c2d.globalAlpha = item.opacity;
-
-      for (let k = occluders.length - 1; k >= 0; k--) {
-        const occ = occluders[k];
-        if (occ.orderIndex <= item.orderIndex) break;
-        if (occ.maxX < item.minX || occ.minX > item.maxX || occ.maxY < item.minY || occ.minY > item.maxY) continue;
-        if (occ.poly.length >= 6) clipOutPoly(occ.poly);
-      }
-
-      c2d.setTransform(
-        item.a * scaleX,
-        item.b * scaleY,
-        item.c * scaleX,
-        item.d * scaleY,
-        (item.e + ox) * scaleX,
-        (item.f + oy) * scaleY,
-      );
-
-      if (art.cutout) {
-        if (item.filmColor) {
-          c2d.fillStyle = item.filmColor;
-          c2d.fill(art.cutout);
+        if (snapshot) {
+          ctx2.drawImage(snapshot, 0, 0);
+        } else {
+          (ctx2 as DrawElementContext2D).drawElementImage(host, 0, 0, { preserveElementGeometry: true });
         }
-        if (item.sheenStop0 > 0.0005 || item.sheenStop1 > 0.0005 || item.sheenStop2 > 0.0005) {
-          const r = item.cutoutRadius;
-          const grad = c2d.createLinearGradient(item.dx * r, item.dy * r, -item.dx * r, -item.dy * r);
-          grad.addColorStop(0, `rgba(255,255,255,${item.sheenStop0.toFixed(3)})`);
-          grad.addColorStop(0.52, `rgba(255,255,255,${item.sheenStop1.toFixed(3)})`);
-          grad.addColorStop(1, `rgba(235,230,220,${item.sheenStop2.toFixed(3)})`);
-          c2d.fillStyle = grad;
-          c2d.fill(art.cutout);
-        }
-        if (item.shadowStroke || item.highlightStroke) {
-          c2d.save();
-          c2d.clip(art.cutout);
-          c2d.lineWidth = 5.5;
-          c2d.lineJoin = 'round';
-          const bevel = 3.0;
-          if (item.shadowStroke) {
-            c2d.save();
-            c2d.translate(item.dx * bevel, item.dy * bevel);
-            c2d.strokeStyle = item.shadowStroke;
-            c2d.stroke(art.cutout);
-            c2d.restore();
-          }
-          if (item.highlightStroke) {
-            c2d.save();
-            c2d.translate(-item.dx * bevel, -item.dy * bevel);
-            c2d.strokeStyle = item.highlightStroke;
-            c2d.stroke(art.cutout);
-            c2d.restore();
-          }
-          c2d.restore();
-        }
-        if (item.edgeStroke) {
-          c2d.lineWidth = 2.2;
-          c2d.lineJoin = 'round';
-          c2d.strokeStyle = item.edgeStroke;
-          c2d.stroke(art.cutout);
-        }
-      }
-
-      if (art.svg) {
-        c2d.save();
-        c2d.transform(art.svg.sx, 0, 0, art.svg.sy, art.svg.tx, art.svg.ty);
-        for (let s = 0; s < art.svg.shapes.length; s++) {
-          const shape = art.svg.shapes[s];
-          if (shape.fill) {
-            c2d.fillStyle = shape.fill === 'currentColor' ? item.color : shape.fill;
-            c2d.fill(shape.path, shape.fillRule);
-          }
-          if (shape.stroke) {
-            c2d.strokeStyle = shape.stroke === 'currentColor' ? item.color : shape.stroke;
-            c2d.lineWidth = shape.lineWidth;
-            c2d.lineCap = shape.lineCap;
-            c2d.lineJoin = shape.lineJoin;
-            c2d.stroke(shape.path);
-          }
-        }
-        c2d.restore();
-      } else if ('text' in item.decal) {
-        c2d.fillStyle = item.color;
-        c2d.textAlign = 'center';
-        c2d.textBaseline = 'middle';
-        const fontSize = item.decal.size * DECAL_SCALE;
-        c2d.font = item.decal.style === 'wordmark'
-          ? `900 ${fontSize}px "Arial Black", "Helvetica Neue", Arial, sans-serif`
-          : `700 ${fontSize}px "Snell Roundhand", "Segoe Script", "Brush Script MT", cursive`;
-        c2d.fillText(item.decal.text, 0, 0);
-      }
-
-      c2d.restore();
-    }
+      },
+      { trackKey: activeStickerKey },
+    );
 
     // Keep the native interaction target locked to the hovered/focused sticker (or front-most default).
     applyHtmlStickerGeometry(activeDraw, scene);
@@ -1141,7 +865,7 @@ export function attachHtmlInCanvas(
         htmlNeedsRetry = true;
       } else {
         try {
-          htmlSnapshot = ensureHtmlSnapshot(htmlHost);
+          htmlSnapshot = ensureHtmlSnapshot(htmlHost, htmlScene);
         } catch (snapErr) {
           if (snapErr instanceof DOMException && snapErr.name === 'InvalidStateError') {
             htmlSnapshotDirty = true;
@@ -1178,6 +902,21 @@ export function attachHtmlInCanvas(
               throw htmlErr;
             }
           }
+        }
+      } else if (htmlScene?.shader) {
+        const shaderSrc = getShaderOverlaySource?.() ?? null;
+        if (shaderSrc) {
+          const blit = makeShaderBitmapBlit(
+            shaderSrc.canvas,
+            shaderSrc.aspect,
+            shaderSrc.faceAtlas,
+            shaderSrc.tileW,
+            shaderSrc.tileH,
+            shaderSrc.mapping,
+            shaderSrc.atlasCols,
+            shaderSrc.slotByDraw,
+          );
+          drawStickerSceneOverlays(ctx, canvas, htmlScene, blit, { focusedKey: shaderSrc.focusedKey });
         }
       }
 

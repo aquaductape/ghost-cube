@@ -87,9 +87,10 @@
   .decal .script { font-family: "Snell Roundhand", "Segoe Script", "Brush Script MT", cursive; font-weight: 700; }
 }
 
-/* When HTML-in-Canvas composites live HTML stickers, decals are drawn as crisp
-   vector overlays on top of the HTML stickers so they aren't covered or doubled. */
-:root[data-html-in-canvas="active"] #cube[data-html-sticker="true"] .decal {
+/* When HTML-in-Canvas or the WebGL shader overlay composites live stickers, decals are drawn
+   as crisp vector overlays on top of the stickers so they aren't covered or doubled. */
+:root[data-html-in-canvas="active"] #cube[data-html-sticker="true"] .decal,
+#cube[data-shader-sticker="true"] .decal {
   display: none;
 }
 
