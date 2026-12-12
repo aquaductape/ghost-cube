@@ -45,13 +45,18 @@ const ONE_FINGER_ZOOM_SPEED = 0.006;   // log-zoom per vertical pixel (down zoom
 // and the double-tap, hold and drag sideways (roll). A thumb only reaches so
 // far, so each repeated quickly the same way turns the puzzle further: one
 // starting within THUMB_STREAK_MS of the last one lifting, and going the same
-// way, adds THUMB_GAIN_STEP to the gain, up to THUMB_GAIN_MAX. A single drag is
-// unchanged; a pause, a drag the other way, a tap, or a double-tap drag that
-// only zooms starts over at 1×. Zoom, two fingers and the mouse are unchanged.
+// way, adds to the gain, up to THUMB_GAIN_MAX: a roll THUMB_GAIN_STEP; a spin
+// more the sooner it follows the last, from THUMB_SPIN_STEP_FAST for one within
+// THUMB_SPIN_FAST_MS down to THUMB_SPIN_STEP_SLOW at THUMB_STREAK_MS. A single
+// drag is unchanged; a pause, a drag the other way, a tap, or a double-tap drag
+// that only zooms starts over at 1×. Zoom, two fingers and the mouse are unchanged.
 const THUMB_STREAK_MS = 900;           // max gap (ms) from one drag's lift to the next one's press
 const THUMB_STREAK_MIN_PX = 24;        // travel (px) for a drag to count toward a streak
-const THUMB_GAIN_STEP = 0.75;          // 1×, 1.75×, 2.5×, 3.25×, then 4×
+const THUMB_GAIN_STEP = 0.75;          // roll: 1×, 1.75×, 2.5×, 3.25×, then 4×
 const THUMB_GAIN_MAX = 4;
+const THUMB_SPIN_FAST_MS = 150;        // spin gap (ms) at or under which a step is the most
+const THUMB_SPIN_STEP_FAST = 1.5;      // spin: 1×, 2.5×, then 4× when swiped as fast as that
+const THUMB_SPIN_STEP_SLOW = 0.25;     // ...and 1×, 1.25×, 1.5×... with a gap of THUMB_STREAK_MS
 // The touch double-tap roll's own speed, before any streak: twice the mouse's,
 // as a thumb's drag is short. A streak's gain multiplies it.
 const THUMB_ROLL_SPEED = 2;
@@ -180,8 +185,9 @@ const axisWeight = (minor: number, major: number): number => {
 // `tap` marks a primary single-pointer press (touch or mouse/trackpad) that can
 // still qualify as press 1 of a double-tap/click-and-drag zoom when lifted cleanly.
 // `spin` marks a one-finger touch press on the background, with the gain its
-// spin streak gives it (see THUMB_STREAK_MS), the way that streak went, how far
-// it has moved, and whether its own way has been compared with the streak's yet.
+// spin streak and the gap since that streak's last swipe give it (see
+// THUMB_STREAK_MS), the way that streak went, how far it has moved, and
+// whether its own way has been compared with the streak's yet.
 type ThumbSpin = { gain: number; dir: Vec2 | null; moved: Vec2; checked: boolean };
 type Press = { start: Vec2; background?: boolean; tap?: { at: number; xy: Vec2; touch: boolean }; spin?: ThumbSpin } & (
   | { mode: 'orbit' | 'twist' | 'idle' | 'pinched' }
@@ -399,27 +405,34 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     }
   };
 
-  // One-thumb roll and spin streaks: how many in a row have gone the same
-  // way, which way, and when the last one lifted.
+  // One-thumb roll and spin streaks: how many rolls in a row have gone the
+  // same way (for a spin, the gain its last swipe had), which way, and when
+  // the last one lifted.
   const thumbGain = (count: number) => Math.min(THUMB_GAIN_MAX, 1 + THUMB_GAIN_STEP * count);
+  // What a spin adds to its streak's gain, more the shorter the gap since the last one lifted.
+  const spinStep = (gap: number) => {
+    const t = Math.min(1, Math.max(0, (gap - THUMB_SPIN_FAST_MS) / (THUMB_STREAK_MS - THUMB_SPIN_FAST_MS)));
+    return THUMB_SPIN_STEP_FAST + (THUMB_SPIN_STEP_SLOW - THUMB_SPIN_STEP_FAST) * t;
+  };
   let thumbStreak = { count: 0, dir: 0, endAt: 0 };
-  let spinStreak: { count: number; dir: Vec2; endAt: number } = { count: 0, dir: [0, 0], endAt: 0 };
+  let spinStreak: { gain: number; dir: Vec2; endAt: number } = { gain: 0, dir: [0, 0], endAt: 0 };
   const thumbTrack = (now: number): ZoomTrack => {
     if (!thumbStreak.count || now - thumbStreak.endAt > THUMB_STREAK_MS) return newZoomTrack(1, 0, THUMB_ROLL_SPEED);
     return newZoomTrack(thumbGain(thumbStreak.count), thumbStreak.dir, THUMB_ROLL_SPEED);
   };
   const thumbSpin = (now: number): ThumbSpin => {
-    const live = spinStreak.count > 0 && now - spinStreak.endAt <= THUMB_STREAK_MS;
-    return { gain: live ? thumbGain(spinStreak.count) : 1, dir: live ? spinStreak.dir : null, moved: [0, 0], checked: !live };
+    const gap = now - spinStreak.endAt;
+    const live = spinStreak.gain > 0 && gap <= THUMB_STREAK_MS;
+    const gain = live ? Math.min(THUMB_GAIN_MAX, spinStreak.gain + spinStep(gap)) : 1;
+    return { gain, dir: live ? spinStreak.dir : null, moved: [0, 0], checked: !live };
   };
   const endThumbSpin = (spin: ThumbSpin, movement: Vec2, now: number) => {
     const dist = Math.hypot(movement[0], movement[1]);
     if (dist < THUMB_STREAK_MIN_PX) {
-      spinStreak = { count: 0, dir: [0, 0], endAt: 0 };
+      spinStreak = { gain: 0, dir: [0, 0], endAt: 0 };
       return;
     }
-    const kept = spin.gain > 1;
-    spinStreak = { count: kept ? spinStreak.count + 1 : 1, dir: [movement[0] / dist, movement[1] / dist], endAt: now };
+    spinStreak = { gain: spin.gain, dir: [movement[0] / dist, movement[1] / dist], endAt: now };
   };
   // A thumb spin's step, scaled by its streak's gain once it has shown it goes the streak's way.
   const thumbSpinStep = (spin: ThumbSpin, dx: number, dy: number) => {
@@ -804,7 +817,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     clearTwoFingerZoomState();
     lastTap = null;
     thumbStreak = { count: 0, dir: 0, endAt: 0 };
-    spinStreak = { count: 0, dir: [0, 0], endAt: 0 };
+    spinStreak = { gain: 0, dir: [0, 0], endAt: 0 };
     spinning = false;
     gliding = false;
     trail = [];
