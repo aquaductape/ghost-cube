@@ -52,6 +52,9 @@ const THUMB_STREAK_MS = 900;           // max gap (ms) from one drag's lift to t
 const THUMB_STREAK_MIN_PX = 24;        // travel (px) for a drag to count toward a streak
 const THUMB_GAIN_STEP = 0.75;          // 1×, 1.75×, 2.5×, 3.25×, then 4×
 const THUMB_GAIN_MAX = 4;
+// The touch double-tap roll's own speed, before any streak: twice the mouse's,
+// as a thumb's drag is short. A streak's gain multiplies it.
+const THUMB_ROLL_SPEED = 2;
 const THUMB_DIR_PX = 8;                // spin travel (px) before its way is compared with the streak's
 const THUMB_SAME_WAY = 0.5;            // cos 60°: a spin within this of the streak's way keeps it
 // Continuous near-axis snap for simultaneous vertical zoom + horizontal
@@ -149,14 +152,16 @@ interface ZoomTrack {
   vy: number;
   travel: number;
   lastAt: number;
-  // Roll multiplier (a one-thumb streak's), the way the streak has been
-  // rolling (0: none), and the sideways pixels rolled so far, unscaled.
+  // Roll speed (THUMB_ROLL_SPEED for a thumb), the multiplier a one-thumb
+  // streak gives it, the way the streak has been rolling (0: none), and the
+  // sideways pixels rolled so far, unscaled.
+  rollSpeed: number;
   rollGain: number;
   rollDir: number;
   rolled: number;
 }
-const newZoomTrack = (rollGain = 1, rollDir = 0): ZoomTrack => (
-  { zooming: false, rolling: false, vx: 0, vy: 0, travel: 0, lastAt: 0, rollGain, rollDir, rolled: 0 }
+const newZoomTrack = (rollGain = 1, rollDir = 0, rollSpeed = 1): ZoomTrack => (
+  { zooming: false, rolling: false, vx: 0, vy: 0, travel: 0, lastAt: 0, rollSpeed, rollGain, rollDir, rolled: 0 }
 );
 const axisWeight = (minor: number, major: number): number => {
   if (major <= 1e-6) return 1;
@@ -390,7 +395,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       // A streak's gain holds only if this roll sets off the way the streak went.
       if (!track.rolled && track.rollDir && Math.sign(dx) !== track.rollDir) track.rollGain = 1;
       track.rolled += dx * rollW;
-      cube.turnView(dx * rollW * track.rollGain * TURNTABLE_SPEED);
+      cube.turnView(dx * rollW * track.rollSpeed * track.rollGain * TURNTABLE_SPEED);
     }
   };
 
@@ -400,8 +405,8 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
   let thumbStreak = { count: 0, dir: 0, endAt: 0 };
   let spinStreak: { count: number; dir: Vec2; endAt: number } = { count: 0, dir: [0, 0], endAt: 0 };
   const thumbTrack = (now: number): ZoomTrack => {
-    if (!thumbStreak.count || now - thumbStreak.endAt > THUMB_STREAK_MS) return newZoomTrack();
-    return newZoomTrack(thumbGain(thumbStreak.count), thumbStreak.dir);
+    if (!thumbStreak.count || now - thumbStreak.endAt > THUMB_STREAK_MS) return newZoomTrack(1, 0, THUMB_ROLL_SPEED);
+    return newZoomTrack(thumbGain(thumbStreak.count), thumbStreak.dir, THUMB_ROLL_SPEED);
   };
   const thumbSpin = (now: number): ThumbSpin => {
     const live = spinStreak.count > 0 && now - spinStreak.endAt <= THUMB_STREAK_MS;
