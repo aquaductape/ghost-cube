@@ -1,7 +1,8 @@
 // Pointer and keyboard input.
 //   drag a piece        twist the layer you grabbed (snaps to the nearest rest), which layer
 //                       being chosen in one of PICK_MODES
-//   drag the background spin the whole puzzle (Steady turntable)
+//   drag the background spin the whole puzzle (Steady turntable); with one thumb on a
+//                       touch screen, swiping again quickly the same way spins it further each time
 //   wheel button        held down, drag anywhere to spin it the same way, pieces too
 //   two fingers         pinch to zoom, turn to turn the puzzle on the screen, drag to spin it
 //   double-tap / click & drag  hold second press and drag vertically to zoom, horizontally to turn on screen;
@@ -40,16 +41,19 @@ const DOUBLE_TAP_MS = 320;       // max gap (ms) from tap 1 release to tap 2 pre
 const DOUBLE_TAP_DIST = 48;      // max distance (px) between touch tap 1 and tap 2
 const DOUBLE_CLICK_DIST = 24;    // max distance (px) between mouse/trackpad click 1 and click 2
 const ONE_FINGER_ZOOM_SPEED = 0.006;   // log-zoom per vertical pixel (down zooms in, up zooms out)
-// One-thumb roll (touch double-tap, hold and drag sideways). A thumb only
-// reaches so far, so the gesture repeated quickly the same way turns the
-// puzzle further each time: starting within THUMB_STREAK_MS of the last one
-// ending, and rolling the same way, adds THUMB_GAIN_STEP to the roll's gain,
-// up to THUMB_GAIN_MAX. A pause, a roll the other way, or a gesture that only
-// zooms starts over at 1×. Zoom, two fingers and the mouse are unchanged.
-const THUMB_STREAK_MS = 900;           // max gap (ms) from one roll's lift to the next roll's hold
-const THUMB_STREAK_MIN_PX = 24;        // sideways roll travel (px) for a gesture to count toward a streak
+// One thumb on a touch screen: a single-finger drag on the background (spin)
+// and the double-tap, hold and drag sideways (roll). A thumb only reaches so
+// far, so each repeated quickly the same way turns the puzzle further: one
+// starting within THUMB_STREAK_MS of the last one lifting, and going the same
+// way, adds THUMB_GAIN_STEP to the gain, up to THUMB_GAIN_MAX. A single drag is
+// unchanged; a pause, a drag the other way, a tap, or a double-tap drag that
+// only zooms starts over at 1×. Zoom, two fingers and the mouse are unchanged.
+const THUMB_STREAK_MS = 900;           // max gap (ms) from one drag's lift to the next one's press
+const THUMB_STREAK_MIN_PX = 24;        // travel (px) for a drag to count toward a streak
 const THUMB_GAIN_STEP = 0.75;          // 1×, 1.75×, 2.5×, 3.25×, then 4×
 const THUMB_GAIN_MAX = 4;
+const THUMB_DIR_PX = 8;                // spin travel (px) before its way is compared with the streak's
+const THUMB_SAME_WAY = 0.5;            // cos 60°: a spin within this of the streak's way keeps it
 // Continuous near-axis snap for simultaneous vertical zoom + horizontal
 // screen-roll (single-finger double-tap/click & drag, two-finger tap & slide,
 // double right-click & drag): moving within ±18° of X rolls only, within ±18°
@@ -170,7 +174,11 @@ const axisWeight = (minor: number, major: number): number => {
 // background, and has yet to say so when it ends (see `spun`).
 // `tap` marks a primary single-pointer press (touch or mouse/trackpad) that can
 // still qualify as press 1 of a double-tap/click-and-drag zoom when lifted cleanly.
-type Press = { start: Vec2; background?: boolean; tap?: { at: number; xy: Vec2; touch: boolean } } & (
+// `spin` marks a one-finger touch press on the background, with the gain its
+// spin streak gives it (see THUMB_STREAK_MS), the way that streak went, how far
+// it has moved, and whether its own way has been compared with the streak's yet.
+type ThumbSpin = { gain: number; dir: Vec2 | null; moved: Vec2; checked: boolean };
+type Press = { start: Vec2; background?: boolean; tap?: { at: number; xy: Vec2; touch: boolean }; spin?: ThumbSpin } & (
   | { mode: 'orbit' | 'twist' | 'idle' | 'pinched' }
   | { mode: 'zoom'; track: ZoomTrack; touch: boolean }
   | { mode: 'pending'; piece: number; face: number; point: Vec3 }
@@ -386,12 +394,41 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     }
   };
 
-  // One-thumb roll streak: how many rolls in a row have gone the same way,
-  // which way, and when the last one lifted.
+  // One-thumb roll and spin streaks: how many in a row have gone the same
+  // way, which way, and when the last one lifted.
+  const thumbGain = (count: number) => Math.min(THUMB_GAIN_MAX, 1 + THUMB_GAIN_STEP * count);
   let thumbStreak = { count: 0, dir: 0, endAt: 0 };
+  let spinStreak: { count: number; dir: Vec2; endAt: number } = { count: 0, dir: [0, 0], endAt: 0 };
   const thumbTrack = (now: number): ZoomTrack => {
     if (!thumbStreak.count || now - thumbStreak.endAt > THUMB_STREAK_MS) return newZoomTrack();
-    return newZoomTrack(Math.min(THUMB_GAIN_MAX, 1 + THUMB_GAIN_STEP * thumbStreak.count), thumbStreak.dir);
+    return newZoomTrack(thumbGain(thumbStreak.count), thumbStreak.dir);
+  };
+  const thumbSpin = (now: number): ThumbSpin => {
+    const live = spinStreak.count > 0 && now - spinStreak.endAt <= THUMB_STREAK_MS;
+    return { gain: live ? thumbGain(spinStreak.count) : 1, dir: live ? spinStreak.dir : null, moved: [0, 0], checked: !live };
+  };
+  const endThumbSpin = (spin: ThumbSpin, movement: Vec2, now: number) => {
+    const dist = Math.hypot(movement[0], movement[1]);
+    if (dist < THUMB_STREAK_MIN_PX) {
+      spinStreak = { count: 0, dir: [0, 0], endAt: 0 };
+      return;
+    }
+    const kept = spin.gain > 1;
+    spinStreak = { count: kept ? spinStreak.count + 1 : 1, dir: [movement[0] / dist, movement[1] / dist], endAt: now };
+  };
+  // A thumb spin's step, scaled by its streak's gain once it has shown it goes the streak's way.
+  const thumbSpinStep = (spin: ThumbSpin, dx: number, dy: number) => {
+    spin.moved = [spin.moved[0] + dx, spin.moved[1] + dy];
+    if (!spin.checked) {
+      const m = Math.hypot(spin.moved[0], spin.moved[1]);
+      if (m < THUMB_DIR_PX) {
+        orbit(dx, dy);
+        return;
+      }
+      spin.checked = true;
+      if (spin.dir && (spin.moved[0] * spin.dir[0] + spin.moved[1] * spin.dir[1]) / m < THUMB_SAME_WAY) spin.gain = 1;
+    }
+    orbit(dx * spin.gain, dy * spin.gain);
   };
   const endThumbRoll = (track: ZoomTrack, now: number) => {
     if (Math.abs(track.rolled) < THUMB_STREAK_MIN_PX) {
@@ -552,6 +589,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
           }
         }
         press = { start: at, mode: 'orbit', background: true, tap };
+        if (touch && !multiTouch && !wheelButton) press.spin = thumbSpin(now);
         latchTurntable();
         spun('spinstart');
         if (target && !cube.busy) {
@@ -574,6 +612,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         }
         const now = performance.now();
         if (press.mode === 'zoom' && press.touch) endThumbRoll(press.track, now);
+        if (press.mode === 'orbit' && press.spin) endThumbSpin(press.spin, [movement[0], movement[1]], now);
         const slop = press.tap?.touch ? TAP_SLOP : CLICK_SLOP;
         if (press.tap && !canceled && press.mode !== 'twist' && press.mode !== 'pinched' && press.mode !== 'zoom'
           && !(press.mode === 'brokenGrab' && press.moved)
@@ -604,7 +643,8 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
         if (cube.broken) press = { start: press.start, mode: 'idle' };
         else cube.moveDrag(movement);
       } else if (press.mode === 'orbit') {
-        orbit(delta[0], delta[1]);
+        if (press.spin) thumbSpinStep(press.spin, delta[0], delta[1]);
+        else orbit(delta[0], delta[1]);
       }
     },
 
@@ -759,6 +799,7 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
     clearTwoFingerZoomState();
     lastTap = null;
     thumbStreak = { count: 0, dir: 0, endAt: 0 };
+    spinStreak = { count: 0, dir: [0, 0], endAt: 0 };
     spinning = false;
     gliding = false;
     trail = [];

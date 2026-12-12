@@ -74,7 +74,7 @@ export const AboutDialog: VoidComponent<AboutDialogProps> = (props) => {
 
           <dt class="whitespace-nowrap">Drag the background</dt>
           <dd class="m-0 text-muted">
-            Spin the puzzle, as dragging anywhere with the mouse wheel pressed does; a mouse wheel zooms, and so does scrolling with <kbd class={KBD}>⌘</kbd> or <kbd class={KBD}>Ctrl</kbd> held
+            Spin the puzzle, as dragging anywhere with the mouse wheel pressed does; a mouse wheel zooms, and so does scrolling with <kbd class={KBD}>⌘</kbd> or <kbd class={KBD}>Ctrl</kbd> held. With a thumb, swipe again quickly the same way to spin further each time
           </dd>
 
           <dt class="whitespace-nowrap">Two fingers</dt>
