@@ -2,7 +2,7 @@
 // Shader Sticker Lab (GLSL `iCube*` uniforms) and HTML Sticker Lab
 // (`data-cube-*`, `--cube-*`, and JS `ghostCube` API).
 
-import { For, Show, createSignal } from 'solid-js';
+import { For, Show, createEffect, createSignal } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
 import {
   setStateEulerDeg,
@@ -19,6 +19,8 @@ export interface CubeStateSimulatorProps {
   readonly controller: MockStickerCubeController;
   readonly onChange: () => void;
   readonly statusNote?: string;
+  /** Spin about the cube's vertical axis (degrees), set by the host page's Rotate view control. */
+  readonly spinDeg?: number;
 }
 
 const BOOL_FLAGS: readonly {
@@ -92,6 +94,13 @@ export const CubeStateSimulator: VoidComponent<CubeStateSimulatorProps> = (props
     bump();
   };
 
+  createEffect(
+    () => props.spinDeg,
+    (spin) => {
+      if (spin !== undefined && spin !== tiltY()) applyTilt(tiltX(), spin, tiltZ());
+    },
+  );
+
   const triggerTurn = (): void => {
     const s = props.controller.state;
     s.moveCount += 1;
@@ -138,7 +147,7 @@ export const CubeStateSimulator: VoidComponent<CubeStateSimulatorProps> = (props
     s.zoom = 1;
     s.solvedRatio = 1;
     s.moveCount = 0;
-    applyTilt(0, 0, 0);
+    applyTilt(0, props.spinDeg ?? 0, 0);
     props.controller.emit('change', { solved: true });
   };
 

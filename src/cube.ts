@@ -7,12 +7,12 @@
 // puzzle turns by viewSign · angle. A face turn moves one outer layer; a
 // middle-slice turn moves both outer layers backwards and the view forwards.
 
-import { AXES, DEG, QUARTER, add, ease, clamp, mat3, normalize, scale } from './math';
+import { AXES, DEG, QUARTER, add, cross, dot, ease, clamp, mat3, normalize, scale, sub } from './math';
 import type { Easing, Mat3, Vec2, Vec3 } from './math';
 import { GHOST } from './puzzles/geometry';
 import { Puzzle } from './puzzles/puzzle';
 import type { LayerSigns, Piece } from './puzzles/puzzle';
-import { BUILTIN_CUSTOM_BASES, Renderer } from './renderer';
+import { BUILTIN_CUSTOM_BASES, CAMERA, Renderer } from './renderer';
 import type { CustomTheme, Staged, ThemeName } from './renderer';
 import { buildThemeShareUrl, buildThemeShareUrlSync } from './textures/theme-share';
 import { BURST, BURST_SECONDS, KICK, KICK_AXIS, OPENING_SECONDS, SNAP, burstAt, kickAt, openingAt } from './sequences/opening';
@@ -134,9 +134,31 @@ const resetSteady = (turns: number): number => {
   return (target - BETWEEN_TURNS * turns) / (AVERAGE_TURN * shapeOf(turns));
 };
 
-// The twist being dragged or animated; `perPixel` maps a drag to an angle.
+// 3D rotation-plane dial state for face-on / oblique layer drags: tracks the
+// pointer ray's exact unwrapped angle in the turning layer's plane so curving
+// around a face center smoothly reaches 180°, 270°, 360° without unwinding.
+interface DragDial {
+  readonly cView: Vec3;
+  readonly nView: Vec3;
+  readonly r0: Vec3;
+  readonly t0: Vec3;
+  readonly r0Sq: number;
+  readonly startScreen: Vec2;
+  readonly weight: number;
+  prevPhi: number;
+  angle: number;
+}
+
+const smoothstep = (edge0: number, edge1: number, x: number): number => {
+  const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+};
+
+// The twist being dragged or animated; `perPixel` maps a straight drag to an
+// angle, and `dial` tracks circular 3D-plane motion when the face turns toward you.
 interface Active extends Twist {
   perPixel?: Vec2;
+  dial?: DragDial;
 }
 
 type MoveSource = 'player' | 'scramble' | 'undo' | 'reset';
@@ -1138,12 +1160,38 @@ export class GhostCube extends EventTarget {
       return true;
     }
     const layer = this.puzzle.pieces[piece].pos[axis];
+    let dial: DragDial | undefined;
+    if (this.renderer.focal > 0) {
+      const toView = mat3.mul(this.view, this.puzzle.frame);
+      const cMech = scale(AXES[axis], dot(point, AXES[axis]));
+      const cView = mat3.apply(toView, cMech);
+      const pView = mat3.apply(toView, point);
+      const nView = normalize(mat3.apply(toView, AXES[axis]));
+      const r0 = sub(pView, cView);
+      const r0Sq = dot(r0, r0);
+      const eyeDir = normalize(sub([0, 0, CAMERA], cView));
+      const weight = smoothstep(0.24, 0.48, Math.abs(dot(nView, eyeDir)));
+      if (weight > 0 && r0Sq > 1e-4) {
+        dial = {
+          cView,
+          nView,
+          r0,
+          t0: cross(nView, r0),
+          r0Sq,
+          startScreen: this.renderer.project(pView),
+          weight,
+          prevPhi: 0,
+          angle: 0,
+        };
+      }
+    }
     this.#active = {
       axis,
       signs: this.puzzle.sliceSigns(layer, axis),
       viewSign: layer ? 0 : 1,
       angle: 0,
       perPixel: [speed[0] / (size * size), speed[1] / (size * size)],
+      dial,
     };
     this.#dragging = true;
     this.moveDrag(drag);
@@ -1345,7 +1393,46 @@ export class GhostCube extends EventTarget {
     }
     const perPixel = this.#active?.perPixel;
     if (!this.#active || !perPixel) return;
-    this.#active.angle = drag[0] * perPixel[0] + drag[1] * perPixel[1];
+    const linAngle = drag[0] * perPixel[0] + drag[1] * perPixel[1];
+    const dial = this.#active.dial;
+    if (dial && this.renderer.focal > 0) {
+      const rx = (dial.startScreen[0] + drag[0]) / this.renderer.focal;
+      const ry = -(dial.startScreen[1] + drag[1]) / this.renderer.focal;
+      const { cView, nView, r0, t0, r0Sq } = dial;
+      const denom = nView[0] * rx + nView[1] * ry - nView[2];
+      let u = 0;
+      if (Math.abs(denom) > 1e-4) {
+        const t = (nView[0] * cView[0] + nView[1] * cView[1] + nView[2] * (cView[2] - CAMERA)) / denom;
+        if (t > 0) {
+          const wx = rx * t - cView[0];
+          const wy = ry * t - cView[1];
+          const wz = (CAMERA - t) - cView[2];
+          u = (wx * r0[0] + wy * r0[1] + wz * r0[2]) / r0Sq;
+          const v = (wx * t0[0] + wy * t0[1] + wz * t0[2]) / r0Sq;
+          if (Math.hypot(u, v) > 0.08) {
+            const phi = Math.atan2(v, u);
+            const delta = phi - dial.prevPhi;
+            dial.angle += Math.atan2(Math.sin(delta), Math.cos(delta));
+            dial.prevPhi = phi;
+          }
+        }
+      }
+      let chosenDial = dial.angle;
+      // Preserve straight-line tangent swipes (including 180° swipes) when the
+      // cursor stays on the start side instead of curving around the face center.
+      if (
+        Math.abs(dial.angle) < Math.PI * 0.52
+        && u > 0
+        && dial.angle * linAngle > 0
+        && Math.abs(linAngle) > Math.abs(dial.angle)
+      ) {
+        const straight = smoothstep(0.15, 0.75, u) * smoothstep(0.5, 1.35, Math.abs(linAngle));
+        chosenDial = dial.angle + (linAngle - dial.angle) * straight;
+      }
+      this.#active.angle = linAngle + (chosenDial - linAngle) * dial.weight;
+    } else {
+      this.#active.angle = linAngle;
+    }
     this.#dirty = true;
   }
 

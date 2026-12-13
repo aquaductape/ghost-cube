@@ -46,6 +46,14 @@ import { buildThemeShareUrl } from '../textures/theme-share';
 import { createMockStickerCubeController } from '../textures/sticker-cube-api';
 import { ariaBool } from '../ui/styles';
 import { CubeStateSimulator } from './CubeStateSimulator';
+import { A380_BUFFER_A, A380_COMMON, A380_IMAGE } from './a380-shader';
+import {
+  A380_OCEAN_BUFFER_A,
+  A380_OCEAN_BUFFER_B,
+  A380_OCEAN_BUFFER_C,
+  A380_OCEAN_COMMON,
+  A380_OCEAN_IMAGE,
+} from './a380-ocean-shader';
 
 const STORAGE_KEY = 'ghost-cube-dev-shader-lab-v1';
 const COLLECTION_STORAGE_KEY = 'ghost-cube-dev-shader-lab-collection-v1';
@@ -1057,8 +1065,8 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     },
   },
   {
-    id: 'coral-reef-ocean',
-    name: 'Coral Reef Ocean (API)',
+    id: 'ocean',
+    name: 'Ocean (API)',
     multiPass: false,
     common: '',
     settings: { mapping: 'cube', gravity: true, gravityMixed: true },
@@ -1066,16 +1074,17 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
       ...createEmptyPasses(),
       image: {
         channels: EMPTY_CHANNELS,
-        code: `// Coral Reef Ocean: whole-cube isometric cutaway diorama.
-// A block of ocean on a cream studio backdrop: choppy steel-navy sea with a glassy rounded rim,
-// a clear water body with light shafts, pale caustic sand with dark rocks on the left, a dense
-// coral reef with a fish school on the right, layered sediment strata underneath, and a small
-// stylized wooden fishing boat (planked hull, crates, barrel, rigging, blue & white lateen sail,
-// and a fishing net draped over the side).
+        code: `// Ocean: whole-cube isometric cutaway diorama.
+// A block of ocean on a cream studio backdrop: a rolling Seascape sea with a glassy rounded rim,
+// a clear water body with light shafts, pale caustic sand with dark rocks on the left, and
+// layered sediment strata underneath.
+//
+// The wave surface is "Seascape" by Alexander Alekseev aka TDM, 2014
+// (https://www.shadertoy.com/view/Ms2SD1), as commented by bteitler and recoloured by
+// CaliCoastReplay, 2016. License: Creative Commons Attribution-NonCommercial-ShareAlike 3.0
+// Unported.
 
 const float WATER_BASE = 0.25;
-const vec2  BOAT_XZ    = vec2(0.14, -0.02);
-const float BOAT_YAW   = -1.45;
 
 // ---- Noise ----
 
@@ -1114,70 +1123,225 @@ float fbm2(vec2 p) {
   return v;
 }
 
-// ---- Ocean surface ----
+// ---- Ocean surface: Seascape's height field ----
+// The block looks onto a patch of Seascape's endless sea SEA_SCALE units across per block unit;
+// heights shrink by the same factor, so the waves keep their shape.
 
-// Long swells: they shape the wavy cut rim and the silhouette against the backdrop.
-float swell(vec2 p, float t) {
-  float w = 0.0;
-  w += sin(dot(p, vec2(2.1, -1.5)) + t * 0.90) * 0.040;
-  w += sin(dot(p, vec2(-1.2, -2.8)) - t * 0.75) * 0.032;
-  w += sin(dot(p, vec2(4.4, 3.2)) + t * 1.35) * 0.015;
-  w += sin(dot(p, vec2(-6.6, 4.7)) - t * 1.70) * 0.008;
-  return w;
+const float SEA_SCALE  = 12.0;              // Seascape units per block unit
+const vec2  SEA_ORIGIN = vec2(3.0, 11.0);   // which patch of the sea fills the block
+const float SEA_MID    = 0.15;              // Seascape height that sits at WATER_BASE
+
+const int   SEA_ITER_GEOMETRY = 2;
+const int   SEA_ITER_FRAGMENT = 5;
+const float SEA_HEIGHT = 0.5;
+const float SEA_CHOPPY = 3.0;
+const float SEA_SPEED  = 1.9;
+const float SEA_FREQ   = 0.24;
+const vec3  SEA_BASE   = vec3(0.11, 0.19, 0.22);
+const vec3  SEA_WATER_COLOR = vec3(0.55, 0.9, 0.7);
+const mat2  SEA_OCTAVE_M = mat2(1.7, 1.2, -1.2, 1.4);
+// Seascape's sun sits ahead of its camera, low over the sea, so light comes through the crests.
+// From the block's default view that is over the back corner. It lights the sand and casts the
+// caustics and rays too.
+const vec3  SEA_LIGHT = vec3(-0.566, 1.0, -0.566);
+
+float seaHash(vec2 p) {
+  float h = dot(p, vec2(127.1, 311.7));
+  return fract(sin(h) * 83758.5453123);
 }
 
-// Wind chop: peaked exp(sin) wave octaves with domain drag, so crests bunch up like a real sea.
-float chopWaves(vec2 p, float t, int iters) {
-  float freq = 1.0;
-  float speed = 1.5;
-  float weight = 1.0;
-  float sum = 0.0;
-  float wsum = 0.0;
-  for (int i = 0; i < 16; i++) {
-    if (i >= iters) break;
-    // wind-driven: crests mostly run across the view, with some spread
-    float ang = 0.785 + (fract(sin(float(i) * 12.9898 + 4.1) * 43758.5453) - 0.5) * 3.0;
-    vec2 dir = vec2(sin(ang), cos(ang));
-    float x = dot(dir, p) * freq + t * speed;
-    float wave = exp(sin(x) - 1.0);
-    float dx = wave * cos(x);
-    p -= dir * dx * weight * 0.34;
-    sum += wave * weight;
-    wsum += weight;
-    weight *= 0.72;
-    freq *= 1.19;
-    speed *= 1.07;
+float seaNoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return -1.0 + 2.0 * mix(
+    mix(seaHash(i), seaHash(i + vec2(1.0, 0.0)), u.x),
+    mix(seaHash(i + vec2(0.0, 1.0)), seaHash(i + vec2(1.0, 1.0)), u.x),
+    u.y
+  );
+}
+
+// One octave: a noise-warped grid of pointy crests and rounded troughs.
+float seaOctave(vec2 uv, float choppy) {
+  uv += seaNoise(uv);
+  vec2 wv = 1.0 - abs(sin(uv));
+  vec2 swv = abs(cos(uv));
+  wv = mix(wv, swv, wv);
+  return pow(1.0 - pow(wv.x * wv.y, 0.65), choppy);
+}
+
+// Seascape's height at sea-space uv: coarse for the geometry (map) ...
+float seaHeight(vec2 uv, float t) {
+  float freq = SEA_FREQ;
+  float amp = SEA_HEIGHT;
+  float choppy = SEA_CHOPPY;
+  uv.x *= 0.75;
+  float h = 0.0;
+  for (int i = 0; i < SEA_ITER_GEOMETRY; i++) {
+    h += seaOctave((uv + t * SEA_SPEED) * freq, choppy) * amp;
+    uv *= SEA_OCTAVE_M;
+    freq *= 1.9;
+    amp *= 0.22;
+    choppy = mix(choppy, 1.0, 0.2);
   }
-  return sum / wsum;
+  return h;
 }
 
-const float CHOP_SCALE = 21.0;
-const float CHOP_AMP   = 0.026;
+// ... and detailed, two crossing wave trains per octave, for the normals (map_detailed).
+float seaHeightDetailed(vec2 uv, float t) {
+  float freq = SEA_FREQ;
+  float amp = SEA_HEIGHT;
+  float choppy = SEA_CHOPPY;
+  uv.x *= 0.75;
+  float h = 0.0;
+  for (int i = 0; i < SEA_ITER_FRAGMENT; i++) {
+    float d = seaOctave((uv + t * SEA_SPEED) * freq, choppy);
+    d += seaOctave((uv - t * SEA_SPEED) * freq, choppy);
+    h += d * amp;
+    uv *= SEA_OCTAVE_M / 1.2;
+    freq *= 1.9;
+    amp *= 0.22;
+    choppy = mix(choppy, 1.0, 0.2);
+  }
+  return h;
+}
 
+vec2 seaUV(vec2 xz) {
+  return xz * SEA_SCALE + SEA_ORIGIN;
+}
+
+// Water surface height in the gravity frame; the cube's spin and strain (chop) swell the waves.
 float waterHeight(vec2 p, float t, float chop) {
-  float amp = 1.0 + chop;
-  return WATER_BASE + swell(p, t) * amp + (chopWaves(p * CHOP_SCALE, t, 3) - 0.42) * CHOP_AMP * amp;
+  return WATER_BASE + (seaHeight(seaUV(p), t) - SEA_MID) * (1.0 + chop) / SEA_SCALE;
 }
 
-float waterDetail(vec2 p, float t, float chop) {
-  float amp = 1.0 + chop;
-  return swell(p, t) * amp + (chopWaves(p * CHOP_SCALE, t, 10) - 0.42) * CHOP_AMP * amp;
+// How far the surface can reach above or below WATER_BASE.
+float waterMaxAmp(float chop) {
+  return (SEA_HEIGHT * 1.22 - SEA_MID + 0.03) * (1.0 + chop) / SEA_SCALE;
 }
 
-vec3 waterNormal(vec2 p, float t, float chop) {
-  float e = 0.0035;
-  float h0 = waterDetail(p, t, chop);
-  float hx = waterDetail(p + vec2(e, 0.0), t, chop);
-  float hz = waterDetail(p + vec2(0.0, e), t, chop);
-  return normalize(vec3(h0 - hx, e, h0 - hz));
+// Surface normal from the detailed height field (Seascape's getNormal); eps is in sea units,
+// about a pixel across.
+vec3 waterNormal(vec2 p, float t, float chop, float eps) {
+  vec2 uv = seaUV(p);
+  float h0 = seaHeightDetailed(uv, t);
+  float hx = seaHeightDetailed(uv + vec2(eps, 0.0), t);
+  float hz = seaHeightDetailed(uv + vec2(0.0, eps), t);
+  return normalize(vec3((h0 - hx) * (1.0 + chop), eps, (h0 - hz) * (1.0 + chop)));
+}
+
+// ---- Caustics and light rays: the sun refracted by the same waves ----
+// Each wave bends the sunlight under it like a lens: a crest gathers the rays below it into
+// bright lines, a trough spreads them. For a point under water, find where its sun ray came in
+// through the surface, then how strongly the waves there focus neighbouring rays at that depth:
+// the light is 1 / det(I + c * Hessian(h)), c being how far a unit of slope moves a ray by then.
+
+const float WATER_IOR = 1.33;
+// Lensing strength (1 = the physical small-slope value; less keeps the lines from folding into noise).
+const float CAUSTIC_FOCUS = 0.15;
+const float CAUSTIC_GAIN = 0.9;    // brightness of the caustic lines on the sand
+const float CAUSTIC_DIM = 0.35;    // how much the sunlight between the lines dims
+const int   SHAFT_ITERS = 2;       // the rays come from the bigger waves only, so they stay broad
+const float SHAFT_STEP = 1.0;      // ...and are smoothed over this many sea units
+const float SHAFT_DEPTH = 0.6;     // depth (block units) whose focusing shapes the shafts
+const float SHAFT_FOCUS = 1.4;
+const float SHAFT_GAIN = 0.4;
+
+// The sunlight's direction once inside the water (travelling down).
+vec3 sunInWater() {
+  return refract(-normalize(SEA_LIGHT), vec3(0.0, 1.0, 0.0), 1.0 / WATER_IOR);
+}
+
+// Seascape's detailed height with only its first few octaves: the waves that make the caustics.
+float seaHeightCaustic(vec2 uv, float t, int iters) {
+  float freq = SEA_FREQ;
+  float amp = SEA_HEIGHT;
+  float choppy = SEA_CHOPPY;
+  uv.x *= 0.75;
+  float h = 0.0;
+  for (int i = 0; i < 4; i++) {
+    if (i >= iters) break;
+    float d = seaOctave((uv + t * SEA_SPEED) * freq, choppy);
+    d += seaOctave((uv - t * SEA_SPEED) * freq, choppy);
+    h += d * amp;
+    uv *= SEA_OCTAVE_M / 1.2;
+    freq *= 1.9;
+    amp *= 0.22;
+    choppy = mix(choppy, 1.0, 0.2);
+  }
+  return h;
+}
+
+// How much the waves around sea-space uv gather light that has travelled c (sea units, times
+// the bend per unit of slope) below them: 1 for flat water, above 1 in the bright lines.
+float causticFocus(vec2 uv, float c, float t, int iters, float e) {
+  float h0  = seaHeightCaustic(uv, t, iters);
+  float hx1 = seaHeightCaustic(uv + vec2(e, 0.0), t, iters);
+  float hx0 = seaHeightCaustic(uv - vec2(e, 0.0), t, iters);
+  float hz1 = seaHeightCaustic(uv + vec2(0.0, e), t, iters);
+  float hz0 = seaHeightCaustic(uv - vec2(0.0, e), t, iters);
+  float hxz = seaHeightCaustic(uv + vec2(e, e), t, iters);
+  float ie2 = 1.0 / (e * e);
+  float dxx = (hx1 - 2.0 * h0 + hx0) * ie2;
+  float dzz = (hz1 - 2.0 * h0 + hz0) * ie2;
+  float dxz = (hxz - hx1 - hz1 + h0) * ie2;
+  float det = (1.0 + c * dxx) * (1.0 + c * dzz) - c * c * dxz * dxz;
+  return 1.0 / sqrt(det * det + 0.02);
+}
+
+// Cheaper, for the shafts: the four-neighbour Laplacian only (no twist term).
+float causticFocusLite(vec2 uv, float c, float t, int iters, float e) {
+  float h0 = seaHeightCaustic(uv, t, iters);
+  float dxx = seaHeightCaustic(uv + vec2(e, 0.0), t, iters) + seaHeightCaustic(uv - vec2(e, 0.0), t, iters) - 2.0 * h0;
+  float dzz = seaHeightCaustic(uv + vec2(0.0, e), t, iters) + seaHeightCaustic(uv - vec2(0.0, e), t, iters) - 2.0 * h0;
+  float det = (1.0 + c * dxx / (e * e)) * (1.0 + c * dzz / (e * e));
+  return 1.0 / sqrt(det * det + 0.02);
+}
+
+// Where the sun ray reaching p (gravity frame) came in through the surface, and how far it then
+// travelled through the water, in block units.
+vec2 sunEntry(vec3 p, out float path) {
+  vec3 lw = sunInWater();
+  path = max(WATER_BASE - p.y, 0.0) / -lw.y;
+  return p.xz - lw.xz * path;
+}
+
+// Sunlight reaching p relative to flat water: 1 on average, above 1 in the bright caustic lines,
+// below between them. iters picks how fine the waves that cast it are; e is the finite-difference
+// step in sea units.
+float causticLight(vec3 p, float t, float chop, int iters, float e, float focus) {
+  float path;
+  vec2 xz = sunEntry(p, path);
+  // a slope s tilts a ray by about s * (1 - 1/IOR); over the path (in sea units) that moves it
+  float c = path * SEA_SCALE * (1.0 - 1.0 / WATER_IOR) * (1.0 + chop) * focus;
+  return causticFocus(seaUV(xz), c, t, iters, e);
+}
+
+// Light shafts: sheets of light the bigger waves gather, running straight down the refracted sun
+// ray from where it came in, sampled through the water along the view ray.
+vec3 lightShafts(vec3 roG, vec3 rdG, float tLen, float t, float chop, float jitter) {
+  float acc = 0.0;
+  float span = min(tLen, 2.6);
+  float stepLen = span / 8.0;
+  float c = SHAFT_DEPTH * SEA_SCALE * (1.0 - 1.0 / WATER_IOR) * (1.0 + chop) * SHAFT_FOCUS;
+  for (int i = 0; i < 8; i++) {
+    vec3 p = roG + rdG * ((float(i) + jitter) * stepLen);
+    float depth = WATER_BASE - p.y;
+    if (depth < 0.0) continue;
+    float path;
+    vec2 xz = sunEntry(p, path);
+    float beam = smoothstep(1.0, 2.2, causticFocusLite(seaUV(xz), c, t, SHAFT_ITERS, SHAFT_STEP));
+    acc += beam * exp(-depth * 1.5) * smoothstep(0.0, 0.18, depth) * stepLen;
+  }
+  return vec3(0.20, 0.60, 0.70) * acc * SHAFT_GAIN;
 }
 
 // ---- Seabed ----
 
-// Smooth seabed: deep on the left, rising toward the reef in the back-right quadrant.
+// Smooth seabed: deep on the left, rising onto a shelf in the back-right quadrant.
 float terrainBase(vec2 xz) {
   // left-face profile (deep at the left corner) plus right-face profile (low plain, then an
-  // S-curve up onto the reef shelf), and a gentle mound under the corals
+  // S-curve up onto the shelf), and a gentle mound on the shelf
   float hF = -0.90 + 0.21 * smoothstep(-1.0, 0.2, xz.x) - 0.05 * smoothstep(0.5, 1.0, xz.x);
   float plain = -0.86 + 0.12 * smoothstep(0.3, 1.0, xz.y);
   float hR = mix(-0.60, plain, smoothstep(-0.45, -0.02, xz.y));
@@ -1199,7 +1363,7 @@ vec3 terrainNormal(vec2 xz) {
   return normalize(vec3(h0 - hx, e, h0 - hz));
 }
 
-// Caustic web: bright lines along animated Voronoi cell borders, two layers.
+// Distance between the nearest two animated Voronoi cell borders (cracks in the rock strata).
 float causticLayer(vec2 p, float t) {
   vec2 i = floor(p);
   vec2 f = fract(p);
@@ -1219,13 +1383,6 @@ float causticLayer(vec2 p, float t) {
     }
   }
   return d2 - d1;
-}
-
-float caustics(vec2 xz, float t) {
-  xz += (vec2(vnoise(xz * 3.0 + 1.7), vnoise(xz * 3.0 + 8.3)) - 0.5) * 0.12;
-  float e1 = causticLayer(xz * 8.5 + vec2(t * 0.05, -t * 0.04), t * 0.9);
-  float e2 = causticLayer(xz * 13.0 - vec2(t * 0.06, t * 0.05) + 3.7, t * 1.1 + 1.3);
-  return exp(-e1 * 11.0) + 0.5 * exp(-e2 * 13.0);
 }
 
 // Scattered dark pebbles on the sand (one jittered pebble per cell, denser on the left).
@@ -1264,741 +1421,10 @@ vec2 rayAabb(vec3 ro, vec3 rd, vec3 bMin, vec3 bMax) {
   return vec2(max(max(lo.x, lo.y), lo.z), min(min(hi.x, hi.y), hi.z));
 }
 
-float sdBox3(vec3 p, vec3 b) {
-  vec3 q = abs(p) - b;
-  return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
-}
-
-float sdCapsule(vec3 p, vec3 a, vec3 b, float r) {
-  vec3 pa = p - a, ba = b - a;
-  float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
-  return length(pa - ba * h) - r;
-}
-
-float sdTaper(vec3 p, vec3 a, vec3 b, float ra, float rb) {
-  vec3 pa = p - a, ba = b - a;
-  float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
-  return length(pa - ba * h) - mix(ra, rb, h);
-}
-
 float sdEllipsoid(vec3 p, vec3 r) {
   float k0 = length(p / r);
   float k1 = length(p / (r * r));
   return k0 * (k0 - 1.0) / max(k1, 1e-4);
-}
-
-float sdTri2D(vec2 p, vec2 a, vec2 b, vec2 c) {
-  vec2 e0 = b - a, e1 = c - b, e2 = a - c;
-  vec2 v0 = p - a, v1 = p - b, v2 = p - c;
-  vec2 pq0 = v0 - e0 * clamp(dot(v0, e0) / dot(e0, e0), 0.0, 1.0);
-  vec2 pq1 = v1 - e1 * clamp(dot(v1, e1) / dot(e1, e1), 0.0, 1.0);
-  vec2 pq2 = v2 - e2 * clamp(dot(v2, e2) / dot(e2, e2), 0.0, 1.0);
-  float s = sign(e0.x * e2.y - e0.y * e2.x);
-  vec2 d = min(min(
-    vec2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x)),
-    vec2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x))),
-    vec2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x)));
-  return -sqrt(d.x) * sign(d.y);
-}
-
-// ---- Wooden fishing boat ----
-// Local frame: x toward the bow, y up (0 = waterline), z to port. The viewer sees the -z side.
-
-vec3 gBoatO;
-mat3 gBoatR;
-
-void setupBoat(float t, float chop) {
-  gBoatO = vec3(BOAT_XZ.x, WATER_BASE + (waterHeight(BOAT_XZ, t, chop) - WATER_BASE) * 0.6 + 0.004, BOAT_XZ.y);
-  float yaw = BOAT_YAW + sin(t * 0.45) * 0.03;
-  float roll = sin(t * 1.30) * (0.030 + chop * 0.030);
-  float pitch = cos(t * 1.05) * (0.020 + chop * 0.020);
-  float cy = cos(yaw), sy = sin(yaw);
-  float cr = cos(roll), sr = sin(roll);
-  float cp = cos(pitch), sp = sin(pitch);
-  mat3 mYaw = mat3(cy, 0.0, sy, 0.0, 1.0, 0.0, -sy, 0.0, cy);
-  mat3 mRoll = mat3(1.0, 0.0, 0.0, 0.0, cr, sr, 0.0, -sr, cr);
-  mat3 mPitch = mat3(cp, sp, 0.0, -sp, cp, 0.0, 0.0, 0.0, 1.0);
-  gBoatR = mPitch * mRoll * mYaw;
-}
-
-vec3 toBoat(vec3 p) {
-  return gBoatR * (p - gBoatO);
-}
-
-float hullSheer(float x) {
-  return 0.086 + 0.052 * smoothstep(0.10, 0.44, x) + 0.020 * smoothstep(-0.10, -0.37, x);
-}
-
-float hullKeel(float x) {
-  return -0.050 + 0.064 * smoothstep(0.16, 0.44, x) + 0.024 * smoothstep(-0.18, -0.37, x);
-}
-
-float hullBeam(float x) {
-  float xb = x / 0.44;
-  float xs = x / 0.36;
-  float b = x > 0.0 ? sqrt(max(0.0, 1.0 - xb * xb)) : 1.0 - 0.20 * xs * xs;
-  return 0.124 * b;
-}
-
-// Half-beam at a given height: the bilge rounds in toward the keel.
-float hullWidth(vec3 q) {
-  float sh = hullSheer(q.x);
-  float kl = hullKeel(q.x);
-  float f = clamp((q.y - kl) / max(sh - kl, 1e-3), 0.0, 1.0);
-  return hullBeam(q.x) * (0.30 + 0.70 * f * (2.0 - f));
-}
-
-const vec2  SAIL_PEAK = vec2(0.290, 0.655);
-const vec2  SAIL_FOOT = vec2(-0.215, 0.080);
-const vec2  SAIL_CLEW = vec2(0.200, 0.110);
-const vec3  MAST_TOP  = vec3(0.010, 0.430, 0.0);
-const float YARD_Z    = -0.022;
-
-// Lateen sail in two panels, in the boat's x-y plane (negative inside): 0 = deep blue upper panel
-// with a full curved leech running peak -> clew, 1 = white lower panel between yard, mast and clew.
-float sailOutline(vec2 s, float which) {
-  vec2 tMid = mix(SAIL_FOOT, SAIL_PEAK, 0.55);
-  if (which < 0.5) {
-    float yr = clamp((s.y - SAIL_CLEW.y) / (SAIL_PEAK.y - SAIL_CLEW.y), 0.0, 1.0);
-    float fore = mix(SAIL_CLEW.x, SAIL_PEAK.x, yr) + 0.120 * pow(sin(3.14159 * yr), 0.8);
-    float aft = s.y > tMid.y
-      ? mix(SAIL_FOOT.x, SAIL_PEAK.x, (s.y - SAIL_FOOT.y) / (SAIL_PEAK.y - SAIL_FOOT.y))
-      : mix(SAIL_CLEW.x, tMid.x, (s.y - SAIL_CLEW.y) / (tMid.y - SAIL_CLEW.y));
-    return max(max(aft - s.x, s.x - fore), max(s.y - SAIL_PEAK.y, SAIL_CLEW.y - s.y)) * 0.8;
-  }
-  vec2 tLow = mix(SAIL_FOOT, SAIL_PEAK, 0.06);
-  return sdTri2D(s, tMid, tLow, SAIL_CLEW);
-}
-
-// Billowed canvas: bellies out toward the viewer (-z), deepest in the middle of each panel.
-float sailDepth(vec2 s, float which) {
-  float d2 = sailOutline(s, which);
-  return which < 0.5
-    ? YARD_Z - 0.006 - 0.070 * smoothstep(0.0, 0.16, -d2)
-    : YARD_Z - 0.016 - 0.055 * smoothstep(0.0, 0.12, -d2);
-}
-
-// Ray vs billowed panel in boat-local space (fixed-point on the depth field): (t, coverage).
-vec2 traceSail(vec3 o, vec3 d, float which, float aa) {
-  if (abs(d.z) < 1e-3) return vec2(-1.0, 0.0);
-  float t = (YARD_Z - 0.04 - o.z) / d.z;
-  for (int i = 0; i < 6; i++) {
-    vec3 q = o + d * t;
-    t = (sailDepth(q.xy, which) - o.z) / d.z;
-  }
-  vec3 q = o + d * t;
-  float cov = 1.0 - smoothstep(-aa, aa, sailOutline(q.xy, which));
-  return (t > 0.0 && cov > 0.001) ? vec2(t, cov) : vec2(-1.0, 0.0);
-}
-
-vec3 sailNormalLocal(vec2 s, float which) {
-  float e = 0.004;
-  float z0 = sailDepth(s, which);
-  float zx = sailDepth(s + vec2(e, 0.0), which);
-  float zy = sailDepth(s + vec2(0.0, e), which);
-  return normalize(vec3((zx - z0) / e, (zy - z0) / e, -1.0));
-}
-
-// mat: 1 hull planks, 2 cockpit & thwarts, 3 gunwale rail & stem, 4 mast & yard,
-//      5 blue sail, 6 white sail, 7 crates, 8 rope, 9 barrel, 10 net floats
-vec2 mapBoat(vec3 p) {
-  vec3 q = toBoat(p);
-
-  // Planked skiff hull: pointed bow, raked transom, rising sheer and an open cockpit
-  float w = hullWidth(q);
-  float sh = hullSheer(q.x);
-  float dOuter = max(max(abs(q.z) - w, q.y - sh), max(hullKeel(q.x) - q.y, max(-0.36 - q.x, q.x - 0.445)));
-  float dInner = max(max(abs(q.z) - (w - 0.014), 0.014 - q.y), max(-0.345 - q.x, q.x - 0.40));
-  float dHull = max(dOuter, -dInner) * 0.7;
-  float hullMat = abs(dInner) < abs(dOuter) ? 2.0 : 1.0;
-  if (q.y > sh - 0.013) hullMat = 3.0;
-  vec2 res = vec2(dHull, hullMat);
-
-  // Rounded rub rail along the sheer and a raised stem post at the bow
-  float dRub = length(vec2(abs(q.z) - hullBeam(q.x), q.y - (sh - 0.009))) - 0.0085;
-  dRub = max(dRub, max(-0.36 - q.x, q.x - 0.43));
-  float dStem = sdCapsule(q, vec3(0.425, 0.0, 0.0), vec3(0.452, 0.172, 0.0), 0.0105);
-  float dTrim = min(dRub, dStem);
-  if (dTrim < res.x) res = vec2(dTrim, 3.0);
-
-  // Thwarts across the cockpit
-  float dThwart = min(
-    sdBox3(q - vec3(0.06, 0.058, 0.0), vec3(0.022, 0.006, 0.108)),
-    sdBox3(q - vec3(-0.135, 0.058, 0.0), vec3(0.020, 0.006, 0.112))
-  );
-  if (dThwart < res.x) res = vec2(dThwart, 2.0);
-
-  // Cargo: a big slatted crate at the stern, a small crate and a barrel
-  float dCrate = sdBox3(q - vec3(-0.262, 0.074, 0.0), vec3(0.066, 0.060, 0.078)) - 0.004;
-  dCrate = min(dCrate, sdBox3(q - vec3(-0.150, 0.050, 0.052), vec3(0.032, 0.036, 0.034)) - 0.003);
-  if (dCrate < res.x) res = vec2(dCrate, 7.0);
-  vec3 qb = q - vec3(0.255, 0.056, 0.030);
-  float bulge = 1.0 - (qb.y / 0.042) * (qb.y / 0.042);
-  float dBarrel = max(length(qb.xz) - (0.028 + 0.006 * bulge), abs(qb.y) - 0.042);
-  if (dBarrel < res.x) res = vec2(dBarrel, 9.0);
-
-  // Mast and the long lateen yard
-  vec2 yardDir = normalize(SAIL_PEAK - SAIL_FOOT);
-  float dSpar = min(
-    sdCapsule(q, vec3(0.0, 0.0, 0.0), MAST_TOP, 0.0095),
-    sdCapsule(q, vec3(SAIL_FOOT - yardDir * 0.035, YARD_Z), vec3(SAIL_PEAK + yardDir * 0.03, YARD_Z), 0.0085)
-  );
-  if (dSpar < res.x) res = vec2(dSpar, 4.0);
-
-  // Rigging: backstay, peak halyard, shrouds, sheet and vang
-  float dRope = sdCapsule(q, MAST_TOP, vec3(-0.352, 0.124, 0.0), 0.0026);
-  dRope = min(dRope, sdCapsule(q, vec3(SAIL_PEAK, YARD_Z), MAST_TOP + vec3(0.0, 0.0, -0.008), 0.0024));
-  dRope = min(dRope, sdCapsule(q, MAST_TOP, vec3(0.0, 0.092, -0.122), 0.0024));
-  dRope = min(dRope, sdCapsule(q, MAST_TOP, vec3(0.0, 0.092, 0.122), 0.0024));
-  dRope = min(dRope, sdCapsule(q, vec3(SAIL_CLEW, YARD_Z - 0.02), vec3(0.345, 0.122, -0.070), 0.0024));
-  dRope = min(dRope, sdCapsule(q, vec3(mix(SAIL_FOOT, SAIL_PEAK, 0.32), YARD_Z), vec3(-0.300, 0.112, -0.095), 0.0022));
-  if (dRope < res.x) res = vec2(dRope, 8.0);
-
-  // Cork floats along the net's hem where it meets the water
-  vec3 qf = q - vec3(-0.20, 0.004, -0.176);
-  qf.x = qf.x - 0.075 * clamp(floor(qf.x / 0.075 + 0.5), -1.0, 1.0);
-  float dFloat = sdEllipsoid(qf, vec3(0.016, 0.011, 0.016));
-  if (dFloat < res.x) res = vec2(dFloat, 10.0);
-
-  return res;
-}
-
-vec3 boatNormal(vec3 p) {
-  vec2 e = vec2(0.0012, -0.0012);
-  return normalize(
-    e.xyy * mapBoat(p + e.xyy).x +
-    e.yyx * mapBoat(p + e.yyx).x +
-    e.yxy * mapBoat(p + e.yxy).x +
-    e.xxx * mapBoat(p + e.xxx).x
-  );
-}
-
-// Returns (t, material, coverage); coverage < 1 antialiases thin ropes, spars and sail edges.
-vec3 traceBoat(vec3 ro, vec3 rd, float tMin, float tMax, float pxScale) {
-  vec2 span = rayAabb(toBoat(ro), gBoatR * rd, vec3(-0.40, -0.07, -0.20), vec3(0.50, 0.70, 0.14));
-  float startT = max(tMin, span.x);
-  float endT = min(tMax, span.y);
-  if (startT >= endT) return vec3(-1.0, -1.0, 0.0);
-
-  float d = startT;
-  float minD = 1e4;
-  float minT = startT;
-  float minMat = -1.0;
-  for (int i = 0; i < 110; i++) {
-    vec2 h = mapBoat(ro + rd * d);
-    if (h.x < minD) {
-      minD = h.x;
-      minT = d;
-      minMat = h.y;
-    }
-    if (h.x < 0.0008) return vec3(d, h.y, 1.0);
-    d += max(h.x, 0.0012);
-    if (d > endT) break;
-  }
-  float aa = max(pxScale * 0.9, 0.0025);
-  if (minD < aa && minMat > 0.0) {
-    return vec3(minT, minMat, 1.0 - smoothstep(0.0008, aa, minD));
-  }
-  return vec3(-1.0, -1.0, 0.0);
-}
-
-// Fishing net draped over the starboard gunwale: an analytic plane with a see-through mesh.
-// Returns (t, alpha).
-vec2 traceNet(vec3 ro, vec3 rd, float tMax, float pxScale) {
-  vec3 o = toBoat(ro);
-  vec3 d = gBoatR * rd;
-  vec3 nrm = vec3(0.0, -0.4104, 0.9119);
-  float c0 = -0.1557;
-  float den = dot(d, nrm);
-  if (abs(den) < 1e-4) return vec2(-1.0, 0.0);
-  float th = (c0 - dot(o, nrm)) / den;
-  if (th <= 0.0 || th >= tMax) return vec2(-1.0, 0.0);
-  vec3 q = o + d * th;
-  float drop = 0.095 - q.y;
-  float x0 = -0.30 - drop * 0.40;
-  float x1 = -0.07 + drop * 0.30;
-  float hem = 0.11 + 0.012 * sin(q.x * 70.0);
-  if (drop < 0.0 || drop > hem || q.x < x0 || q.x > x1) return vec2(-1.0, 0.0);
-  float s = drop * 1.0966;
-  float sagX = q.x + 0.010 * sin(drop * 55.0 + q.x * 20.0);
-  vec2 g = vec2(sagX + s, sagX - s) / 0.019;
-  vec2 fg = abs(fract(g) - 0.5);
-  float dl = (0.5 - max(fg.x, fg.y)) * 0.0134;
-  float hw = 0.0015;
-  float aa = max(pxScale * 0.55, 0.0007);
-  float strand = 1.0 - smoothstep(hw - aa, hw + aa, dl);
-  strand = max(strand, 1.0 - smoothstep(0.003, 0.006, drop));
-  float edge = smoothstep(0.0, 0.010, min(min(q.x - x0, x1 - q.x), hem - drop));
-  return vec2(th, strand * mix(0.55, 0.95, edge));
-}
-
-vec3 shadeBoat(vec3 pos, float matId, vec3 rd, vec3 sunDir) {
-  vec3 n = boatNormal(pos);
-  vec3 q = toBoat(pos);
-  vec3 nl = gBoatR * n;
-
-  vec3 albedo = vec3(0.70, 0.46, 0.24);
-  float specPow = 16.0;
-  float specAmt = 0.10;
-  float ao = 1.0;
-
-  if (matId < 1.5) {
-    // Outer planking: four lapped strakes with dark seams following the sheer
-    float sh = hullSheer(q.x);
-    float kl = hullKeel(q.x);
-    float s = clamp((sh - q.y) / max(sh - kl, 1e-3), 0.0, 1.0) * 4.2;
-    float strake = floor(s);
-    float fs = fract(s);
-    float seam = 1.0 - smoothstep(0.0, 0.07, fs) * smoothstep(1.0, 0.90, fs);
-    float tone = hash12(vec2(strake, 3.0)) * 0.12;
-    float grain = fbm2(vec2(q.x * 26.0, s * 6.0 + strake * 3.1));
-    albedo = mix(vec3(0.74, 0.48, 0.24), vec3(0.94, 0.68, 0.38), grain * 0.8 + tone);
-    albedo *= 1.0 - seam * 0.55;
-    albedo *= 0.86 + 0.14 * smoothstep(0.0, 0.25, fs);
-    ao = mix(0.72, 1.0, smoothstep(-0.05, 0.06, q.y));
-  } else if (matId < 2.5) {
-    // Cockpit: floorboards along the boat, frames up the sides, thwarts
-    float boards = smoothstep(0.0, 0.08, abs(fract(q.z * 34.0) - 0.5) * 2.0);
-    float frames = 1.0 - smoothstep(0.08, 0.20, abs(fract(q.x * 15.0) - 0.5) * 2.0);
-    float grain = fbm2(vec2(q.x * 22.0, q.z * 60.0));
-    albedo = mix(vec3(0.70, 0.46, 0.24), vec3(0.90, 0.67, 0.40), grain);
-    albedo *= mix(0.62, 1.0, boards);
-    if (abs(nl.y) < 0.6) albedo *= 1.0 - frames * 0.35;
-    ao = mix(0.55, 1.0, smoothstep(0.014, 0.085, q.y));
-  } else if (matId < 3.5) {
-    // Gunwale, rub rail and stem: slightly darker oiled trim
-    float grain = fbm2(vec2(q.x * 30.0, q.y * 30.0));
-    albedo = mix(vec3(0.56, 0.33, 0.15), vec3(0.78, 0.52, 0.27), grain);
-    specAmt = 0.18;
-    specPow = 28.0;
-  } else if (matId < 4.5) {
-    // Mast and yard
-    albedo = vec3(0.50, 0.31, 0.15);
-    specAmt = 0.16;
-    specPow = 24.0;
-  } else if (matId < 5.5) {
-    // Deep royal blue upper sail panel
-    albedo = vec3(0.06, 0.13, 0.60);
-    specAmt = 0.12;
-    specPow = 12.0;
-  } else if (matId < 6.5) {
-    // Off-white lower sail panel
-    albedo = vec3(0.93, 0.93, 0.90);
-    specAmt = 0.08;
-    specPow = 10.0;
-  } else if (matId < 7.5) {
-    // Crates: pale slats with dark gaps and corner battens
-    vec3 a = abs(nl);
-    vec2 uv = a.y > 0.6 ? q.xz : (a.x > a.z ? q.yz : q.xy);
-    float slats = 1.0 - smoothstep(0.80, 0.95, abs(fract(uv.y * 34.0) - 0.5) * 2.0);
-    float grain = fbm2(uv * vec2(40.0, 9.0));
-    albedo = mix(vec3(0.66, 0.46, 0.25), vec3(0.88, 0.70, 0.45), grain);
-    albedo *= mix(0.55, 1.0, slats);
-  } else if (matId < 8.5) {
-    // Hemp rigging
-    albedo = vec3(0.84, 0.77, 0.62);
-    specAmt = 0.04;
-  } else if (matId < 9.5) {
-    // Barrel: staves and dark iron hoops
-    float hoop = 1.0 - smoothstep(0.004, 0.007, min(abs(q.y - 0.056 - 0.024), abs(q.y - 0.056 + 0.024)));
-    float stave = smoothstep(0.0, 0.15, abs(fract(atan(q.z - 0.030, q.x - 0.255) * 2.2) - 0.5) * 2.0);
-    albedo = mix(vec3(0.48, 0.28, 0.13), vec3(0.70, 0.45, 0.22), stave);
-    albedo = mix(albedo, vec3(0.20, 0.18, 0.17), hoop);
-  } else {
-    // Red-orange net floats
-    albedo = vec3(0.86, 0.34, 0.16);
-    specAmt = 0.20;
-  }
-
-  float diff = max(dot(n, sunDir), 0.0);
-  float fill = max(dot(n, normalize(vec3(-0.6, 0.45, 0.5))), 0.0);
-  float sky = 0.5 + 0.5 * n.y;
-  float spec = pow(max(dot(reflect(-sunDir, n), -rd), 0.0), specPow);
-  vec3 col = albedo * (0.30 * sky + 0.85 * diff + 0.16 * fill) * ao;
-  col += vec3(0.10, 0.22, 0.32) * albedo * clamp(-n.y, 0.0, 1.0) * 0.5;
-  col += vec3(1.0, 0.97, 0.92) * spec * specAmt;
-
-  if (matId > 4.5 && matId < 6.5) {
-    // Thin canvas glows when back-lit
-    float trans = max(dot(-n, sunDir), 0.0);
-    col += albedo * trans * 0.35;
-  }
-  return col;
-}
-
-vec3 shadeSail(vec3 posW, float which, vec3 rd, vec3 sunDir) {
-  vec3 q = toBoat(posW);
-  vec3 n = transpose(gBoatR) * sailNormalLocal(q.xy, which);
-  if (dot(n, rd) > 0.0) n = -n;
-  float inside = -sailOutline(q.xy, which);
-  vec3 albedo = which < 0.5 ? vec3(0.06, 0.13, 0.62) : vec3(0.94, 0.94, 0.91);
-  float diff = max(dot(n, sunDir), 0.0);
-  float back = max(dot(-n, sunDir), 0.0);
-  float sky = 0.5 + 0.5 * n.y;
-  vec3 col = albedo * (which < 0.5 ? 0.36 * sky + 0.80 * diff + 0.28 * back : 0.68 * sky + 0.58 * diff + 0.30 * back);
-  col *= mix(1.0, 0.85, smoothstep(0.0, 0.16, inside));
-  col += vec3(1.0) * pow(max(dot(reflect(-sunDir, n), -rd), 0.0), 14.0) * 0.10;
-  // stitched bolt rope along the panel edge
-  col *= 1.0 - 0.30 * (1.0 - smoothstep(0.0, 0.006, inside));
-  return col;
-}
-
-// Composite the boat (solid parts and both sail panels, back to front) over a background.
-vec3 renderBoat(vec3 ro, vec3 rd, float tMax, float pxScale, vec3 sunDir, vec3 behind, out float tHit, out float alpha) {
-  tHit = tMax;
-  alpha = 0.0;
-  vec3 bHit = traceBoat(ro, rd, 0.002, tMax, pxScale);
-  float l0 = bHit.z > 0.002 ? bHit.x : -1.0;
-  float tOpaque = bHit.z > 0.98 ? bHit.x : tMax;
-  float l1 = -1.0;
-  float l2 = -1.0;
-  vec2 sB = vec2(-1.0, 0.0);
-  vec2 sW = vec2(-1.0, 0.0);
-  vec3 o = toBoat(ro);
-  vec3 d = gBoatR * rd;
-  vec2 span = rayAabb(o, d, vec3(-0.26, 0.05, -0.13), vec3(0.46, 0.72, 0.0));
-  if (span.y > max(span.x, 0.0) && span.x < tOpaque) {
-    float aa = max(pxScale * 0.8, 0.0015);
-    sB = traceSail(o, d, 0.0, aa);
-    sW = traceSail(o, d, 1.0, aa);
-    if (sB.x > 0.0 && sB.x < tOpaque) l1 = sB.x;
-    if (sW.x > 0.0 && sW.x < tOpaque) l2 = sW.x;
-  }
-  vec3 col = behind;
-  for (int pass = 0; pass < 3; pass++) {
-    float far = max(l0, max(l1, l2));
-    if (far < 0.0) break;
-    float cov;
-    if (far == l0) {
-      cov = bHit.z;
-      col = mix(col, shadeBoat(ro + rd * l0, bHit.y, rd, sunDir), cov);
-      l0 = -1.0;
-    } else if (far == l1) {
-      cov = sB.y;
-      col = mix(col, shadeSail(ro + rd * l1, 0.0, rd, sunDir), cov);
-      l1 = -1.0;
-    } else {
-      cov = sW.y;
-      col = mix(col, shadeSail(ro + rd * l2, 1.0, rd, sunDir), cov);
-      l2 = -1.0;
-    }
-    alpha = alpha + cov * (1.0 - alpha);
-    if (cov > 0.5) tHit = min(tHit, far);
-  }
-  return col;
-}
-
-// ---- Coral reef (back-right shelf, seen through the right face) ----
-
-// Branching coral bush: trunk forking into upturned tines (staghorn, finger and soft corals).
-float sdCoralBush(vec3 q, float s, float seed, float spread) {
-  q /= s;
-  float d = sdTaper(q, vec3(0.0, -0.02, 0.0), vec3(0.0, 0.06, 0.0), 0.022, 0.016);
-  for (int i = 0; i < 6; i++) {
-    float fi = float(i);
-    float a = fi * 1.0472 + seed;
-    vec3 dir = vec3(cos(a), 0.0, sin(a));
-    vec3 b0 = vec3(0.0, 0.025 + 0.012 * mod(fi, 2.0), 0.0);
-    vec3 b1 = dir * (0.055 + 0.02 * sin(fi * 2.3 + seed)) * spread + vec3(0.0, 0.085 + 0.03 * cos(fi * 1.7 + seed), 0.0);
-    d = min(d, sdTaper(q, b0, b1, 0.016, 0.011));
-    vec3 b2 = b1 + dir * 0.03 * spread + vec3(0.0, 0.055, 0.0);
-    d = min(d, sdTaper(q, b1, b2, 0.011, 0.008));
-  }
-  return d * s;
-}
-
-// Knobbly mound (cauliflower coral)
-float sdLumps(vec3 q, float r) {
-  float d = length(q) - r;
-  d = min(d, length(q - vec3(r * 0.85, -r * 0.25, r * 0.35)) - r * 0.72);
-  d = min(d, length(q - vec3(-r * 0.75, -r * 0.30, r * 0.45)) - r * 0.70);
-  d = min(d, length(q - vec3(r * 0.10, -r * 0.30, -r * 0.85)) - r * 0.68);
-  d = min(d, length(q - vec3(-r * 0.55, r * 0.10, -r * 0.55)) - r * 0.62);
-  return d + 0.0045 * sin(q.x * 110.0) * sin(q.y * 105.0) * sin(q.z * 115.0);
-}
-
-// Bounding-sphere gate: march straight to the cluster until close enough to evaluate it.
-#define REEF_GATE(c, r) { float bnd_ = length(p - (c)) - (r); if (bnd_ > 0.03) { res.x = min(res.x, bnd_); } else {
-#define REEF_END } }
-
-// mat: 1 yellow tube sponge, 2 salmon cauliflower, 3 pale pink finger coral, 4 brain coral,
-//      5 tan staghorn, 6 green kelp, 7 reef rock, 8 grey-green plate coral, 9 blue-grey soft coral,
-//      10 red coral, 11 sea grass, 12+ small encrusting corals (palette index)
-vec2 mapReef(vec3 p, float t) {
-  vec2 res = vec2(1e4, 0.0);
-
-  // Rough reef rocks forming the shelf the corals grow on
-  REEF_GATE(vec3(0.60, -0.52, -0.58), 0.52)
-    float bump = 0.012 * sin(p.x * 47.0) * sin(p.y * 41.0) * sin(p.z * 43.0)
-               + 0.006 * sin(p.x * 97.0 + 1.0) * sin(p.z * 89.0);
-    float d = sdEllipsoid(p - vec3(0.62, terrainBase(vec2(0.62, -0.62)) - 0.01, -0.62), vec3(0.20, 0.065, 0.17));
-    d = min(d, sdEllipsoid(p - vec3(0.42, terrainBase(vec2(0.42, -0.46)) - 0.01, -0.46), vec3(0.13, 0.060, 0.11)));
-    d = min(d, sdEllipsoid(p - vec3(0.80, terrainBase(vec2(0.80, -0.80)) - 0.01, -0.80), vec3(0.14, 0.050, 0.12)));
-    d = min(d, sdEllipsoid(p - vec3(0.36, terrainBase(vec2(0.36, -0.22)) + 0.01, -0.22), vec3(0.09, 0.060, 0.08)));
-    d = min(d, sdEllipsoid(p - vec3(0.52, terrainBase(vec2(0.52, -0.86)) - 0.01, -0.86), vec3(0.12, 0.050, 0.10)));
-    d = (d + bump) * 0.8;
-    if (d < res.x) res = vec2(d, 7.0);
-  REEF_END
-
-  // Brain coral dome on a grey-green plate, crowning the reef
-  REEF_GATE(vec3(0.59, -0.40, -0.62), 0.19)
-    vec3 q = p - vec3(0.59, terrainBase(vec2(0.59, -0.62)) + 0.058, -0.62);
-    float d = sdEllipsoid(q, vec3(0.102, 0.072, 0.098));
-    if (d < res.x) res = vec2(d, 4.0);
-    float plate = sdEllipsoid(q - vec3(0.02, -0.046, 0.03), vec3(0.160, 0.015, 0.135));
-    if (plate < res.x) res = vec2(plate, 8.0);
-  REEF_END
-
-  // Tan staghorn coral behind the brain coral
-  REEF_GATE(vec3(0.58, -0.36, -0.90), 0.28)
-    vec3 q = p - vec3(0.58, terrainBase(vec2(0.58, -0.90)) - 0.01, -0.90);
-    float d = sdCoralBush(q, 1.55, 0.4, 1.45);
-    if (d < res.x) res = vec2(d, 5.0);
-  REEF_END
-
-  // Tall swaying kelp at the back-right corner
-  REEF_GATE(vec3(0.88, -0.34, -0.93), 0.33)
-    vec3 q = p - vec3(0.88, terrainBase(vec2(0.88, -0.93)), -0.93);
-    float d = 1e4;
-    for (int i = 0; i < 4; i++) {
-      float fi = float(i);
-      vec3 o = vec3(sin(fi * 2.4) * 0.06, 0.0, cos(fi * 2.4) * 0.06);
-      float hgt = 0.40 + 0.07 * sin(fi * 1.9);
-      vec3 k = q - o;
-      float wav = sin(k.y * 19.0 - t * 1.6 + fi * 1.3) * 0.034 * smoothstep(0.0, 0.10, k.y);
-      k.x -= wav;
-      k.z -= wav * 0.6;
-      float blade = sdCapsule(k * vec3(1.0, 1.0, 2.4), vec3(0.0, -0.02, 0.0), vec3(0.0, hgt, 0.0), 0.017);
-      d = min(d, blade * 0.40);
-    }
-    if (d < res.x) res = vec2(d, 6.0);
-  REEF_END
-
-  // Golden-yellow tube sponges
-  REEF_GATE(vec3(0.69, -0.45, -0.35), 0.16)
-    vec3 q = (p - vec3(0.69, terrainBase(vec2(0.69, -0.35)) - 0.015, -0.35)) / 1.2;
-    float d = sdCapsule(q, vec3(0.0, 0.0, 0.0), vec3(-0.008, 0.130, 0.004), 0.021);
-    d = min(d, sdCapsule(q, vec3(0.038, 0.0, -0.016), vec3(0.048, 0.105, -0.022), 0.019));
-    d = min(d, sdCapsule(q, vec3(-0.036, 0.0, 0.020), vec3(-0.052, 0.092, 0.030), 0.018));
-    d = min(d, sdCapsule(q, vec3(0.010, 0.0, 0.042), vec3(0.016, 0.074, 0.056), 0.016));
-    d = min(d, sdCapsule(q, vec3(-0.020, 0.0, -0.038), vec3(-0.028, 0.064, -0.052), 0.015));
-    d = max(d, -(length(q.xz - vec2(-0.008, 0.004)) - 0.012) * step(0.115, q.y)) * 1.2;
-    if (d < res.x) res = vec2(d, 1.0);
-  REEF_END
-
-  // Salmon cauliflower coral and red balls near the glass
-  REEF_GATE(vec3(0.92, -0.53, -0.46), 0.17)
-    vec3 q = p - vec3(0.92, terrainBase(vec2(0.92, -0.40)) + 0.048, -0.40);
-    float d = sdLumps(q, 0.062);
-    if (d < res.x) res = vec2(d, 2.0);
-    vec3 qr = p - vec3(0.93, terrainBase(vec2(0.93, -0.56)) + 0.028, -0.56);
-    float dr = length(qr) - 0.032;
-    dr = min(dr, length(qr - vec3(-0.035, -0.006, 0.040)) - 0.026);
-    dr = min(dr, length(qr - vec3(-0.050, -0.010, -0.025)) - 0.022);
-    dr += 0.003 * sin(qr.x * 150.0) * sin(qr.y * 140.0) * sin(qr.z * 160.0);
-    if (dr < res.x) res = vec2(dr, 10.0);
-  REEF_END
-
-  // Pink finger coral at the front of the reef, pale white-pink branching coral below it
-  REEF_GATE(vec3(0.87, -0.56, -0.22), 0.18)
-    vec3 q = p - vec3(0.87, terrainBase(vec2(0.87, -0.22)) - 0.01, -0.22);
-    float d = sdCoralBush(q, 1.35, 1.1, 1.05);
-    d = min(d, sdCoralBush(q - vec3(-0.06, -0.005, 0.07), 0.95, 2.3, 0.9));
-    if (d < res.x) res = vec2(d, 3.0);
-  REEF_END
-  REEF_GATE(vec3(0.76, -0.72, -0.05), 0.17)
-    vec3 q = p - vec3(0.76, terrainBase(vec2(0.76, -0.05)) - 0.01, -0.05);
-    float d = sdCoralBush(q, 1.15, 0.5, 1.5);
-    if (d < res.x) res = vec2(d, 3.0);
-  REEF_END
-
-  // Dark red coral bush
-  REEF_GATE(vec3(0.63, -0.65, -0.16), 0.13)
-    vec3 q = p - vec3(0.63, terrainBase(vec2(0.63, -0.16)) - 0.01, -0.16);
-    float d = sdCoralBush(q, 0.85, 0.3, 1.3);
-    if (d < res.x) res = vec2(d, 10.0);
-  REEF_END
-
-  // Grey-green plate coral and blue-grey / violet soft corals on the far side
-  REEF_GATE(vec3(0.48, -0.62, -0.19), 0.13)
-    vec3 q = p - vec3(0.48, terrainBase(vec2(0.48, -0.19)), -0.19);
-    float d = sdEllipsoid(q - vec3(0.0, 0.060, 0.0), vec3(0.095, 0.013, 0.080));
-    d = min(d, sdCapsule(q, vec3(0.0, -0.01, 0.0), vec3(0.0, 0.055, 0.0), 0.016));
-    if (d < res.x) res = vec2(d, 8.0);
-  REEF_END
-  REEF_GATE(vec3(0.41, -0.46, -0.34), 0.19)
-    vec3 q = p - vec3(0.41, terrainBase(vec2(0.41, -0.34)) - 0.01, -0.34);
-    float d = sdCoralBush(q, 1.20, 2.0, 1.4);
-    if (d < res.x) res = vec2(d, 9.0);
-  REEF_END
-  REEF_GATE(vec3(0.53, -0.43, -0.39), 0.14)
-    vec3 q = p - vec3(0.53, terrainBase(vec2(0.53, -0.39)) - 0.01, -0.39);
-    float d = sdCoralBush(q, 0.90, 0.9, 1.3);
-    if (d < res.x) res = vec2(d, 12.0);
-  REEF_END
-
-  // Hazy back-left end of the reef: rocks with soft corals and a plate coral
-  REEF_GATE(vec3(0.26, -0.49, -0.42), 0.26)
-    vec3 q1 = p - vec3(0.30, terrainBase(vec2(0.30, -0.32)) - 0.01, -0.32);
-    vec3 q2 = p - vec3(0.18, terrainBase(vec2(0.18, -0.52)) - 0.01, -0.52);
-    float bump = 0.010 * sin(p.x * 51.0) * sin(p.y * 44.0) * sin(p.z * 47.0);
-    float dr = min(sdEllipsoid(q1, vec3(0.12, 0.075, 0.10)), sdEllipsoid(q2, vec3(0.11, 0.065, 0.09)));
-    dr = (dr + bump) * 0.8;
-    if (dr < res.x) res = vec2(dr, 7.0);
-    float ds = sdCoralBush(q1 - vec3(0.02, 0.05, -0.02), 1.0, 0.7, 1.5);
-    if (ds < res.x) res = vec2(ds, 9.0);
-    float dp = sdEllipsoid(q2 - vec3(0.0, 0.075, 0.0), vec3(0.08, 0.012, 0.07));
-    dp = min(dp, sdCapsule(q2, vec3(0.0, 0.03, 0.0), vec3(0.0, 0.07, 0.0), 0.012));
-    if (dp < res.x) res = vec2(dp, 8.0);
-  REEF_END
-
-  REEF_GATE(vec3(0.20, -0.66, -0.16), 0.15)
-    vec3 q = p - vec3(0.20, terrainBase(vec2(0.20, -0.16)) - 0.01, -0.16);
-    float dr = (sdEllipsoid(q, vec3(0.09, 0.05, 0.08)) + 0.008 * sin(p.x * 53.0) * sin(p.z * 49.0)) * 0.8;
-    if (dr < res.x) res = vec2(dr, 7.0);
-    float ds = sdCoralBush(q - vec3(-0.01, 0.03, 0.01), 0.95, 1.9, 1.5);
-    if (ds < res.x) res = vec2(ds, 9.0);
-  REEF_END
-
-  // Sea grass tuft and a small round urchin-like coral on the open sand
-  REEF_GATE(vec3(0.43, -0.75, 0.03), 0.11)
-    vec3 q = p - vec3(0.43, terrainBase(vec2(0.43, 0.03)) - 0.01, 0.03);
-    float d = 1e4;
-    for (int i = 0; i < 7; i++) {
-      float fi = float(i);
-      float a = fi * 0.9 + 0.3;
-      vec3 tip = vec3(cos(a) * 0.055, 0.085 + 0.025 * sin(fi * 2.7), sin(a) * 0.050);
-      tip.x += sin(t * 1.4 + fi) * 0.008;
-      d = min(d, sdTaper(q, vec3(0.0), tip, 0.006, 0.002));
-    }
-    if (d < res.x) res = vec2(d, 11.0);
-  REEF_END
-  REEF_GATE(vec3(0.60, -0.79, 0.33), 0.07)
-    vec3 q = p - vec3(0.60, terrainBase(vec2(0.60, 0.33)) + 0.012, 0.33);
-    float d = sdEllipsoid(q, vec3(0.038, 0.030, 0.038));
-    if (d < res.x) res = vec2(d, 4.0);
-  REEF_END
-
-  // Dense carpet of small encrusting corals over the shelf (one jittered coral per cell)
-  float cs = 0.075;
-  vec2 zc = (p.xz - vec2(0.58, -0.56)) / vec2(0.40, 0.42);
-  if (dot(zc, zc) < 1.4 && p.y < -0.30) {
-    vec2 cell = floor(p.xz / cs);
-    vec2 cc = (cell + 0.5) * cs;
-    vec2 local = p.xz - cc;
-    vec2 ze = (cc - vec2(0.58, -0.56)) / vec2(0.40, 0.42);
-    float hsh = hash12(cell * 1.7 + 0.3);
-    vec2 jit = (hash22(cell + 11.0) - 0.5) * cs * 0.32;
-    float border = cs * 0.5 - max(abs(local.x), abs(local.y));
-    if (dot(ze, ze) < 1.0 && hsh > 0.22) {
-      vec3 q = vec3(local.x - jit.x, p.y - terrainBase(cc + jit) + 0.008, local.y - jit.y);
-      float sz = 0.016 + 0.014 * hash12(cell + 4.2);
-      float kind = floor(hsh * 3.0);
-      float d;
-      if (kind < 0.5) {
-        d = sdLumps(q - vec3(0.0, sz * 0.4, 0.0), sz);
-      } else if (kind < 1.5) {
-        d = sdCoralBush(q, sz * 22.0, hsh * 6.0, 1.2);
-      } else {
-        d = min(
-          sdCapsule(q, vec3(0.0), vec3(0.004, sz * 2.4, 0.0), sz * 0.55),
-          sdCapsule(q, vec3(sz * 0.8, 0.0, sz * 0.3), vec3(sz, sz * 1.8, sz * 0.4), sz * 0.45)
-        );
-      }
-      float pal = floor(hash12(cell + 7.7) * 6.0);
-      if (d < res.x) res = vec2(d, 12.0 + pal);
-    }
-    // never step past a cell border (or below the carpet top) without re-evaluating
-    float above = p.y - terrainBase(p.xz) - 0.11;
-    res.x = min(res.x, max(max(border, above), 0.0) + 0.006);
-  }
-
-  return res;
-}
-
-vec3 reefNormal(vec3 p, float t) {
-  vec2 e = vec2(0.0022, -0.0022);
-  return normalize(
-    e.xyy * mapReef(p + e.xyy, t).x +
-    e.yyx * mapReef(p + e.yyx, t).x +
-    e.yxy * mapReef(p + e.yxy, t).x +
-    e.xxx * mapReef(p + e.xxx, t).x
-  );
-}
-
-vec2 traceReef(vec3 ro, vec3 rd, float tMax, float t) {
-  vec2 span = rayAabb(ro, rd, vec3(0.05, -0.86, -1.0), vec3(1.0, -0.05, 0.42));
-  float startT = max(span.x, 0.004);
-  float endT = min(span.y, tMax);
-  if (startT >= endT) return vec2(-1.0, -1.0);
-  float d = startT;
-  for (int i = 0; i < 96; i++) {
-    vec2 h = mapReef(ro + rd * d, t);
-    if (h.x < 0.0015) return vec2(d, h.y);
-    d += max(h.x, 0.0018);
-    if (d > endT) break;
-  }
-  return vec2(-1.0, -1.0);
-}
-
-vec3 reefPalette(float idx) {
-  if (idx < 0.5) return vec3(0.58, 0.36, 0.72);
-  if (idx < 1.5) return vec3(0.95, 0.56, 0.62);
-  if (idx < 2.5) return vec3(0.98, 0.56, 0.26);
-  if (idx < 3.5) return vec3(0.30, 0.64, 0.62);
-  if (idx < 4.5) return vec3(0.94, 0.80, 0.32);
-  return vec3(0.92, 0.84, 0.70);
-}
-
-vec3 shadeReef(vec3 pos, float matId, float t, vec3 sunDir) {
-  vec3 n = reefNormal(pos, t);
-  vec3 albedo = vec3(0.30, 0.32, 0.30);
-
-  if (matId < 1.5) {
-    float rib = 0.5 + 0.5 * sin(pos.y * 120.0);
-    albedo = mix(vec3(0.88, 0.60, 0.06), vec3(1.00, 0.85, 0.20), 0.5 + 0.5 * rib);
-  } else if (matId < 2.5) {
-    float knob = vnoise(pos.xz * 90.0 + pos.y * 60.0);
-    albedo = mix(vec3(0.90, 0.50, 0.40), vec3(1.00, 0.78, 0.64), knob);
-  } else if (matId < 3.5) {
-    float tip = smoothstep(0.0, 0.10, pos.y - terrainBase(pos.xz));
-    albedo = mix(vec3(0.84, 0.50, 0.56), vec3(1.00, 0.90, 0.90), tip);
-  } else if (matId < 4.5) {
-    // Brain coral meandering grooves
-    vec2 bp = pos.xz * 75.0 + vec2(fbm2(pos.xz * 18.0), fbm2(pos.xz * 18.0 + 5.0)) * 6.0;
-    float groove = abs(sin(bp.x + sin(bp.y * 0.7) * 2.0));
-    albedo = mix(vec3(0.44, 0.40, 0.30), vec3(0.90, 0.84, 0.66), smoothstep(0.15, 0.55, groove));
-  } else if (matId < 5.5) {
-    float tip = smoothstep(0.04, 0.18, pos.y - terrainBase(pos.xz));
-    albedo = mix(vec3(0.72, 0.44, 0.26), vec3(0.96, 0.72, 0.50), tip);
-  } else if (matId < 6.5) {
-    float leaf = 0.5 + 0.5 * sin(pos.y * 40.0 + pos.x * 20.0);
-    albedo = mix(vec3(0.12, 0.34, 0.12), vec3(0.42, 0.64, 0.22), leaf);
-  } else if (matId < 7.5) {
-    float rockN = fbm2(pos.xz * 11.0 + pos.y * 7.0);
-    albedo = mix(vec3(0.16, 0.19, 0.19), vec3(0.36, 0.40, 0.36), rockN);
-    albedo = mix(albedo, vec3(0.36, 0.48, 0.32), smoothstep(0.55, 0.70, fbm2(pos.xz * 16.0 + 3.0)) * 0.6);
-  } else if (matId < 8.5) {
-    float ring = 0.5 + 0.5 * sin(length(pos.xz - vec2(0.60, -0.60)) * 150.0);
-    albedo = mix(vec3(0.42, 0.52, 0.42), vec3(0.64, 0.72, 0.56), ring * max(n.y, 0.0));
-  } else if (matId < 9.5) {
-    float tip = smoothstep(0.03, 0.13, pos.y - terrainBase(pos.xz));
-    albedo = mix(vec3(0.28, 0.40, 0.56), vec3(0.56, 0.66, 0.80), tip);
-  } else if (matId < 10.5) {
-    albedo = vec3(0.84, 0.24, 0.26);
-  } else if (matId < 11.5) {
-    albedo = vec3(0.30, 0.56, 0.22);
-  } else {
-    albedo = reefPalette(matId - 12.0);
-    albedo *= 0.85 + 0.3 * vnoise(pos.xz * 140.0 + pos.y * 90.0);
-  }
-
-  float diff = max(dot(n, sunDir), 0.0);
-  float sky = 0.5 + 0.5 * n.y;
-  float caus = caustics(pos.xz * 1.1 + pos.y * 0.25, t * 0.9);
-  vec3 col = albedo * (0.36 * sky + 0.80 * diff);
-  col += vec3(0.55, 0.85, 0.85) * albedo * caus * 0.30 * max(n.y, 0.0);
-  return col;
 }
 
 // ---- Dark rocks on the left sand ----
@@ -2057,60 +1483,6 @@ float traceRocks(vec3 ro, vec3 rd, float tMax) {
     if (d > endT) break;
   }
   return -1.0;
-}
-
-// ---- Fish school (upper right, below the surface) ----
-
-vec2 traceFish(vec3 ro, vec3 rd, float tMax, float t) {
-  vec2 span = rayAabb(ro, rd, vec3(0.55, -0.22, -1.0), vec3(1.0, 0.08, -0.10));
-  if (max(span.x, 0.004) >= min(span.y, tMax)) return vec2(-1.0, 0.0);
-  float bestT = tMax;
-  float shadeY = 0.0;
-  bool found = false;
-  for (int i = 0; i < 12; i++) {
-    float fi = float(i);
-    vec2 h = hash22(vec2(fi * 3.7, fi * 1.3 + 4.0));
-    float lane = fi / 11.0;
-    vec3 fc = vec3(
-      0.80 + (h.x - 0.5) * 0.22,
-      mix(-0.01, -0.15, lane) + (h.y - 0.5) * 0.10 + sin(t * 0.9 + fi * 2.1) * 0.008,
-      mix(-0.22, -0.92, lane) + (h.x - 0.5) * 0.10 + sin(t * 0.35 + fi) * 0.03
-    );
-    // body ellipsoid elongated along +z (the school swims toward the front)
-    vec3 rad = vec3(0.011, 0.016, 0.042);
-    vec3 oc = (ro - fc) / rad;
-    vec3 rds = rd / rad;
-    float a = dot(rds, rds);
-    float b = dot(oc, rds);
-    float c = dot(oc, oc) - 1.0;
-    float disc = b * b - a * c;
-    if (disc > 0.0) {
-      float th = (-b - sqrt(disc)) / a;
-      if (th > 0.004 && th < bestT) {
-        bestT = th;
-        shadeY = ((ro + rd * th - fc) / rad).y;
-        found = true;
-      }
-    }
-    // forked tail fin behind the body
-    vec3 tc = fc - vec3(0.0, 0.0, 0.050);
-    vec3 trad = vec3(0.005, 0.016, 0.012);
-    vec3 toc = (ro - tc) / trad;
-    vec3 trd = rd / trad;
-    float ta = dot(trd, trd);
-    float tb = dot(toc, trd);
-    float tcc = dot(toc, toc) - 1.0;
-    float tdisc = tb * tb - ta * tcc;
-    if (tdisc > 0.0) {
-      float th = (-tb - sqrt(tdisc)) / ta;
-      if (th > 0.004 && th < bestT) {
-        bestT = th;
-        shadeY = 0.7;
-        found = true;
-      }
-    }
-  }
-  return found ? vec2(bestT, shadeY) : vec2(-1.0, 0.0);
 }
 
 // ---- Layered sediment strata on the cut faces below the seabed ----
@@ -2197,28 +1569,6 @@ float traceTerrain(vec3 ro, vec3 rd, float tMax) {
   return -1.0;
 }
 
-// ---- Light shafts fanning down from the surface ----
-
-vec3 lightShafts(vec3 roG, vec3 rdG, float tLen, float t, float jitter) {
-  vec3 lightPos = vec3(0.55, 1.45, 0.70);
-  float acc = 0.0;
-  float span = min(tLen, 2.6);
-  float stepLen = span / 16.0;
-  for (int i = 0; i < 16; i++) {
-    float d = (float(i) + jitter) * stepLen;
-    vec3 p = roG + rdG * d;
-    float depth = WATER_BASE - p.y;
-    if (depth < 0.0) continue;
-    // where the light reaching p entered the surface (beams diverge from a point above)
-    vec2 s = lightPos.xz + (p.xz - lightPos.xz) * (lightPos.y - WATER_BASE) / (lightPos.y - p.y);
-    float beam = vnoise(s * vec2(11.0, 7.0) + vec2(t * 0.20, -t * 0.12));
-    beam = beam * 0.65 + 0.35 * vnoise(s * vec2(23.0, 15.0) - vec2(t * 0.15, 0.0));
-    beam = pow(clamp(beam, 0.0, 1.0), 5.0);
-    acc += beam * exp(-depth * 1.5) * smoothstep(0.0, 0.18, depth) * stepLen;
-  }
-  return vec3(0.20, 0.60, 0.70) * acc;
-}
-
 // ---- Underwater view through a side face ----
 
 vec3 traceUnderwater(
@@ -2237,7 +1587,7 @@ vec3 traceUnderwater(
   vec3 rdG = G * rdC;
 
   // Underside of the wavy surface when the ray climbs toward it
-  float maxAmp = 0.105 * (1.0 + chop);
+  float maxAmp = waterMaxAmp(chop);
   float yMin = WATER_BASE - maxAmp;
   float yMax = WATER_BASE + maxAmp;
   float tSurf = tExit;
@@ -2284,22 +1634,10 @@ vec3 traceUnderwater(
     hitKind = 1;
   }
 
-  vec2 rHit = traceReef(roG, rdG, bestT, t);
-  if (rHit.x > 0.0 && rHit.x < bestT) {
-    bestT = rHit.x;
-    hitKind = 2;
-  }
-
   float tRock = traceRocks(roG, rdG, bestT);
   if (tRock > 0.0 && tRock < bestT) {
     bestT = tRock;
-    hitKind = 5;
-  }
-
-  vec2 fHit = traceFish(roG, rdG, bestT, t);
-  if (fHit.x > 0.0 && fHit.x < bestT) {
-    bestT = fHit.x;
-    hitKind = 3;
+    hitKind = 2;
   }
 
   // Water colour seen along this ray: brighter toward the sunlit right, darker in the depths
@@ -2318,27 +1656,24 @@ vec3 traceUnderwater(
     vec3 albedo = mix(sand, vec3(0.30, 0.34, 0.30), rockiness * 0.7);
     albedo = mix(albedo, vec3(0.13, 0.16, 0.17), peb * 0.85);
     vec3 pn = normalize(tn + vec3(rel.x, 0.0, rel.y) * peb * 0.35);
-    float caus = caustics(hp.xz, t * 0.8) * (1.0 - peb * 0.7);
-    float diff = max(dot(pn, sunDir), 0.0);
-    hitCol = albedo * (0.34 + 0.62 * diff);
-    hitCol += vec3(0.95, 0.97, 0.92) * caus * mix(0.42, 0.26, faceLit);
+    // sunlight through the waves above: bright caustic lines, dimmer between them
+    float light = causticLight(hp, t, chop, 3, 0.12, CAUSTIC_FOCUS);
+    float diff = clamp(dot(pn, sunDir) * 0.6 + 0.4, 0.0, 1.0);
+    hitCol = albedo * (0.34 + 0.62 * diff * mix(1.0, min(light, 1.6), CAUSTIC_DIM));
+    float lines = 1.0 - exp(-max(light - 1.0, 0.0) * 0.8);
+    hitCol += vec3(0.95, 0.97, 0.92) * lines * (1.0 - peb * 0.7) * mix(0.42, 0.26, faceLit) * CAUSTIC_GAIN;
   } else if (hitKind == 2) {
-    hitCol = shadeReef(roG + rdG * bestT, rHit.y, t, sunDir);
-  } else if (hitKind == 5) {
     vec3 hp = roG + rdG * bestT;
     vec3 rn = rocksNormal(hp);
     float diff = max(dot(rn, sunDir), 0.0);
     float rockN = fbm2(hp.xz * 20.0 + hp.y * 12.0);
     vec3 albedo = mix(vec3(0.06, 0.08, 0.09), vec3(0.24, 0.29, 0.30), rockN);
     hitCol = albedo * (0.30 + 1.10 * diff) + albedo * vec3(0.4, 0.7, 0.7) * max(rn.y, 0.0) * 0.35;
-    hitCol += vec3(0.45, 0.70, 0.70) * caustics(hp.xz * 1.3, t * 0.8) * 0.12 * max(rn.y, 0.0);
-  } else if (hitKind == 3) {
-    // fish: dark backs, silver bellies
-    hitCol = mix(vec3(0.72, 0.80, 0.82), vec3(0.10, 0.16, 0.22), smoothstep(-0.4, 0.5, fHit.y));
+    hitCol += vec3(0.45, 0.70, 0.70) * max(causticLight(hp, t, chop, 3, 0.12, CAUSTIC_FOCUS) - 1.0, 0.0) * 0.12 * max(rn.y, 0.0);
   } else if (hitUnderside) {
     // Total internal reflection: the underside mirrors the dark water, crests catch a little light
     vec3 sp = roG + rdG * bestT;
-    vec3 wn = waterNormal(sp.xz, t, chop);
+    vec3 wn = waterNormal(sp.xz, t, chop, 0.05);
     float glint = pow(clamp(1.0 - abs(dot(wn, rdG)), 0.0, 1.0), 3.0);
     hitCol = scatter * 0.70 + vec3(0.10, 0.20, 0.26) * glint;
   }
@@ -2346,21 +1681,49 @@ vec3 traceUnderwater(
   vec3 absorb = mix(vec3(3.0, 1.90, 1.60), vec3(0.72, 0.44, 0.40), faceLit);
   vec3 trans = exp(-absorb * bestT * (0.40 + 0.90 * bestT));
   vec3 col = mix(scatter, hitCol, trans);
-  col += lightShafts(roG, rdG, bestT, t, 0.5) * shaftAmt;
+  col += lightShafts(roG, rdG, bestT, t, chop, 0.5) * shaftAmt;
   return col;
 }
 
-// ---- Ocean surface seen from above (opaque deep sea) ----
+// ---- Ocean surface seen from above: Seascape's sea colour and CaliCoastReplay's day grade ----
 
-vec3 skyColor(vec3 r) {
-  float up = clamp(r.y, 0.0, 1.0);
-  return mix(vec3(0.82, 0.84, 0.84), vec3(0.52, 0.62, 0.72), pow(up, 0.55));
+vec3 rgb2hsv(vec3 c) {
+  vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+  vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
+  vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+  float d = q.x - min(q.w, q.y);
+  float e = 1.0e-10;
+  return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
 }
 
-vec3 shadeOceanSurface(vec3 hitPosC, vec3 rdC, mat3 G, float t, float chop, vec3 sunDir, float pxScale) {
+vec3 hsv2rgb(vec3 c) {
+  vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+  vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+  return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+}
+
+vec3 seaSkyColor(vec3 e) {
+  e.y = max(e.y, 0.0);
+  return vec3(pow(1.0 - e.y, 2.0), 1.0 - e.y, 0.6 + (1.0 - e.y) * 0.4);
+}
+
+float seaDiffuse(vec3 n, vec3 l, float p) {
+  return pow(dot(n, l) * 0.4 + 0.6, p);
+}
+
+float seaSpecular(vec3 n, vec3 l, vec3 e, float s) {
+  float nrm = (s + 8.0) / (3.1415 * 8.0);
+  return pow(max(dot(reflect(e, n), l), 0.0), s) * nrm;
+}
+
+// The camera distance whose darkening and grade the whole block gets (Seascape varies it per pixel).
+const float SEA_VIEW_DIST = 9.0;
+
+vec3 shadeOceanSurface(vec3 hitPosC, vec3 rdC, mat3 G, float t, float chop, float pxScale) {
   vec3 hitPosG = G * hitPosC;
   vec3 rdG = G * rdC;
-  vec3 wn = waterNormal(hitPosG.xz, t, chop);
+  // Seascape widens its normal step with distance; a few pixels keeps the glitter from aliasing
+  vec3 n = waterNormal(hitPosG.xz, t, chop, max(pxScale * SEA_SCALE * 3.0, 0.02));
 
   // Rounded glassy lip: the surface curls down into the cut faces
   vec3 ah = abs(hitPosC);
@@ -2368,50 +1731,43 @@ vec3 shadeOceanSurface(vec3 hitPosC, vec3 rdC, mat3 G, float t, float chop, vec3
   float lip = 1.0 - smoothstep(0.0, 0.022, edgeD);
   if (lip > 0.0) {
     vec3 outward = G * (ah.x > ah.z ? vec3(sign(hitPosC.x), 0.0, 0.0) : vec3(0.0, 0.0, sign(hitPosC.z)));
-    wn = normalize(mix(wn, normalize(wn + outward * 1.6), lip));
+    n = normalize(mix(n, normalize(n + outward * 1.6), lip));
   }
 
-  float cosI = max(dot(wn, -rdG), 0.0);
-  float fres = 0.02 + 0.98 * pow(1.0 - cosI, 5.0);
-  vec3 refl = reflect(rdG, wn);
-  vec3 sky = skyColor(refl);
+  // Seascape's getSeaColor: sky reflection by fresnel over the sunlit water, lighter on the crests
+  vec3 light = normalize(SEA_LIGHT);
+  float fresnel = pow(1.0 - max(dot(n, -rdG), 0.0), 3.0) * 0.45;
+  vec3 reflected = seaSkyColor(reflect(rdG, n)) * 0.99;
+  vec3 refracted = SEA_BASE + seaDiffuse(n, light, 80.0) * SEA_WATER_COLOR * 0.27;
+  vec3 col = mix(refracted, reflected, fresnel);
+  float seaY = (hitPosG.y - WATER_BASE) * SEA_SCALE + SEA_MID;
+  float atten = max(1.0 - SEA_VIEW_DIST * SEA_VIEW_DIST * 0.001, 0.0);
+  col += SEA_WATER_COLOR * (seaY - SEA_HEIGHT) * 0.15 * atten;
+  col += vec3(seaSpecular(n, light, rdG, 90.0)) * 0.5;
 
-  // Deep body colour: dark navy, a touch lighter on wave faces turned to the light
-  float facing = clamp(dot(wn, normalize(vec3(0.35, 0.80, 0.45))), 0.0, 1.0);
-  vec3 body = mix(vec3(0.035, 0.09, 0.17), vec3(0.10, 0.19, 0.29), facing * facing);
-  vec3 col = mix(body, sky, clamp(0.03 + fres * 3.6, 0.0, 0.95));
-
-  // Soft sun sheen
-  float spec = pow(max(dot(refl, sunDir), 0.0), 60.0);
-  col += vec3(1.0, 0.97, 0.92) * spec * 0.35;
-
-  // Rippled reflection of the boat
-  vec3 reflG = reflect(rdG, normalize(mix(wn, vec3(0.0, 1.0, 0.0), 0.35)));
-  if (reflG.y > 0.0) {
-    float tR;
-    float aR;
-    vec3 rc = renderBoat(hitPosG + reflG * 0.006, reflG, 1.3, pxScale * 1.5, sunDir, vec3(0.0), tR, aR);
-    if (aR > 0.01) {
-      col = mix(col, (rc / aR) * 0.55 + body * 0.25, aR * (0.55 + 0.35 * fres));
-    }
-  }
-
-  // Foam collar where the hull and the net meet the water, a little wake off the stern
-  vec3 qb = toBoat(hitPosG);
-  float hb = hullBeam(qb.x);
-  float hullDist = max(abs(qb.z) - hb * 0.85, max(-0.36 - qb.x, qb.x - 0.44));
-  float foamN = vnoise(hitPosG.xz * 60.0 + t * 0.8);
-  float foam = exp(-max(hullDist, 0.0) * 55.0) * step(-0.02, hullDist) * smoothstep(0.30, 0.75, foamN);
-  float wake = smoothstep(-0.30, -0.50, qb.x) * exp(-abs(qb.z) * 18.0) * exp(-max(0.0, -0.36 - qb.x) * 5.0)
-             * smoothstep(0.40, 0.80, foamN);
-  col = mix(col, vec3(0.86, 0.90, 0.93), clamp(foam * 0.75 + wake * 0.45, 0.0, 0.8));
+  // CaliCoastReplay's day grade: distance falloff, brightened back up, a sheen on the highs,
+  // then contrast, saturation and a slight hue shift
+  col = max(col, 0.0) / sqrt(sqrt(SEA_VIEW_DIST));
+  col *= sqrt(sqrt(col)) * 4.0;
+  vec3 hsv = rgb2hsv(col);
+  if (hsv.z > 0.75) hsv.z -= (0.9 - hsv.z) * 1.3;
+  col = pow(max(hsv2rgb(hsv), 0.0), vec3(0.75));
+  hsv = rgb2hsv(col);
+  hsv.y += 0.131;
+  hsv.z *= sqrt(hsv.z) * 1.1;
+  hsv.z *= 0.9;
+  hsv.x -= hsv.z / 10.0;
+  hsv.x += 0.02 + hsv.z / 50.0;
+  hsv.z *= 1.01;
+  hsv.y += 0.07;
+  col = clamp(hsv2rgb(hsv), 0.0, 1.0);
 
   // Bright rim line right on the lip
   col = mix(col, vec3(0.74, 0.86, 0.94), (1.0 - smoothstep(0.0, 0.006, edgeD)) * 0.55);
   return col;
 }
 
-// ---- Air above the water: open backdrop, the sea surface and the boat ----
+// ---- Air above the water: open backdrop and the sea surface ----
 
 vec3 shadeOpenAir(
   vec3 entryPosC,
@@ -2419,7 +1775,6 @@ vec3 shadeOpenAir(
   mat3 G,
   float t,
   float chop,
-  vec3 sunDir,
   float pxScale,
   vec3 openSkyCol
 ) {
@@ -2427,7 +1782,7 @@ vec3 shadeOpenAir(
   vec3 entryPosG = G * entryPosC;
   vec3 rdG = G * rdC;
 
-  float maxAmp = 0.105 * (1.0 + chop);
+  float maxAmp = waterMaxAmp(chop);
   float yMin = WATER_BASE - maxAmp;
   float yMax = WATER_BASE + maxAmp;
   float tStart = 0.0;
@@ -2491,20 +1846,8 @@ vec3 shadeOpenAir(
   if (waterCov > 0.002) {
     float evalT = hitWater ? tWater : minClearT;
     vec3 hitPosC = entryPosC + rdC * evalT;
-    vec3 surfCol = shadeOceanSurface(hitPosC, rdC, G, t, chop, sunDir, pxScale);
+    vec3 surfCol = shadeOceanSurface(hitPosC, rdC, G, t, chop, pxScale);
     sceneCol = mix(openSkyCol, surfCol, waterCov);
-  }
-
-  float tLimit = hitWater ? tWater : tBox;
-  float boatAlpha;
-  sceneCol = renderBoat(entryPosG, rdG, tLimit, pxScale, sunDir, sceneCol, tLimit, boatAlpha);
-
-  vec2 net = traceNet(entryPosG, rdG, tLimit, pxScale);
-  if (net.x > 0.0) {
-    vec3 np = toBoat(entryPosG + rdG * net.x);
-    float fold = 0.78 + 0.22 * sin(np.x * 55.0 + np.y * 30.0);
-    vec3 netCol = vec3(0.90, 0.88, 0.80) * fold * (0.55 + 0.50 * max(dot(vec3(0.0, 0.41, -0.91), gBoatR * sunDir), 0.0));
-    sceneCol = mix(sceneCol, netCol, net.y);
   }
 
   return sceneCol;
@@ -2512,7 +1855,7 @@ vec3 shadeOpenAir(
 
 // ---- Whole-cube cutaway: open air above, sea surface, water body, seabed strata ----
 
-vec3 shadeReefCube(vec3 posC, vec3 nFaceC, vec3 rdC, float t, vec3 openSkyCol) {
+vec3 shadeOceanCube(vec3 posC, vec3 nFaceC, vec3 rdC, float t, vec3 openSkyCol) {
   float pxScale = clamp(length(fwidth(posC)), 0.002, 0.025);
 
   float spinChop = clamp(iCubeVel.w * 0.10, 0.0, 0.9);
@@ -2521,8 +1864,7 @@ vec3 shadeReefCube(vec3 posC, vec3 nFaceC, vec3 rdC, float t, vec3 openSkyCol) {
   float repairing = iCubeState.w;
   float chop = clamp(spinChop + strain * 1.0 + broken * 0.45, 0.0, 1.5);
 
-  vec3 sunDir = normalize(vec3(0.42, 0.84, 0.34));
-  setupBoat(t, chop);
+  vec3 sunDir = normalize(SEA_LIGHT);
 
   mat3 G = iCubeGravityFrame;
   vec3 posG = G * posC;
@@ -2543,7 +1885,7 @@ vec3 shadeReefCube(vec3 posC, vec3 nFaceC, vec3 rdC, float t, vec3 openSkyCol) {
 
   vec3 airCol = vec3(0.0);
   if (aboveT > 0.002) {
-    airCol = shadeOpenAir(posC, rdC, G, t, chop, sunDir, pxScale, openSkyCol);
+    airCol = shadeOpenAir(posC, rdC, G, t, chop, pxScale, openSkyCol);
   }
 
   vec3 subCol = vec3(0.0);
@@ -2611,7 +1953,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     float isDark = iCubeProgress.w;
     // Match Ghost Cube's stage background in both Light & Dark mode (no glass box above water)
     vec3 openSky = mix(vec3(0.925, 0.933, 0.949), vec3(0.153, 0.169, 0.200), isDark);
-    vec3 col = shadeReefCube(pos, iCubeFaceNormal, rd, iTime, openSky);
+    vec3 col = shadeOceanCube(pos, iCubeFaceNormal, rd, iTime, openSky);
     fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
     return;
   }
@@ -2644,7 +1986,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     vec3 nFace = a.x >= a.y && a.x >= a.z
       ? vec3(sign(hitPos.x), 0.0, 0.0)
       : (a.y >= a.z ? vec3(0.0, sign(hitPos.y), 0.0) : vec3(0.0, 0.0, sign(hitPos.z)));
-    col = shadeReefCube(hitPos, nFace, rd, iTime, bg);
+    col = shadeOceanCube(hitPos, nFace, rd, iTime, bg);
   }
 
   fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
@@ -2725,6 +2067,37 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
   fragColor = vec4(col, 1.0);
 }`,
       },
+    },
+  },
+  {
+    // Source and controls in ./a380-shader.ts. Space: gear, click: night lights, arrows: roll / pitch.
+    id: 'a380',
+    name: 'a380',
+    multiPass: true,
+    common: A380_COMMON,
+    settings: { mapping: 'cube', gravity: true, gravityMixed: false, gravityTilt: -10, width: 720, height: 720 },
+    passes: {
+      ...createEmptyPasses(),
+      bufferA: { code: A380_BUFFER_A, channels: ['A', 'keyboard', 'none', 'none'] },
+      image: { code: A380_IMAGE, channels: ['A', 'none', 'none', 'none'] },
+    },
+  },
+  {
+    // Source and controls in ./a380-ocean-shader.ts: the a380 over a vast sea in the Ocean cutaway cube.
+    // Arrows fly it (in the water a held pitch key runs the engines: dive or take off), Space: gear, click: night.
+    id: 'a380-ocean',
+    name: 'a380 ocean',
+    multiPass: true,
+    common: A380_OCEAN_COMMON,
+    // 448: the live cube shades three whole faces at this size, and this scene fills every pixel of them.
+    // At 512 about one frame in eight misses 120 fps over the clouds; at 720 it runs at 60.
+    settings: { mapping: 'cube', gravity: true, gravityMixed: true, width: 448, height: 448 },
+    passes: {
+      ...createEmptyPasses(),
+      bufferA: { code: A380_OCEAN_BUFFER_A, channels: ['A', 'keyboard', 'noise', 'none'] },
+      bufferB: { code: A380_OCEAN_BUFFER_B, channels: ['B', 'A', 'noise', 'none'] },
+      bufferC: { code: A380_OCEAN_BUFFER_C, channels: ['A', 'noise', 'none', 'none'] },
+      image: { code: A380_OCEAN_IMAGE, channels: ['A', 'B', 'noise', 'C'] },
     },
   },
 ];
@@ -2870,6 +2243,7 @@ export const ShaderStickerLab: VoidComponent = () => {
   const [paused, setPaused] = createSignal(false);
   const [ghostOverlay, setGhostOverlay] = createSignal<'off' | 'lines' | 'mask'>('off');
   const [previewScale, setPreviewScale] = createSignal<1 | 1.5 | 2>(1.5);
+  const [viewSpin, setViewSpin] = createSignal(0);
   const [compileRev, setCompileRev] = createSignal(0);
 
   const [runnerStatus, setRunnerStatus] = createSignal<ShaderRunnerStatus | null>(null);
@@ -3840,6 +3214,23 @@ export const ShaderStickerLab: VoidComponent = () => {
               </div>
             </div>
 
+            <label class="flex items-center gap-[8px] text-[0.76rem]">
+              <span class="text-muted shrink-0">Rotate view</span>
+              <input
+                id="shader-lab-view-spin"
+                type="range"
+                min="-180"
+                max="180"
+                step="1"
+                value={viewSpin()}
+                class="flex-1 min-w-0"
+                title="Spin the simulated cube about its vertical axis, as dragging spins the live cube (double-click to reset)"
+                onInput={(e) => setViewSpin(Number(e.currentTarget.value))}
+                onDblClick={() => setViewSpin(0)}
+              />
+              <span class="font-mono w-[3.4em] text-right">{viewSpin()}°</span>
+            </label>
+
             {/* Interactive Sticker Preview Box */}
             <div class="grid place-items-center p-[14px] rounded-[10px] border border-line bg-[repeating-conic-gradient(var(--chk-a)_0_25%,var(--chk-b)_0_50%)] bg-[length:16px_16px] overflow-auto">
               <div
@@ -3909,6 +3300,7 @@ export const ShaderStickerLab: VoidComponent = () => {
             <CubeStateSimulator
               mode="glsl"
               controller={mockCube}
+              spinDeg={viewSpin()}
               statusNote={
                 runnerStatus()?.usesCubeFace
                   ? '3D 6-face + iCube* active'
