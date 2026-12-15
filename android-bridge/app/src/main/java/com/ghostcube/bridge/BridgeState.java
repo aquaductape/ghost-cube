@@ -10,7 +10,7 @@ import java.util.concurrent.CopyOnWriteArraySet;
  * Thread-safe; listeners are always dispatched on the Android main thread.
  */
 public final class BridgeState {
-    public static final String VERSION = "0.1.0";
+    public static final String VERSION = "0.2.0";
     public static final int DEFAULT_PORT = 17420;
     public static final String DEFAULT_URL = "https://www.google.com/";
     public static final int DEFAULT_SQUARE_SIZE = 900;

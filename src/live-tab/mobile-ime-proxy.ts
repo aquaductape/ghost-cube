@@ -316,11 +316,11 @@ export function createMobileImeProxy(options: {
     el.setAttribute('autocapitalize', noAutoCap ? 'none' : 'sentences');
   };
 
-  const onVisualViewportResize = (): void => {
+  const onViewportResize = (): void => {
     if (!openState || disposed) return;
     const vv = window.visualViewport;
-    if (!vv) return;
-    const delta = baseViewportHeight - vv.height;
+    const curH = vv ? Math.min(window.innerHeight, vv.height) : window.innerHeight;
+    const delta = baseViewportHeight - curH;
     if (delta >= 120) {
       keyboardSeenShrunk = true;
       return;
@@ -331,13 +331,15 @@ export function createMobileImeProxy(options: {
     }
   };
 
-  window.visualViewport?.addEventListener('resize', onVisualViewportResize);
+  window.visualViewport?.addEventListener('resize', onViewportResize);
+  window.addEventListener('resize', onViewportResize);
 
   const open = (focus: RemoteEditableFocus): void => {
     if (disposed || !focus.editable) return;
     const { input, textarea } = ensureElements();
     const target = focus.multiline ? textarea : input;
     const other = focus.multiline ? input : textarea;
+    const wasAlreadyOpen = openState;
 
     currentFocus = focus;
     applyInputHints(target, focus);
@@ -360,8 +362,13 @@ export function createMobileImeProxy(options: {
     activeEl = target;
     composing = false;
     resetBuffer(target);
-    baseViewportHeight = Math.max(window.innerHeight, window.visualViewport?.height ?? window.innerHeight);
-    keyboardSeenShrunk = false;
+    const curFullH = Math.max(window.innerHeight, window.visualViewport?.height ?? window.innerHeight);
+    if (!wasAlreadyOpen) {
+      baseViewportHeight = curFullH;
+      keyboardSeenShrunk = false;
+    } else {
+      baseViewportHeight = Math.max(baseViewportHeight, curFullH);
+    }
     openedAt = performance.now();
     setOpenState(true);
 
@@ -408,7 +415,8 @@ export function createMobileImeProxy(options: {
     isOpen: () => openState,
     dispose(): void {
       disposed = true;
-      window.visualViewport?.removeEventListener('resize', onVisualViewportResize);
+      window.visualViewport?.removeEventListener('resize', onViewportResize);
+      window.removeEventListener('resize', onViewportResize);
       close({ blurRemote: false });
       inputEl?.remove();
       textareaEl?.remove();

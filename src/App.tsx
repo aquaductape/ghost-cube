@@ -9,6 +9,7 @@ import { SharedHtmlPrompt } from './components/SharedHtmlPrompt';
 import { Toast } from './components/Toast';
 import { TopTools } from './components/TopTools';
 import { AppContext } from './state/app-context';
+import { remoteKeyboardOpen } from './state/app-settings';
 import { createCubeStore } from './state/cube-store';
 import { getOrCreateEngine } from './state/engine';
 import { createSchemeStore } from './state/scheme-store';
@@ -41,11 +42,18 @@ export const App: VoidComponent = () => {
       return;
     }
 
+    const vv = window.visualViewport;
+    const visibleTop = vv ? Math.max(0, vv.offsetTop) : 0;
+    const visibleBottom = vv ? Math.min(vh, vv.offsetTop + vv.height) : vh;
+    const vk = (navigator as Navigator & { virtualKeyboard?: { boundingRect?: DOMRect } }).virtualKeyboard;
+    const vkHeight = vk?.boundingRect?.height ?? 0;
+
     const nav = document.querySelector<HTMLElement>('nav');
     const pop = document.querySelector<HTMLElement>('.color-popover:not([data-no-reframe])');
-    let blockerTop = vh;
+    const kbOpen = remoteKeyboardOpen();
+    let blockerTop = Math.min(vh, visibleBottom, vkHeight > 0 ? vh - vkHeight : vh);
 
-    if (nav) {
+    if (nav && !kbOpen && !nav.inert) {
       const r = nav.getBoundingClientRect();
       if (r.height > 0) {
         const restingTop = vh - (vw < 640 ? 8 : 18) - r.height;
@@ -60,13 +68,14 @@ export const App: VoidComponent = () => {
     }
 
     const bottomGap = vw < 640 ? 12 : 16;
-    const safeBottom = Math.max(120, blockerTop - bottomGap);
+    const safeBottom = Math.max(visibleTop + 120, blockerTop - bottomGap);
 
-    let safeTop = 18;
+    let safeTop = visibleTop + 18;
     if (vw < 640) {
       const tools = document.querySelector<HTMLElement>('.tools');
-      const toolsBottom = tools ? tools.getBoundingClientRect().bottom : 56;
-      safeTop = Math.min(toolsBottom + 8, Math.max(14, safeBottom - 160));
+      const toolsBottom = tools ? tools.getBoundingClientRect().bottom : visibleTop + 56;
+      const minCubeBand = kbOpen ? 200 : 160;
+      safeTop = Math.min(toolsBottom + 8, Math.max(visibleTop + 14, safeBottom - minCubeBand));
     }
 
     engine.cube.setSafeArea(safeTop, safeBottom);
@@ -82,6 +91,7 @@ export const App: VoidComponent = () => {
       held: cube.controlsHeld(),
       view: theme.menuView(),
       pop: theme.activePopover(),
+      kb: remoteKeyboardOpen(),
     }),
     ({ held }) => {
       heldNow = held;
@@ -93,8 +103,13 @@ export const App: VoidComponent = () => {
     const ro = new ResizeObserver(scheduleFraming);
     const nav = document.querySelector<HTMLElement>('nav');
     if (nav) ro.observe(nav);
+    const vv = window.visualViewport;
+    const vk = (navigator as Navigator & { virtualKeyboard?: EventTarget }).virtualKeyboard;
     window.addEventListener('resize', scheduleFraming);
     window.addEventListener('ghost-overlay-layout', scheduleFraming);
+    vv?.addEventListener('resize', scheduleFraming);
+    vv?.addEventListener('scroll', scheduleFraming);
+    vk?.addEventListener?.('geometrychange', scheduleFraming);
     scheduleFraming();
 
     return () => {
@@ -102,6 +117,9 @@ export const App: VoidComponent = () => {
       ro.disconnect();
       window.removeEventListener('resize', scheduleFraming);
       window.removeEventListener('ghost-overlay-layout', scheduleFraming);
+      vv?.removeEventListener('resize', scheduleFraming);
+      vv?.removeEventListener('scroll', scheduleFraming);
+      vk?.removeEventListener?.('geometrychange', scheduleFraming);
       engine.cube.clearSafeArea();
     };
   });

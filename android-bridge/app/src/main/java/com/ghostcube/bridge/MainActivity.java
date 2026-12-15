@@ -3,6 +3,7 @@ package com.ghostcube.bridge;
 import android.Manifest;
 import android.app.Activity;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -130,13 +131,26 @@ public final class MainActivity extends Activity {
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
 
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+
         TextView title = new TextView(this);
         title.setText("Ghost Cube Bridge");
         title.setTextColor(Color.parseColor("#F3F6FC"));
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
         title.setTypeface(Typeface.DEFAULT_BOLD);
+        titleCol.addView(title);
+
+        TextView versionText = new TextView(this);
+        versionText.setText(resolveVersionLabel());
+        versionText.setTextColor(Color.parseColor("#64748B"));
+        versionText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        versionText.setTypeface(Typeface.MONOSPACE);
+        versionText.setPadding(0, dp(2), 0, 0);
+        titleCol.addView(versionText);
+
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        header.addView(title, titleLp);
+        header.addView(titleCol, titleLp);
 
         statusBadge = new TextView(this);
         statusBadge.setText("STOPPED");
@@ -430,6 +444,17 @@ public final class MainActivity extends Activity {
                 urlInput.setText(snap.url);
             }
         }
+    }
+
+    private String resolveVersionLabel() {
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (info != null && !TextUtils.isEmpty(info.versionName)) {
+                return "v" + info.versionName;
+            }
+        } catch (Throwable ignored) {
+        }
+        return "v" + BridgeState.VERSION;
     }
 
     private GradientDrawable makeRoundedBg(String fillHex, String strokeHex, int radiusDp) {

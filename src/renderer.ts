@@ -3118,7 +3118,8 @@ export class Renderer {
   }
 
   // Shift SVG viewBox vertically and scale focal length to keep the cube unobstructed.
-  // Returns true when focal length changed (requiring a re-projection).
+  // Returns true when either offset or focal length changed so canvas overlays
+  // (HTML-in-Canvas, shaders, live tabs, metallic) stay pixel-locked during framing glides.
   setFraming(offsetY: number, fitScale: number): boolean {
     const nextY = Math.abs(offsetY) < 0.05 ? 0 : offsetY;
     const nextScale = clamp(Math.abs(fitScale - 1) < 0.0005 ? 1 : fitScale, 0.25, 1);
@@ -3129,7 +3130,7 @@ export class Renderer {
     this.fitScale = nextScale;
     if (yChanged) this.#applyViewBox();
     if (scaleChanged) this.#setFocal();
-    return scaleChanged;
+    return true;
   }
 
   #applyViewBox(): void {
