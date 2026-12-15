@@ -1,0 +1,195 @@
+# Ghost Cube Stickers — Human Guide
+
+> **Audience:** Human developers and sticker authors.
+> **Note for AI agents:** Treat source code as the source of truth (do not rely on this doc for implementation details), and update this file whenever sticker behavior, types, APIs, or rendering pipelines change.
+
+Ghost Cube supports seven sticker modes — from flat OKLCH colors to multi-pass WebGL2 raymarched worlds and live interactive browser tabs — all projected onto the asymmetric faces of the cube with 3D lighting, occlusion, folded edges, and logo decals.
+
+---
+
+## Quick Comparison of Sticker Types
+
+| Type | How you apply it | Rendering engine | Interactive? | Cross-browser? | Shareable in URL? |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Solid / Translucent Color** | Color picker or hex/CSS color | SVG polygons (or WebGL2 metallic pass) | No | All | Yes (`?color=`) |
+| **CSS Gradient / Pattern / Image** | Paste CSS `linear-gradient(...)`, `background`, or `url(...)` | Compiled to pure SVG (`css-to-svg.ts`) | No | All | Yes (`?color=` / `#color=`) |
+| **Inset Contour Gradient** | CSS `linear-gradient()` + **Inset** toggle | Per-polygon medial contour SVG (`sticker-inset.ts`) | No | All | Yes (`?color=` / `#color=`) |
+| **Raw SVG** | Paste `<svg>...</svg>` | Embedded vector SVG `<pattern>` | No | All | Yes (`?color=` / `#color=`) |
+| **HTML / CSS / JS** | Paste HTML markup (optional `<style>` / `<script>`) | Chrome HTML-in-Canvas (`drawElementImage`) + Canvas 2D composite | Yes (click, hover, scroll, keys, JS) | Chrome (`#canvas-draw-element`) | Yes (`#color=`, XSS prompt if scripted) |
+| **GLSL / Shadertoy** | Paste `void mainImage(...)` or multi-pass `// @shadertoy` | WebGL2 offscreen `<canvas>` + Canvas 2D composite | Yes (`iMouse`, `256×3` keyboard, Cube API) | All (Chrome, Safari, Firefox) | Yes (`#color=`, zero XSS prompt) |
+| **Live Tab / Website** | **Live tab**, **Open Tab** (URL), **Cast** (QR), or Remote Browser | Live `<video>` (`getDisplayMedia` / WebRTC / MJPEG) + Canvas 2D composite | Yes (click, hover, drag, scroll, keys, nav) | Desktop Chrome + Mobile Chrome (Cast / Remote) | Session-only (`#cast=` for pairing) |
+
+---
+
+## How Stickers Project onto the 3D Cube
+
+Every sticker type shares the same geometric foundation in `src/renderer.ts` (and `src/textures/sticker-overlay-blit.ts` for bitmap/live overlays):
+
+```text
+3D Piece Space (#tileFrame: origin, across, down)
+       │  (includes Align faces, 90° per-face rotations, Sticker edge vs Body fit)
+       ▼
+Per-Frame Perspective Projection
+       │  rotates 3 reference points through piece's live 3×3 orientation matrix
+       │  projects via pinhole camera: focal / (CAMERA - z)
+       ▼
+Local 2D Affine Transform Matrix (a, b, c, d, e, f)
+       │  maps 240×240 sticker texture space onto the projected polygon on screen
+       ▼
+Compositing:
+  • Vector stickers (Color, CSS, Inset, SVG) → rendered directly inside #cube SVG
+  • Bitmap/live stickers (HTML, Shader, Live Tab) → Canvas 2D loop per visible sticker:
+      1. Clip to rounded sticker polygon
+      2. Punch out closer overlapping cubies (evenodd occlusion)
+      3. setTransform(a, b, c, d, e, f) → drawImage(source)
+      4. Apply folded edges, directional 3D face lighting (d.lit), and vector logo decals
+```
+
+Because each Ghost Cube sticker is a relatively small flat polygon compared to camera distance, the per-sticker 2D affine matrix tracks the true 3D perspective tightly without requiring a separate WebGL 3D scene engine.
+
+When Chrome's `#canvas-draw-element` (HTML-in-Canvas) flag is enabled, the cube SVG and bitmap stickers composite into a single canvas (optionally followed by a WebGL2 metallic / glossy + self-shadow pass). In Safari, Firefox, or Chrome without the flag, WebGL2 shaders and Live Tab streams use a lightweight transparent `<canvas>` overlay positioned directly over `#cube` running that exact same clip → occlude → transform → `drawImage` loop.
+
+---
+
+## Sticker Types in Detail
+
+### 1. Solid, Translucent & Metallic Colors
+- Backed by an OKLCH perceptual color engine (`src/textures/color.ts`) with automatic CSS Color 4 fallback (`oklch` → `display-p3` → `srgb`) and 17 color-space formats in the picker.
+- Supports 8-digit hex alpha (`#rrggbbaa`) for translucent stickers and plastic rims, revealing internal piece geometry underneath.
+- **Metallic mode** (`metallic: true`) switches stickers/body to a WebGL2 metallic chrome reflection shader (`src/textures/metallic-shader.ts`).
+
+### 2. CSS Gradients, Patterns & Images
+- Paste any CSS color, gradient (`linear`, `repeating-linear`, `radial`, `repeating-radial`, `conic`, `repeating-conic`), `url(...)` image, or full multi-layer `background` shorthand into the Stickers input bar.
+- `src/textures/css-to-svg.ts` parses the CSS layers (`background-image`, `background-size`, `background-position`, `background-repeat`, `background-color`, `opacity`) and compiles them into pure SVG `<defs>`, `<pattern>`, `<image>`, and gradient nodes inside the `240×240` (`STICKER_TEX_SIZE`) face texture space.
+- Stays vector-crisp at any zoom level and works in every browser.
+
+### 3. Inset Contour Gradients
+- Toggle **Inset** (`stickerInset: true`) when a CSS `linear-gradient()` or `repeating-linear-gradient()` is active.
+- Instead of stretching one gradient across the whole face, `src/textures/sticker-inset.ts` computes inward-offset contour geometry for **each asymmetric sticker polygon individually**:
+  - `0%` = outer sticker edge, `100%` = sticker incenter / medial axis.
+  - `px` stops produce uniform physical border widths across both large and tiny Ghost Cube stickers.
+- Editable directly via the **Inset Gradient** form in the Stickers menu.
+
+### 4. Raw SVG Stickers
+- Paste any `<svg>...</svg>` markup directly into the Stickers box.
+- Compiled into the `240×240` face texture space and drawn natively as crisp vectors across every face (honoring **Align faces**, per-face 90° rotations, and **Edge** modes).
+
+### 5. Interactive HTML / CSS / JS Stickers
+- Paste any HTML document or snippet (supports `<style>`, `@layer`, `light-dark()`, CSS scroll containers, inline `<script>`, external `<script src>`, and ES modules).
+- **Settings via `<meta>` tag:** Embed or adjust settings in the Stickers menu, serialized as:
+  ```html
+  <meta name="ghost-sticker" content="viewport=960; fit=sticker; alias=1; vunits=1; scroll=1; scheme=light; reset=1">
+  ```
+  - `viewport` (`120..2400`, presets `240`, `360`, `480`, `720`, `960`, `1200`): Virtual CSS viewport scaled into the sticker face.
+  - `fit` (`sticker` | `body`): Fit to the outer sticker edge or full cube body edge.
+  - `alias` (`0` | `1`): Aliases `:root`, `html`, `body` CSS selectors and `document.body`/`documentElement` into the isolated root.
+  - `vunits` (`0` | `1`): Remaps `vw`/`vh`/`dvh` and `window.innerWidth`/`innerHeight` to the virtual viewport.
+  - `scroll` (`0` | `1`): Enables scrolling inside overflowing HTML stickers.
+  - `scheme` (`light` | `dark` | `auto`): Base color scheme.
+  - `reset` (`0` | `1`): Applies `box-sizing: border-box` and root margin reset.
+- **Isolation & Sharpness:** Mounted inside a Shadow DOM with CSS selector/unit rewriting and a scoped JS proxy (`src/textures/html-sticker-compat.ts`). Rendered via Chrome's `ctx.drawElementImage()` into quantized high-DPI offscreen snapshot buckets (`512` → `2560 px`) so small text stays Retina-sharp when zooming in.
+- **Input routing:** Pointer clicks, drags, wheel scrolls, and keyboard events over a sticker inverse-project through that sticker's `a..f` matrix into the live DOM (keyboard events like Arrow keys and Spacebar don't scroll the host page). Dragging the cube body orbits or twists the cube without triggering sticker clicks.
+- **Security:** Shared links containing HTML `<script>` or `on*` handlers are statically scanned in an inert `<template>` (`inspectHtmlStickerScripts`) and require explicit user approval (`SharedHtmlPrompt.tsx`) before running.
+
+### 6. WebGL2 GLSL / Shadertoy Stickers
+- Paste raw single-pass Shadertoy GLSL (`void mainImage(out vec4 fragColor, in vec2 fragCoord)`), classic GLSL ES 1.00 (`void main()` + `gl_FragColor`), or a multi-pass `// @shadertoy` bundle.
+- **Multi-pass pipeline (`src/textures/shader-runner.ts`):**
+  - Supports `Common`, `Buffer A–D` (with `RGBA32F` float ping-pong framebuffers via `EXT_color_buffer_float`), and `Image`, executing in exact Shadertoy order (`A → B → C → D → Image`).
+  - `iChannel0..3` bindings: `none`, `A`, `B`, `C`, `D`, `keyboard` (`256×3` key state texture: row 0 held, row 1 pressed this frame, row 2 toggle), and `noise` (`256×256` RGBA white noise).
+  - Directive format:
+    ```glsl
+    // @shadertoy width=720 height=720 fit=sticker aspect=contain map=face gravity=0 mixed=0 tilt=31
+    // @pass common
+    // @pass bufferA ch0=A ch1=keyboard
+    // @pass image ch0=A
+    ```
+- **Resolution defaults & presets:** Single-pass defaults to `720×720`; multi-pass defaults to `512×512` (presets: `256`, `360`, `512`, `720`, `1024`, `800×450`, clamped to `128..1200`).
+- **Mapping modes:**
+  - **Per face (`map=face`):** Renders one 2D image mapped onto every face.
+  - **Whole cube (`map=cube`):** Automatically enabled when a shader uses `iCubeFace*` or `ghostCube*` helpers. Renders a 3×2 6-face GPU atlas (with `12 px` overscan padding per tile) so 3D raymarched scenes (e.g., volumetric water, interior dioramas) align continuously across all six faces.
+- **Gravity (`gravity`, `mixed`, `tilt`):**
+  - Anchors world-down gravity to the cube's starting home view (`tilt` defaults to `31°`, adjustable from `-90°` to `90°`), so rotating the cube tilts liquids/scenes in real time.
+  - **Mixed pieces (`mixed`):** Controls whether scrambled cubies adjust their shader gravity individually or keep their face-local gravity.
+- **Interaction:** Behaves like HTML stickers — pointer coords inverse-project into `iMouse`, keyboard events populate the `256×3` keyboard texture when focused, and dragging the cube body orbits/twists normally. Shared links need no XSS prompt because shaders execute purely on the GPU.
+
+### 7. Live Tab & Website Stickers
+Streams a live interactive web page directly onto the cube (`src/live-tab/`, `src/cast/`, `extension/`):
+
+- **Desktop Chrome (Tab Capture + Extension Bridge):**
+  - Click **Live tab** to pick any open tab, or paste a website URL to switch the button to **Open Tab** (the **Ghost Cube Live Tab Bridge** extension opens the URL at index 0, animates a high-contrast blinking frame around its favicon + `▶`/`▷` title prefix so you can spot it immediately in Chrome's tab picker, binds it, and returns focus to Ghost Cube).
+  - **Input forwarding modes:**
+    - **CDP (default):** Uses `chrome.debugger` (`Input.dispatch*` with `isTrusted: true`) for real hover, clicks, drags, typing, maps/WebGL, and **Square 1:1** (`900×900` CDP viewport override that temporarily restores widescreen if you click into the tab and snaps back to square when you leave).
+    - **DOM:** Uses a lightweight `chrome.scripting` agent (`extension/target-dom-agent.js`) with no Chrome debugging banner.
+  - **Scroll-axis latching:** Mirrors native macOS/iOS trackpad axis latching across client, extension, and remote server so vertical scrolling over horizontal `scroll-snap` carousels doesn't lock up.
+- **Mobile Chrome — 1-Way QR P2P Cast (zero backend):**
+  - Start either from **Cast** inside Desktop Ghost Cube's Stickers menu, or 1-click **Cast this tab to phone** directly from the extension toolbar popup (uses MV3 `tabCapture` + persistent `offscreen.html` so casting keeps running after the popup closes).
+  - Pairs desktop and phone over WebRTC via a single QR code (`#cast=...`) using ephemeral public relays with end-to-end AES-GCM encrypted signaling (plus an offline manual offer/answer fallback).
+  - Streams desktop video P2P onto the mobile cube and forwards single-finger taps, drags, scrolling, back/reload, and **Square 1:1** back to desktop.
+- **Mobile Chrome — Local Remote Browser (optional):**
+  - `scripts/remote-browser-server.mjs` runs a local headless Chromium CDP server over WebSocket (`src/live-tab/remote-browser-client.ts`) for standalone mobile browsing over LAN or `adb`.
+- **Display controls:** `Apply to` (`Per face` / `Whole cube`), `Fit` (`Sticker edge` / `Body`), `Aspect` (`Cover` / `Contain` / `Stretch`), `Edge` (`Auto` / `Folded` / `Color`), `Viewport` (`Auto` / `Square`), plus `Switch`, `Freeze`, `Stop`, and `←`/`↻` navigation.
+
+---
+
+## Shared Surface Controls
+
+All sticker types share core surface options stored in `CustomTheme` (`src/renderer.ts`):
+
+- **Align faces (`stickerAlign` + `stickerFaceRot`):** Aligns patterns continuously across adjacent cube edges and lets you rotate individual faces `[R, L, F, B, D, U]` in 90° clockwise steps.
+- **Edge style (`stickerEdge`):**
+  - **Auto (`null`):** Default chamfer/edge tone derived from sticker color.
+  - **Folded (`'folded'`):** Wraps the sticker pattern/video/shader seamlessly over the beveled sticker edge.
+  - **Color (`#rrggbb[aa]`):** Custom solid or translucent edge accent.
+- **Logo decals (`logo`, `logoColor`, `logoFilmColor`, `logoOutline`):** Vector Meffert's / Adam decals composited cleanly on top of every sticker type (including HTML, Shaders, and Live Tabs).
+
+---
+
+## Ghost Cube Sticker API (Cube State → Stickers)
+
+Implemented in `src/textures/sticker-cube-api.ts` with a **near-zero-overhead** design: no per-frame heap allocations, unused GLSL uniforms are skipped completely, discrete HTML states only touch the DOM on flip, and 60 fps continuous CSS variables are opt-in (auto-detected once at mount time and epsilon-gated).
+
+### HTML / CSS Stickers
+- **Discrete attributes & CSS vars** (always synced on change):
+  - Boolean attributes `data-cube-*` & `0`/`1` vars `--cube-*`: `solved`, `aligned`, `shuffled`, `broken`, `repairing`, `straining`, `celebrating`, `resetting`, `opening`, `focused`
+  - `data-cube-scheme` (`light` | `dark`)
+  - `--cube-progress` (`0.000..1.000`), `--cube-moves`, `--cube-size-x`, `--cube-size-y`, `--cube-size-z`
+- **Opt-in continuous CSS vars** (only updated if referenced in your CSS):
+  - Orientation: `--cube-rot-x`, `--cube-rot-y`, `--cube-rot-z` (deg)
+  - Gravity (cube space): `--cube-grav-x`, `--cube-grav-y`, `--cube-grav-z`
+  - Velocity / Motion: `--cube-vel-x`, `--cube-vel-y`, `--cube-vel-z`, `--cube-speed`, `--cube-turn-angle`, `--cube-turn-speed`
+  - Mechanics / Camera: `--cube-strain` (`0..1`), `--cube-explode` (`0..1.5`), `--cube-zoom` (`0.5..2.2`)
+
+### JavaScript Stickers (`ghostCube` global)
+- Read-only live getters: `solved`, `aligned`, `shuffled`, `broken`, `repairing`, `straining`, `celebrating`, `resetting`, `opening`, `focused`, `scheme`, `strain`, `speed`, `turnAxis`, `turnAngle`, `turnSpeed`, `turning`, `explode`, `zoom`, `solvedRatio`, `moveCount`, `size`, `view`, `rotDeg`, `gravity`, `angularVelocity`, `cubelets`.
+- Auto-cleaned events: `ghostCube.on(event, fn)` where `event` is `'change' | 'turn' | 'solved' | 'broken' | 'repairing' | 'repaired' | 'strain' | 'blocked' | 'opening' | 'opened' | 'sizechange' | 'scheme' | 'focus'`.
+
+### GLSL Shader Uniforms & Helpers
+- **Cube state uniforms:** `iCubeView` (`mat3`), `iCubeGravityFrame` (`mat3`), `iCubeGravity` (`vec3`), `iCubeVel` (`vec4`: xyz rad/s + speed), `iCubeTurn` (`vec4`), `iCubeState` (`vec4`), `iCubeFlags` (`vec4`), `iCubeStrain` (`float`), `iCubeProgress` (`vec4`), `iCubeCamera` (`vec4`), `iCubeSize` (`vec3`).
+- **3D whole-cube face uniforms & helpers:** `iCubeFace` (`int 0..5`), `iCubeFaceNormal`, `iCubeFaceRight`, `iCubeFaceUp`, `iCubeMapping` (`vec4`), plus `ghostCubePos(fragCoord)`, `ghostCubeViewPos(fragCoord)`, and `ghostCubeRayDir(fragCoord)`.
+
+---
+
+## Sharing, Lazy Loading & Dev Labs
+
+- **URL Sharing (`src/textures/theme-share.ts`):**
+  - Short solid/CSS themes encode into `?color=...`.
+  - Larger CSS/SVG/HTML/Shader payloads (> 160 B segments / > 1200 chars) compress with native `CompressionStream('deflate-raw')` (`~!<base64url>`) and travel in the URL hash (`#color=...`) so servers never reject them with HTTP 414/431.
+- **Lazy Loading:**
+  - Startup only loads tiny detection/meta helpers (`css-svg-loader.ts`, `sticker-inset-loader.ts`, `html-sticker-meta.ts`, `shader-sticker.ts`, `html-in-canvas-loader.ts`, `live-tab-loader.ts`).
+  - Heavy runtimes (`css-to-svg.ts`, `sticker-inset.ts`, `html-in-canvas.ts`, `html-sticker-compat.ts`, `shader-runner.ts`, `live-tab-sticker-host.ts`, `webrtc-cast.ts`) are dynamically imported only when that sticker type is activated.
+- **Standalone Dev Labs (dev server):**
+  - `dev-gradients.html` — CSS-to-SVG & Inset Gradient Lab
+  - `dev-html-stickers.html` — HTML Sticker Lab (with JSON drag-and-drop import & Cube State Simulator)
+  - `dev-shader-stickers.html` — GLSL / Shadertoy Lab (Single-pass / Multi-pass toggle, channel bindings, presets, & Cube State Simulator)
+
+---
+
+## Source Code Map
+
+- **Core theme & projection:** `src/renderer.ts`, `src/textures/sticker-overlay-blit.ts`, `src/textures/swatch.ts`, `src/textures/theme-share.ts`
+- **Colors & vector patterns:** `src/textures/color.ts`, `src/textures/css-to-svg.ts`, `src/textures/sticker-inset.ts`, `src/textures/metallic-shader.ts`
+- **HTML stickers:** `src/textures/html-in-canvas.ts`, `src/textures/html-sticker-meta.ts`, `src/textures/html-sticker-compat.ts`, `src/textures/html-sticker-properties.ts`
+- **GLSL shader stickers:** `src/textures/shader-sticker.ts`, `src/textures/shader-runner.ts`, `src/textures/shader-sticker-host.ts`
+- **Cube Sticker API:** `src/textures/sticker-cube-api.ts`
+- **Live Tab & Cast:** `src/live-tab/`, `src/cast/`, `extension/`, `scripts/remote-browser-server.mjs`
+- **UI & Dev Labs:** `src/components/SurfaceMenu.tsx`, `src/components/SharedHtmlPrompt.tsx`, `src/components/ShaderFocusPill.tsx`, `src/components/editors/`, `src/dev/`

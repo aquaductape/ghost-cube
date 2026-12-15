@@ -463,6 +463,75 @@ function handleClientSocket(ws, sharedBrowser) {
     setTimeout(() => void refreshMetadata(), 700);
   };
 
+  let wheelAxisLatch = null;
+  let wheelAxisAt = 0;
+  let wheelAccX = 0;
+  let wheelAccY = 0;
+  let wheelBufX = 0;
+  let wheelBufY = 0;
+  let wheelOppAcc = 0;
+  const latchWheelAxes = (rawDx, rawDy) => {
+    const now = Date.now();
+    if (now - wheelAxisAt > 160) {
+      wheelAxisLatch = null;
+      wheelAccX = 0;
+      wheelAccY = 0;
+      wheelBufX = 0;
+      wheelBufY = 0;
+      wheelOppAcc = 0;
+    }
+    wheelAxisAt = now;
+    const ax = Math.abs(rawDx);
+    const ay = Math.abs(rawDy);
+    if (ax === 0 && ay === 0) return { dx: 0, dy: 0 };
+    if (wheelAxisLatch === null) {
+      wheelAccX += ax;
+      wheelAccY += ay;
+      wheelBufX += rawDx;
+      wheelBufY += rawDy;
+      if (Math.max(wheelAccX, wheelAccY) >= 4) {
+        if (wheelAccY >= wheelAccX * 1.5) wheelAxisLatch = 'y';
+        else if (wheelAccX >= wheelAccY * 1.5) wheelAxisLatch = 'x';
+        else if ((wheelAccX >= 8 && wheelAccY >= 8) || Math.max(wheelAccX, wheelAccY) >= 10) {
+          wheelAxisLatch = 'free';
+        }
+      }
+      if (wheelAxisLatch === null) {
+        return { dx: 0, dy: 0 };
+      }
+      const bx = wheelBufX;
+      const by = wheelBufY;
+      wheelBufX = 0;
+      wheelBufY = 0;
+      if (wheelAxisLatch === 'y') return { dx: 0, dy: by };
+      if (wheelAxisLatch === 'x') return { dx: bx, dy: 0 };
+      return { dx: bx, dy: by };
+    } else if (wheelAxisLatch === 'y') {
+      if (ax > ay * 2) {
+        wheelOppAcc += ax;
+        if (wheelOppAcc >= 10) {
+          wheelAxisLatch = 'x';
+          wheelOppAcc = 0;
+        }
+      } else {
+        wheelOppAcc = 0;
+      }
+    } else if (wheelAxisLatch === 'x') {
+      if (ay > ax * 2) {
+        wheelOppAcc += ay;
+        if (wheelOppAcc >= 10) {
+          wheelAxisLatch = 'y';
+          wheelOppAcc = 0;
+        }
+      } else {
+        wheelOppAcc = 0;
+      }
+    }
+    if (wheelAxisLatch === 'y') return { dx: 0, dy: rawDy };
+    if (wheelAxisLatch === 'x') return { dx: rawDx, dy: 0 };
+    return { dx: rawDx, dy: rawDy };
+  };
+
   const dispatchInputEvent = async (msg) => {
     if (!cdp || !sessionId || disposed) return;
     const modifiers = cdpModifiers(msg);
@@ -504,12 +573,14 @@ function handleClientSocket(ws, sharedBrowser) {
           modifiers,
         }, sessionId);
       } else if (msg.kind === 'wheel') {
+        const { dx, dy } = latchWheelAxes(Number(msg.deltaX) || 0, Number(msg.deltaY) || 0);
+        if (dx === 0 && dy === 0) return;
         await cdp.send('Input.dispatchMouseEvent', {
           type: 'mouseWheel',
           x,
           y,
-          deltaX: Number(msg.deltaX) || 0,
-          deltaY: Number(msg.deltaY) || 0,
+          deltaX: dx,
+          deltaY: dy,
           modifiers,
         }, sessionId);
       }

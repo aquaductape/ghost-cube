@@ -4,7 +4,7 @@
 //   - 'dom' mode: chrome.scripting content agent (no Chrome debugging banner)
 //   - 'cdp' mode: chrome.debugger CDP Input.dispatch* (full native isTrusted:true fidelity)
 
-const VERSION = '0.4.0';
+const VERSION = '0.4.2';
 const MODE_STORAGE_KEY = 'ghost-live-input-mode-v2';
 const CAST_APP_URL_KEY = 'ghost-cast-app-url-v1';
 const DEFAULT_CAST_APP_URL = 'https://aquaductape.github.io/ghost-cube/';
@@ -697,6 +697,7 @@ function clearInputQueues() {
   pendingWheel = null;
   pendingMove = null;
   inputQueue.length = 0;
+  resetWheelAxisLatch();
 }
 
 async function bindTabInternal(nextId) {
@@ -1239,9 +1240,23 @@ async function ensureCdpAttached(tabId) {
   return promise;
 }
 
-async function syncCdpLifecycle() {
+function shouldDeferCdpForCastPopup(forceImmediate = false) {
+  if (forceImmediate) return false;
+  // Calling chrome.debugger.attach() displays Chrome's browser-wide debugging infobar,
+  // which immediately closes any open extension action popup before the user can scan
+  // the Cast QR code. Keep CDP deferred while the popup is open (unless already attached
+  // to this tab, or the phone has connected and needs Square 1:1 immediately); CDP will
+  // attach automatically as soon as the popup closes, Square is requested remotely, or
+  // the first remote input event arrives.
+  if (!castActive || popupPorts.size === 0 || cdpAttachedTabId === boundTabId) return false;
+  if (castState !== 'connected') return true;
+  return !squareViewport;
+}
+
+async function syncCdpLifecycle(forceImmediate = false) {
   const needCdp = (inputMode === 'cdp' || squareViewport) && streamingActive && boundTabId !== null;
   if (needCdp) {
+    if (shouldDeferCdpForCastPopup(forceImmediate)) return;
     const ok = await ensureCdpAttached(boundTabId);
     if (ok) {
       await syncSquareViewportOverride();
@@ -1310,6 +1325,94 @@ function cdpButtonName(button) {
   return 'left';
 }
 
+let wheelAxisLatch = null; // 'x' | 'y' | 'free' | null
+let wheelAxisAt = 0;
+let wheelAccX = 0;
+let wheelAccY = 0;
+let wheelBufX = 0;
+let wheelBufY = 0;
+let wheelOppAcc = 0;
+const WHEEL_LATCH_IDLE_MS = 160;
+const WHEEL_LATCH_COMMIT_PX = 4;
+const WHEEL_LATCH_BREAK_PX = 10;
+
+function resetWheelAxisLatch() {
+  wheelAxisLatch = null;
+  wheelAxisAt = 0;
+  wheelAccX = 0;
+  wheelAccY = 0;
+  wheelBufX = 0;
+  wheelBufY = 0;
+  wheelOppAcc = 0;
+}
+
+// Mirror native OS trackpad axis-latching before dispatching wheel events (both CDP and DOM):
+// Blink treats even 1px of `deltaX` alongside `deltaY` as a horizontal scroll over
+// `overflow-x: auto` / `scroll-snap-type: x` carousels and drops vertical chaining.
+function latchWheelAxes(rawDx, rawDy) {
+  const now = Date.now();
+  if (now - wheelAxisAt > WHEEL_LATCH_IDLE_MS) {
+    wheelAxisLatch = null;
+    wheelAccX = 0;
+    wheelAccY = 0;
+    wheelBufX = 0;
+    wheelBufY = 0;
+    wheelOppAcc = 0;
+  }
+  wheelAxisAt = now;
+  const ax = Math.abs(rawDx);
+  const ay = Math.abs(rawDy);
+  if (ax === 0 && ay === 0) return { dx: 0, dy: 0 };
+
+  if (wheelAxisLatch === null) {
+    wheelAccX += ax;
+    wheelAccY += ay;
+    wheelBufX += rawDx;
+    wheelBufY += rawDy;
+    if (Math.max(wheelAccX, wheelAccY) >= WHEEL_LATCH_COMMIT_PX) {
+      if (wheelAccY >= wheelAccX * 1.5) wheelAxisLatch = 'y';
+      else if (wheelAccX >= wheelAccY * 1.5) wheelAxisLatch = 'x';
+      else if ((wheelAccX >= 8 && wheelAccY >= 8) || Math.max(wheelAccX, wheelAccY) >= 10) {
+        wheelAxisLatch = 'free';
+      }
+    }
+    if (wheelAxisLatch === null) {
+      return { dx: 0, dy: 0 };
+    }
+    const bx = wheelBufX;
+    const by = wheelBufY;
+    wheelBufX = 0;
+    wheelBufY = 0;
+    if (wheelAxisLatch === 'y') return { dx: 0, dy: by };
+    if (wheelAxisLatch === 'x') return { dx: bx, dy: 0 };
+    return { dx: bx, dy: by };
+  } else if (wheelAxisLatch === 'y') {
+    if (ax > ay * 2) {
+      wheelOppAcc += ax;
+      if (wheelOppAcc >= WHEEL_LATCH_BREAK_PX) {
+        wheelAxisLatch = 'x';
+        wheelOppAcc = 0;
+      }
+    } else {
+      wheelOppAcc = 0;
+    }
+  } else if (wheelAxisLatch === 'x') {
+    if (ay > ax * 2) {
+      wheelOppAcc += ay;
+      if (wheelOppAcc >= WHEEL_LATCH_BREAK_PX) {
+        wheelAxisLatch = 'y';
+        wheelOppAcc = 0;
+      }
+    } else {
+      wheelOppAcc = 0;
+    }
+  }
+
+  if (wheelAxisLatch === 'y') return { dx: 0, dy: rawDy };
+  if (wheelAxisLatch === 'x') return { dx: rawDx, dy: 0 };
+  return { dx: rawDx, dy: rawDy };
+}
+
 async function dispatchCdpInput(tabId, msg) {
   const attached = await ensureCdpAttached(tabId);
   if (!attached) {
@@ -1356,12 +1459,15 @@ async function dispatchCdpInput(tabId, msg) {
         modifiers,
       });
     } else if (msg.kind === 'wheel') {
+      const dx = Number(msg.deltaX) || 0;
+      const dy = Number(msg.deltaY) || 0;
+      if (dx === 0 && dy === 0) return;
       await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchMouseEvent', {
         type: 'mouseWheel',
         x,
         y,
-        deltaX: Number(msg.deltaX) || 0,
-        deltaY: Number(msg.deltaY) || 0,
+        deltaX: dx,
+        deltaY: dy,
         modifiers,
       });
     }
@@ -1480,15 +1586,14 @@ function enqueueInput(msg) {
   if (msg.kind === 'move') {
     pendingMove = msg;
   } else if (msg.kind === 'wheel') {
-    const dx = Number(msg.deltaX) || 0;
-    const dy = Number(msg.deltaY) || 0;
+    const { dx, dy } = latchWheelAxes(Number(msg.deltaX) || 0, Number(msg.deltaY) || 0);
     if (dx === 0 && dy === 0) return;
     if (pendingWheel !== null) {
       // Sum all wheel deltas arriving while CDP/DOM is busy into a single zero-backlog dispatch.
       pendingWheel = {
         ...msg,
-        deltaX: (Number(pendingWheel.deltaX) || 0) + dx,
-        deltaY: (Number(pendingWheel.deltaY) || 0) + dy,
+        deltaX: wheelAxisLatch === 'y' ? 0 : (Number(pendingWheel.deltaX) || 0) + dx,
+        deltaY: wheelAxisLatch === 'x' ? 0 : (Number(pendingWheel.deltaY) || 0) + dy,
       };
     } else {
       pendingWheel = { ...msg, deltaX: dx, deltaY: dy };
@@ -1532,7 +1637,7 @@ async function handleCommand(msg, senderTabId, senderPort = null) {
       }
       squareViewport = nextSquare;
       lastError = null;
-      await syncCdpLifecycle();
+      await syncCdpLifecycle(Boolean(msg.fromCastRemote));
       if (cdpAttachedTabId !== null && cdpAttachedTabId === boundTabId) {
         await syncSquareViewportOverride();
       }
@@ -1828,6 +1933,7 @@ async function handleCommand(msg, senderTabId, senderPort = null) {
       if (squareViewport && cdpAttachedTabId === tabId) {
         await syncSquareViewportOverride();
       }
+      void broadcastState();
 
       let boundTabSummary = null;
       try {
@@ -1918,6 +2024,9 @@ chrome.runtime.onConnect.addListener((port) => {
     });
     port.onDisconnect.addListener(() => {
       popupPorts.delete(port);
+      if (castActive && popupPorts.size === 0) {
+        void syncCdpLifecycle();
+      }
     });
     void broadcastState();
   } else if (port.name === 'ghost-cube-offscreen') {
@@ -1926,11 +2035,15 @@ chrome.runtime.onConnect.addListener((port) => {
     port.onMessage.addListener((msg) => {
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'cast-status') {
+        const prevState = castState;
         castState = msg.state || 'waiting';
         castUrl = msg.url || castUrl;
         castCreds = msg.creds || castCreds;
         castRelays = typeof msg.relays === 'number' ? msg.relays : 0;
         castError = msg.error || null;
+        if (castState === 'connected' && prevState !== 'connected') {
+          void syncCdpLifecycle();
+        }
         void broadcastState();
       } else if (msg.type === 'cast-error') {
         castActive = false;
@@ -1945,7 +2058,7 @@ chrome.runtime.onConnect.addListener((port) => {
       } else if (msg.type === 'cast-navigate') {
         void handleCommand({ type: 'navigate', action: msg.action, url: msg.url }, null);
       } else if (msg.type === 'cast-square') {
-        void handleCommand({ type: 'set-viewport', square: msg.enabled, size: msg.size }, null);
+        void handleCommand({ type: 'set-viewport', square: msg.enabled, size: msg.size, fromCastRemote: true }, null);
       } else if (msg.type === 'cast-manual-offer-result') {
         for (const fn of pendingManualOfferResolvers.splice(0)) fn(msg.offer ?? null);
       } else if (msg.type === 'cast-manual-answer-result') {

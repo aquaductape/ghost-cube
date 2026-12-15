@@ -231,6 +231,97 @@ export function attachLiveTabStickerHost(
   } | null = null;
   let lastMoveSentAt = 0;
   let lastWheelSentAt = 0;
+  let wheelAxisLatch: 'x' | 'y' | 'free' | null = null;
+  let wheelAxisAt = 0;
+  let wheelAccX = 0;
+  let wheelAccY = 0;
+  let wheelBufX = 0;
+  let wheelBufY = 0;
+  let wheelOppAcc = 0;
+  const WHEEL_LATCH_IDLE_MS = 160;
+  const WHEEL_LATCH_COMMIT_PX = 4;
+  const WHEEL_LATCH_BREAK_PX = 10;
+
+  const resetWheelAxisLatch = (): void => {
+    wheelAxisLatch = null;
+    wheelAxisAt = 0;
+    wheelAccX = 0;
+    wheelAccY = 0;
+    wheelBufX = 0;
+    wheelBufY = 0;
+    wheelOppAcc = 0;
+  };
+
+  // Match native macOS/iOS scroll-axis latching so tiny horizontal trackpad/finger drift
+  // during vertical scrolling doesn't trap CDP `mouseWheel` (or DOM `scrollBy` on snap
+  // carousels) inside horizontal carousels (`overflow-x: auto` / `scroll-snap-type: x`).
+  const latchWheelAxes = (rawDx: number, rawDy: number): { dx: number; dy: number } => {
+    const now = performance.now();
+    if (now - wheelAxisAt > WHEEL_LATCH_IDLE_MS) {
+      wheelAxisLatch = null;
+      wheelAccX = 0;
+      wheelAccY = 0;
+      wheelBufX = 0;
+      wheelBufY = 0;
+      wheelOppAcc = 0;
+    }
+    wheelAxisAt = now;
+    const ax = Math.abs(rawDx);
+    const ay = Math.abs(rawDy);
+    if (ax === 0 && ay === 0) return { dx: 0, dy: 0 };
+
+    if (wheelAxisLatch === null) {
+      wheelAccX += ax;
+      wheelAccY += ay;
+      wheelBufX += rawDx;
+      wheelBufY += rawDy;
+      if (Math.max(wheelAccX, wheelAccY) >= WHEEL_LATCH_COMMIT_PX) {
+        if (wheelAccY >= wheelAccX * 1.5) {
+          wheelAxisLatch = 'y';
+        } else if (wheelAccX >= wheelAccY * 1.5) {
+          wheelAxisLatch = 'x';
+        } else if ((wheelAccX >= 8 && wheelAccY >= 8) || Math.max(wheelAccX, wheelAccY) >= 10) {
+          // Deliberate ~45° diagonal pan (e.g. maps / canvases)
+          wheelAxisLatch = 'free';
+        }
+      }
+      if (wheelAxisLatch === null) {
+        // Hold sub-4px finger-landing jitter until dominant direction is established.
+        return { dx: 0, dy: 0 };
+      }
+      const bx = wheelBufX;
+      const by = wheelBufY;
+      wheelBufX = 0;
+      wheelBufY = 0;
+      if (wheelAxisLatch === 'y') return { dx: 0, dy: by };
+      if (wheelAxisLatch === 'x') return { dx: bx, dy: 0 };
+      return { dx: bx, dy: by };
+    } else if (wheelAxisLatch === 'y') {
+      if (ax > ay * 2) {
+        wheelOppAcc += ax;
+        if (wheelOppAcc >= WHEEL_LATCH_BREAK_PX) {
+          wheelAxisLatch = 'x';
+          wheelOppAcc = 0;
+        }
+      } else {
+        wheelOppAcc = 0;
+      }
+    } else if (wheelAxisLatch === 'x') {
+      if (ay > ax * 2) {
+        wheelOppAcc += ay;
+        if (wheelOppAcc >= WHEEL_LATCH_BREAK_PX) {
+          wheelAxisLatch = 'y';
+          wheelOppAcc = 0;
+        }
+      } else {
+        wheelOppAcc = 0;
+      }
+    }
+
+    if (wheelAxisLatch === 'y') return { dx: 0, dy: rawDy };
+    if (wheelAxisLatch === 'x') return { dx: rawDx, dy: 0 };
+    return { dx: rawDx, dy: rawDy };
+  };
   let lastDownTime = 0;
   let lastDownX = 0;
   let lastDownY = 0;
@@ -293,10 +384,11 @@ export function attachLiveTabStickerHost(
   const enqueueWheelDelta = (
     u: number,
     v: number,
-    dx: number,
-    dy: number,
+    rawDx: number,
+    rawDy: number,
     mods: { ctrlKey: boolean; shiftKey: boolean; altKey: boolean; metaKey: boolean },
   ): void => {
+    const { dx, dy } = latchWheelAxes(rawDx, rawDy);
     if (dx === 0 && dy === 0) return;
     if (!wheelRaf) {
       sendWheelNow({ u, v, deltaX: dx, deltaY: dy, ...mods });
@@ -306,8 +398,8 @@ export function attachLiveTabStickerHost(
     if (pendingWheel) {
       pendingWheel.u = u;
       pendingWheel.v = v;
-      pendingWheel.deltaX += dx;
-      pendingWheel.deltaY += dy;
+      pendingWheel.deltaX = wheelAxisLatch === 'y' ? 0 : pendingWheel.deltaX + dx;
+      pendingWheel.deltaY = wheelAxisLatch === 'x' ? 0 : pendingWheel.deltaY + dy;
       pendingWheel.ctrlKey = mods.ctrlKey;
       pendingWheel.shiftKey = mods.shiftKey;
       pendingWheel.altKey = mods.altKey;
@@ -344,6 +436,7 @@ export function attachLiveTabStickerHost(
       wheelRaf = 0;
     }
     pendingWheel = null;
+    resetWheelAxisLatch();
   };
 
   const statusListeners = new Set<(status: LiveTabStatus) => void>();
@@ -2046,6 +2139,7 @@ export function attachLiveTabStickerHost(
       event.preventDefault();
       event.stopImmediatePropagation();
       flushPendingWheel();
+      resetWheelAxisLatch();
       keyboardFocused = true;
       hoveredSticker = true;
       activeDragKey = `${hit.pieceIndex}:${hit.faceIndex}`;

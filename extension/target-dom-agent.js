@@ -181,26 +181,31 @@
   }
 
   function scrollNearest(el, dx, dy) {
+    let remX = dx;
+    let remY = dy;
     let cur = el;
-    while (cur && cur !== document.documentElement && cur !== document.body) {
+    while (cur && cur !== document.documentElement && cur !== document.body && (remX !== 0 || remY !== 0)) {
       const style = getComputedStyle(cur);
-      const canY = dy !== 0
+      const canY = remY !== 0
         && (style.overflowY === 'auto' || style.overflowY === 'scroll' || style.overflowY === 'overlay')
         && cur.scrollHeight > cur.clientHeight + 1;
-      const canX = dx !== 0
+      const canX = remX !== 0
         && (style.overflowX === 'auto' || style.overflowX === 'scroll' || style.overflowX === 'overlay')
         && cur.scrollWidth > cur.clientWidth + 1;
       if (canY || canX) {
         const beforeTop = cur.scrollTop;
         const beforeLeft = cur.scrollLeft;
-        cur.scrollBy({ left: canX ? dx : 0, top: canY ? dy : 0, behavior: 'instant' });
-        if (cur.scrollTop !== beforeTop || cur.scrollLeft !== beforeLeft) return;
+        cur.scrollBy({ left: canX ? remX : 0, top: canY ? remY : 0, behavior: 'instant' });
+        if (canY && cur.scrollTop !== beforeTop) remY = 0;
+        if (canX && cur.scrollLeft !== beforeLeft) remX = 0;
       }
       cur = cur.parentElement;
     }
-    const root = document.scrollingElement || document.documentElement;
-    if (root) {
-      root.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+    if (remX !== 0 || remY !== 0) {
+      const root = document.scrollingElement || document.documentElement;
+      if (root) {
+        root.scrollBy({ left: remX, top: remY, behavior: 'instant' });
+      }
     }
   }
 
