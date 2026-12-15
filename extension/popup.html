@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Ghost Cube Live Tab Bridge</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #14171f;
+        --surface: #1c202b;
+        --well: #10131a;
+        --line: #2d3343;
+        --ink: #f1f3f8;
+        --muted: #939db2;
+        --good: #34d399;
+        --warn: #fbbf24;
+        --accent: #38bdf8;
+        --danger: #f87171;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        width: 316px;
+        padding: 12px;
+        background: var(--bg);
+        color: var(--ink);
+        font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+      .head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+      .title {
+        font-weight: 700;
+        font-size: 13.5px;
+        letter-spacing: -0.01em;
+      }
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        font-size: 11px;
+        color: var(--muted);
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 999px;
+        padding: 2px 8px;
+      }
+      .dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 999px;
+        background: var(--muted);
+        flex: none;
+      }
+      .dot.on {
+        background: var(--good);
+        box-shadow: 0 0 6px rgba(52, 211, 153, 0.8);
+      }
+      .dot.wait {
+        background: var(--warn);
+      }
+      .dot.err {
+        background: var(--danger);
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 10px;
+        margin-bottom: 9px;
+      }
+      .card:last-child { margin-bottom: 0; }
+      .label {
+        font-size: 10.5px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        color: var(--muted);
+        margin-bottom: 6px;
+      }
+      .tab-name {
+        font-size: 12.5px;
+        font-weight: 550;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        margin-bottom: 2px;
+      }
+      .tab-url {
+        font-size: 11px;
+        color: var(--muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        margin-bottom: 8px;
+      }
+      .row {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+      }
+      button {
+        flex: 1;
+        height: 30px;
+        padding: 0 9px;
+        border-radius: 8px;
+        border: 1px solid var(--line);
+        background: var(--well);
+        color: var(--ink);
+        font: 550 12px/1 inherit;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      button:hover:not(:disabled) {
+        border-color: #4b556d;
+        background: #232836;
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+      button.primary {
+        border-color: rgba(56, 189, 248, 0.55);
+        background: rgba(56, 189, 248, 0.16);
+        color: #e0f2fe;
+      }
+      button.active {
+        border-color: var(--ink);
+        background: var(--ink);
+        color: #11131a;
+      }
+      button.danger:hover:not(:disabled) {
+        border-color: rgba(248, 113, 113, 0.6);
+        color: var(--danger);
+      }
+      button.good {
+        border-color: var(--good);
+        color: var(--good);
+      }
+      .presets {
+        display: flex;
+        gap: 4px;
+        padding: 3px;
+        border-radius: 8px;
+        background: var(--well);
+        border: 1px solid var(--line);
+        margin-top: 8px;
+      }
+      .presets button {
+        height: 24px;
+        border: 0;
+        background: transparent;
+        color: var(--muted);
+        font-size: 11px;
+        border-radius: 6px;
+      }
+      .presets button.active {
+        background: var(--surface);
+        color: var(--ink);
+      }
+      input[type="text"], textarea {
+        width: 100%;
+        border-radius: 7px;
+        border: 1px solid var(--line);
+        background: var(--well);
+        color: var(--ink);
+        font: 11px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
+        padding: 6px 8px;
+        outline: none;
+      }
+      input[type="text"]:focus, textarea:focus {
+        border-color: var(--accent);
+      }
+      .url-input {
+        margin-top: 6px;
+      }
+      .cast-status {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 11.5px;
+        color: var(--muted);
+        margin-bottom: 8px;
+      }
+      .qr-wrap {
+        width: 196px;
+        height: 196px;
+        margin: 0 auto 8px;
+        padding: 8px;
+        border-radius: 12px;
+        background: #ffffff;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.28);
+      }
+      .qr-wrap svg {
+        display: block;
+        width: 180px;
+        height: 180px;
+      }
+      .hint {
+        margin-top: 6px;
+        font-size: 11px;
+        color: var(--muted);
+        line-height: 1.38;
+      }
+      .err {
+        margin-top: 6px;
+        font-size: 11px;
+        color: var(--danger);
+        word-break: break-word;
+      }
+      details {
+        margin-top: 8px;
+        border-top: 1px solid var(--line);
+        padding-top: 7px;
+      }
+      summary {
+        cursor: pointer;
+        font-size: 11.5px;
+        font-weight: 550;
+        color: var(--muted);
+        user-select: none;
+      }
+      summary:hover { color: var(--ink); }
+      .details-body {
+        margin-top: 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .section-sep {
+        margin-top: 6px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="head">
+      <span class="title">Ghost Cube Bridge</span>
+      <span class="badge"><span id="status-dot" class="dot"></span><span id="status-text">Idle</span></span>
+    </div>
+
+    <div class="card">
+      <div class="label">Cast to Phone (1-Way QR)</div>
+
+      <div id="cast-idle-view">
+        <div id="active-tab-title" class="tab-name">Loading active tab…</div>
+        <div id="active-tab-url" class="tab-url"></div>
+        <div class="row">
+          <button id="cast-start-btn" class="primary" type="button">Cast this tab to phone</button>
+        </div>
+      </div>
+
+      <div id="cast-active-view" hidden>
+        <div class="cast-status">
+          <span id="cast-dot" class="dot wait"></span>
+          <span id="cast-status-text">Preparing QR…</span>
+        </div>
+        <div id="cast-qr-wrap" class="qr-wrap"></div>
+        <div class="row">
+          <button id="cast-square-btn" type="button" title="Resize tab to 900×900 square via CDP">Square 1:1</button>
+          <button id="cast-copy-btn" type="button">Copy link</button>
+          <button id="cast-stop-btn" class="danger" type="button">Stop</button>
+        </div>
+      </div>
+
+      <div class="presets">
+        <button id="preset-gh" type="button" title="Use deployed GitHub Pages (zero local server)">GitHub Pages</button>
+        <button id="preset-local" type="button" title="Use localhost:5173 (regular npm run dev + adb)">localhost:5173</button>
+      </div>
+      <input
+        id="cast-app-url"
+        class="url-input"
+        type="text"
+        spellcheck="false"
+        placeholder="https://aquaductape.github.io/ghost-cube/"
+        aria-label="Ghost Cube App URL for QR code"
+      />
+      <div id="cast-err" class="err" hidden></div>
+
+      <details id="cast-manual-details" hidden>
+        <summary>Offline manual pairing</summary>
+        <div class="details-body">
+          <button id="cast-manual-offer-btn" type="button">Generate &amp; copy offer</button>
+          <textarea id="cast-manual-offer" rows="2" readonly hidden></textarea>
+          <div class="row">
+            <input id="cast-manual-answer" type="text" placeholder="Paste phone answer code…" />
+            <button id="cast-manual-pair-btn" type="button" style="flex:0 0 auto">Pair</button>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <div class="card">
+      <div class="label">Input Method</div>
+      <div class="row">
+        <button id="mode-cdp" type="button">CDP (Native)</button>
+        <button id="mode-dom" type="button">DOM</button>
+      </div>
+      <div id="mode-hint" class="hint"></div>
+      <div id="err-box" class="err" hidden></div>
+
+      <details class="section-sep">
+        <summary>Desktop tab binding</summary>
+        <div class="details-body">
+          <div id="bound-title" class="tab-name">No tab bound</div>
+          <div id="bound-url" class="tab-url">Click "Bind this tab" on any HTTP/HTTPS tab</div>
+          <div class="row">
+            <button id="bind-current" class="primary" type="button">Bind this tab</button>
+            <button id="unbind" class="danger" type="button" disabled>Unbind</button>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <script src="cast-bundle.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>

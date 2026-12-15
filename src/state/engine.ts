@@ -9,15 +9,17 @@ import { ORBIT_MODES, PICK_MODES, attachControls } from '../controls';
 import type { ControlSettings, OrbitMode, PickMode } from '../controls';
 import { GhostCube, parseCubeSize } from '../cube';
 import type { CubeSize } from '../cube';
-import { attachHtmlInCanvas } from '../html-in-canvas';
-import type { HtmlInCanvasController, HtmlInCanvasMode, HtmlInCanvasStatus } from '../html-in-canvas';
-import { attachShaderStickerHost } from '../shader-sticker-host';
-import type { ShaderStickerHost } from '../shader-sticker-host';
-import { createStickerCubeBridge } from '../textures/sticker-cube-api';
+import { createLazyHtmlInCanvas, isHtmlInCanvasSupported } from '../textures/html-in-canvas-loader';
+import type { HtmlInCanvasController, HtmlInCanvasMode, HtmlInCanvasStatus } from '../textures/html-in-canvas-loader';
+import { createLazyShaderStickerHost } from '../textures/shader-sticker-loader';
+import type { ShaderStickerHost } from '../textures/shader-sticker-loader';
+import { createLazyLiveTabStickerHost } from '../live-tab/live-tab-loader';
+import type { LiveTabStickerHost } from '../live-tab/live-tab-loader';
 import type { StickerCubeBridge } from '../textures/sticker-cube-api';
 import { Story } from '../sequences/story';
 
 const SIZE_BOOT_CAP_MS = 1500;
+const HIC_BOOT_CAP_MS = 1200;
 
 export function requestedUrlSize(): CubeSize | null {
   return parseCubeSize(new URLSearchParams(location.search).get('size'));
@@ -46,7 +48,9 @@ export interface GhostEngine {
   readonly consoleCube: ConsoleCube;
   readonly htmlInCanvas: HtmlInCanvasController;
   readonly shaderHost: ShaderStickerHost;
-  readonly cubeBridge: StickerCubeBridge;
+  readonly liveTabHost: LiveTabStickerHost;
+  readonly cubeBridge: StickerCubeBridge | null;
+  readonly loadCubeBridge: () => Promise<StickerCubeBridge>;
   readonly input: ControlSettings;
   readonly story: Story;
 }
@@ -71,9 +75,43 @@ export function getOrCreateEngine(): GhostEngine {
   const sharedSize = requestedUrlSize();
   const sharedCustomSize = sharedSize !== null && sharedSize !== '3x3';
   const cube = new GhostCube(svg, sharedCustomSize ? { opening: false } : undefined);
-  const cubeBridge = createStickerCubeBridge(cube);
+  let cubeBridge: StickerCubeBridge | null = null;
+  let cubeBridgePromise: Promise<StickerCubeBridge> | null = null;
+  const loadCubeBridge = (): Promise<StickerCubeBridge> => {
+    if (cubeBridge) return Promise.resolve(cubeBridge);
+    if (!cubeBridgePromise) {
+      cubeBridgePromise = import('../textures/sticker-cube-api')
+        .then((mod) => {
+          if (!cubeBridge) {
+            cubeBridge = mod.createStickerCubeBridge(cube);
+            cubeBridge.sample();
+          }
+          return cubeBridge;
+        })
+        .catch((err) => {
+          cubeBridgePromise = null;
+          throw err;
+        });
+    }
+    return cubeBridgePromise;
+  };
   let shaderHostRef: ShaderStickerHost | null = null;
-  const htmlInCanvas = attachHtmlInCanvas(
+  let liveTabHostRef: LiveTabStickerHost | null = null;
+  let hicCapTimer: number | undefined;
+  const holdHicBoot = isHtmlInCanvasSupported();
+  const releaseHicBoot = (): void => {
+    if (!holdHicBoot) return;
+    if (hicCapTimer !== undefined) {
+      clearTimeout(hicCapTimer);
+      hicCapTimer = undefined;
+    }
+    cube.setBootHold(false, 'hic');
+  };
+  if (holdHicBoot) {
+    cube.setBootHold(true, 'hic');
+    hicCapTimer = window.setTimeout(releaseHicBoot, HIC_BOOT_CAP_MS);
+  }
+  const htmlInCanvas = createLazyHtmlInCanvas(
     svg,
     () => cube.renderer.resize(),
     () => cube.view,
@@ -88,20 +126,35 @@ export function getOrCreateEngine(): GhostEngine {
     () => cube.renderer.shadowScene,
     () => cube.renderer.htmlStickerScene,
     () => shaderHostRef?.getOverlaySource() ?? null,
-    cubeBridge,
+    loadCubeBridge,
+    () => liveTabHostRef?.getOverlaySource() ?? null,
+    releaseHicBoot,
   );
-  const shaderHost = attachShaderStickerHost(
+  const shaderHost = createLazyShaderStickerHost(
     svg,
     () => cube.renderer.htmlStickerScene,
     () => htmlInCanvas.requestPaint(),
     () => htmlInCanvas.status().active,
-    cubeBridge,
+    loadCubeBridge,
   );
   shaderHostRef = shaderHost;
+  const liveTabHost = createLazyLiveTabStickerHost(
+    svg,
+    () => cube.renderer.htmlStickerScene,
+    () => htmlInCanvas.requestPaint(),
+    () => htmlInCanvas.status().active,
+    (active, fit) => {
+      cube.renderer.setLiveTabOverlay(active, fit);
+      cube.redraw();
+    },
+    loadCubeBridge,
+  );
+  liveTabHostRef = liveTabHost;
   cube.renderer.onSurfaceChange = (metallic) => htmlInCanvas.syncMetallic(metallic);
   cube.renderer.onRender = () => {
-    cubeBridge.sample();
+    cubeBridge?.sample();
     shaderHost.syncScene();
+    liveTabHost.syncScene();
     htmlInCanvas.requestPaint();
   };
   htmlInCanvas.syncMetallic(cube.renderer.isPlated);
@@ -141,6 +194,7 @@ export function getOrCreateEngine(): GhostEngine {
   consoleCube.setHtmlInCanvas = (mode: HtmlInCanvasMode) => {
     const res = htmlInCanvas.setMode(mode);
     shaderHost.syncScene();
+    liveTabHost.syncScene();
     return res;
   };
   consoleCube.setShader = (enabled: boolean) => htmlInCanvas.setShader(enabled);
@@ -156,7 +210,18 @@ export function getOrCreateEngine(): GhostEngine {
   });
   welcome();
 
-  const engine: GhostEngine = { svg, cube, consoleCube, htmlInCanvas, shaderHost, cubeBridge, input, story };
+  const engine: GhostEngine = {
+    svg,
+    cube,
+    consoleCube,
+    htmlInCanvas,
+    shaderHost,
+    liveTabHost,
+    get cubeBridge() { return cubeBridge; },
+    loadCubeBridge,
+    input,
+    story,
+  };
   window.__ghostEngine = engine;
   return engine;
 }

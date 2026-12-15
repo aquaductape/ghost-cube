@@ -6,10 +6,10 @@
 //    pure-white dielectric Fresnel clearcoat sheen, crisp glossy ABS rim highlights,
 //    tactile seam/crevice contact depth, dark/light studio awareness, logo & pattern safety.
 
-import { cross, normalize } from './math';
-import type { Mat3, Vec3 } from './math';
-import { CAMERA, LIGHT } from './renderer';
-import type { ShadowScene } from './renderer';
+import { cross, normalize } from '../math';
+import type { Mat3, Vec3 } from '../math';
+import { CAMERA, LIGHT } from '../renderer';
+import type { ShadowScene } from '../renderer';
 
 const SHADOW_MAP_SIZE = 1024;
 const LIGHT_Z: Vec3 = LIGHT;

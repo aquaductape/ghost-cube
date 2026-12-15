@@ -4,6 +4,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:lan": "vite --host",
+    "remote-browser": "node scripts/remote-browser-server.mjs",
+    "build:extension": "node scripts/build-extension-cast.mjs",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "typecheck": "tsc",

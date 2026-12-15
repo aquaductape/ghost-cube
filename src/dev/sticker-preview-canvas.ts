@@ -1,4 +1,4 @@
-import { createHtmlInCanvasSurface } from '../html-in-canvas';
+import { createHtmlInCanvasSurface } from '../textures/html-in-canvas';
 import { STICKER_TEX_SIZE } from '../renderer';
 import { prepareCanvasImages } from '../textures/canvas-image-cors';
 

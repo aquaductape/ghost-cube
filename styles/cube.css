@@ -9,6 +9,9 @@
   user-select: none;
   cursor: grab;
 
+  &[data-shader-hover="true"],
+  &[data-live-tab-hover="true"] { cursor: default; }
+
   > #cube-stage {
     position: relative;
     width: 100%;
@@ -40,6 +43,8 @@
   user-select: none;
   cursor: grab;
 
+  &[data-shader-hover="true"],
+  &[data-live-tab-hover="true"] { cursor: default; }
   &.grabbing { cursor: grabbing; }
   &.zooming { cursor: ns-resize; }
   &.rolling { cursor: ew-resize; }
@@ -87,10 +92,11 @@
   .decal .script { font-family: "Snell Roundhand", "Segoe Script", "Brush Script MT", cursive; font-weight: 700; }
 }
 
-/* When HTML-in-Canvas or the WebGL shader overlay composites live stickers, decals are drawn
-   as crisp vector overlays on top of the stickers so they aren't covered or doubled. */
+/* When HTML-in-Canvas, WebGL shader, or live tab capture composites live stickers, decals
+   are drawn as crisp vector overlays on top of the stickers so they aren't covered or doubled. */
 :root[data-html-in-canvas="active"] #cube[data-html-sticker="true"] .decal,
-#cube[data-shader-sticker="true"] .decal {
+#cube[data-shader-sticker="true"] .decal,
+#cube[data-live-tab-sticker="true"] .decal {
   display: none;
 }
 
@@ -242,4 +248,30 @@ nav { transition-delay: 0.16s; }
 
 @keyframes menu-slide-back {
   from { opacity: 0; translate: -10px 0; }
+}
+
+.animated-ellipsis {
+  display: inline-flex;
+  align-items: baseline;
+}
+.animated-ellipsis > span:nth-child(2) {
+  animation: ghost-ellipsis-dot-2 1.05s steps(1, end) infinite;
+}
+.animated-ellipsis > span:nth-child(3) {
+  animation: ghost-ellipsis-dot-3 1.05s steps(1, end) infinite;
+}
+@keyframes ghost-ellipsis-dot-2 {
+  0%, 33.32% { opacity: 0; }
+  33.33%, 100% { opacity: 1; }
+}
+@keyframes ghost-ellipsis-dot-3 {
+  0%, 66.65% { opacity: 0; }
+  66.66%, 100% { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .animated-ellipsis > span:nth-child(2),
+  .animated-ellipsis > span:nth-child(3) {
+    animation: none;
+    opacity: 1;
+  }
 }

@@ -3,77 +3,45 @@
 // - Composites into `#cube-canvas` when Chrome HTML-in-Canvas is active, OR onto a lightweight
 //   transparent `<canvas id="cube-shader-overlay">` above `#cube` SVG in Safari / Firefox / Chrome
 //   without the `#canvas-draw-element` flag (zero cube-engine rewrite).
-// - Click/focus interaction: unfocused by default so orbiting/twisting/cube keys work normally;
-//   tapping a sticker on an interactive shader (`iMouse` / `keyboard`) focuses that face quad,
-//   mapping pointer coords through the inverse affine matrix and forwarding keyboard events to the
-//   Shadertoy `256x3` keyboard texture; clicking outside the face unfocuses immediately.
+// - Direct HTML-sticker-like interaction: pressing or dragging directly on a visible sticker
+//   polygon of an interactive shader (`iMouse`) immediately maps pointer coords through the
+//   inverse affine matrix into the shader, while pressing/dragging on the black cube body or
+//   background twists/orbits the cube normally. Hovering or clicking a sticker of a keyboard
+//   shader routes keyboard events to the Shadertoy `256x3` keyboard texture until clicking
+//   the cube body or outside.
 
-import { STICKER_TEX_SIZE } from './renderer';
-import type { HtmlStickerDraw, HtmlStickerScene } from './renderer';
+import { STICKER_TEX_SIZE } from '../renderer';
+import type { HtmlStickerDraw, HtmlStickerScene } from '../renderer';
 import {
   DEFAULT_SHADER_STICKER_SETTINGS,
   computeShaderBlitRect,
   parseShaderSticker,
   parseShaderStickerSettings,
   upsertShaderStickerSettings,
-} from './textures/shader-sticker';
-import type { ParsedShaderSticker, ShaderStickerAspect, ShaderStickerMapping, ShaderStickerSettings } from './textures/shader-sticker';
+} from './shader-sticker';
+import type { ParsedShaderSticker, ShaderStickerSettings } from './shader-sticker';
 import {
   WHOLE_CUBE_WRAP_TILE,
   drawStickerSceneOverlays,
   hitTestStickerScene,
   isSameStickerFace,
   makeShaderBitmapBlit,
-} from './textures/sticker-overlay-blit';
-import type { ShaderAtlasSlot, ShaderRunnerStatus, ShaderStickerRunner } from './textures/shader-runner';
-import { computePieceGravityFrame } from './textures/sticker-cube-api';
-import type { StickerCubeBridge } from './textures/sticker-cube-api';
+} from './sticker-overlay-blit';
+import type { ShaderOverlaySource, ShaderSnapshotInfo, ShaderStickerHost } from './shader-sticker-loader';
+import type { ShaderAtlasSlot, ShaderRunnerStatus, ShaderStickerRunner } from './shader-runner';
+import { computePieceGravityFrame } from './sticker-cube-api';
+import type { StickerCubeBridge } from './sticker-cube-api';
 
-const TAP_SLOP_PX = 6;
+export type { ShaderOverlaySource, ShaderSnapshotInfo, ShaderStickerHost };
+
 const UI_IGNORE_SELECTOR = 'nav, .tools, .color-popover, dialog, #shared-html-prompt, #shader-focus-pill, #dev-panel, [role="dialog"]';
 const TEXT_INPUT_SELECTOR = 'input, textarea, select, [contenteditable]';
 
-export interface ShaderOverlaySource {
-  readonly canvas: HTMLCanvasElement;
-  readonly aspect: ShaderStickerAspect;
-  readonly focusedKey: string | null;
-  readonly faceAtlas: boolean;
-  readonly mapping: ShaderStickerMapping;
-  readonly tileW: number;
-  readonly tileH: number;
-  readonly atlasCols: number;
-  readonly slotByDraw: ReadonlyMap<string, number> | null;
-}
-
-export interface ShaderSnapshotInfo {
-  readonly canvas: HTMLCanvasElement;
-  readonly faceAtlas: boolean;
-  readonly mapping: ShaderStickerMapping;
-  readonly tileW: number;
-  readonly tileH: number;
-  readonly atlasCols: number;
-}
-
-export interface ShaderStickerHost {
-  syncScene(): void;
-  getOverlaySource(): ShaderOverlaySource | null;
-  getSnapshotCanvas(): HTMLCanvasElement | null;
-  getSnapshotInfo(): ShaderSnapshotInfo | null;
-  onSnapshot(listener: () => void): () => void;
-  isFocused(): boolean;
-  isInteractiveActive(): boolean;
-  clearFocus(): void;
-  onFocusChange(listener: (focused: boolean) => void): () => void;
-  getStatus(): ShaderRunnerStatus | null;
-  onStatusChange(listener: (status: ShaderRunnerStatus | null) => void): () => void;
-  dispose(): void;
-}
-
-type ShaderRunnerMod = typeof import('./textures/shader-runner');
+type ShaderRunnerMod = typeof import('./shader-runner');
 let runnerModPromise: Promise<ShaderRunnerMod> | null = null;
 function loadShaderRunner(): Promise<ShaderRunnerMod> {
   if (!runnerModPromise) {
-    runnerModPromise = import('./textures/shader-runner');
+    runnerModPromise = import('./shader-runner');
   }
   return runnerModPromise;
 }
@@ -99,28 +67,49 @@ export function attachShaderStickerHost(
   let overlayCtx: CanvasRenderingContext2D | null = null;
   let overlayRo: ResizeObserver | null = null;
 
-  // Click-to-focus interaction state
-  let focusedKey: string | null = null;
+  // Direct HTML-sticker-like interaction state (no separate tap-to-focus gate).
+  let keyboardFocused = false;
+  let hoveredSticker = false;
   let activeDragPointerId: number | null = null;
-  let pendingTap: { pointerId: number; x: number; y: number; key: string } | null = null;
+  let activeDragKey: string | null = null;
 
   const focusListeners = new Set<(focused: boolean) => void>();
   const snapshotListeners = new Set<() => void>();
   const statusListeners = new Set<(status: ShaderRunnerStatus | null) => void>();
   let lastSnapshotNotify = 0;
 
+  const isKeyRoutingActive = (): boolean => (
+    Boolean(activeSource && runner && activeParsed?.usesKeyboard && (keyboardFocused || hoveredSticker))
+  );
+
+  const syncStageHoverAttr = (): void => {
+    const showDefault = Boolean(activeSource && runner && activeParsed?.usesMouse && (hoveredSticker || activeDragPointerId !== null));
+    const hostCanvas = document.getElementById('cube-canvas');
+    if (showDefault) {
+      svg.dataset.shaderHover = 'true';
+      if (hostCanvas) hostCanvas.dataset.shaderHover = 'true';
+    } else {
+      delete svg.dataset.shaderHover;
+      if (hostCanvas) delete hostCanvas.dataset.shaderHover;
+    }
+  };
+
   const notifyStatus = (): void => {
     const st = activeSource && runner ? runner.status : null;
     for (const fn of statusListeners) fn(st);
   };
 
-  const notifyFocus = (): void => {
-    const isFoc = focusedKey !== null;
+  let lastNotifiedFocus = false;
+  const syncFocusState = (): void => {
+    const isFoc = isKeyRoutingActive();
     if (isFoc) document.documentElement.dataset.shaderFocused = 'true';
     else delete document.documentElement.dataset.shaderFocused;
-    cubeBridge?.setFocused(isFoc);
-    for (const fn of focusListeners) fn(isFoc);
-    paintOverlayOrHost();
+    syncStageHoverAttr();
+    if (isFoc !== lastNotifiedFocus) {
+      lastNotifiedFocus = isFoc;
+      cubeBridge?.setFocused(isFoc);
+      for (const fn of focusListeners) fn(isFoc);
+    }
   };
 
   const notifySnapshot = (): void => {
@@ -133,11 +122,14 @@ export function attachShaderStickerHost(
   };
 
   const clearFocus = (): void => {
-    if (focusedKey === null && activeDragPointerId === null) return;
-    focusedKey = null;
+    const hadAny = keyboardFocused || hoveredSticker || activeDragPointerId !== null || activeDragKey !== null;
+    keyboardFocused = false;
+    hoveredSticker = false;
     activeDragPointerId = null;
+    activeDragKey = null;
+    if (!hadAny) return;
     runner?.releaseAllKeys();
-    notifyFocus();
+    syncFocusState();
   };
 
   const getStageElement = (): Element => {
@@ -215,7 +207,7 @@ export function attachShaderStickerHost(
       st.atlasCols,
       activeSlotByDraw,
     );
-    drawStickerSceneOverlays(overlayCtx, overlayCanvas, scene, blit, { focusedKey });
+    drawStickerSceneOverlays(overlayCtx, overlayCanvas, scene, blit);
   };
 
   const paintOverlayOrHost = (): void => {
@@ -230,7 +222,6 @@ export function attachShaderStickerHost(
   const teardownRunner = (): void => {
     loadSeq++;
     clearFocus();
-    pendingTap = null;
     activeSource = null;
     activeCompileKey = null;
     activeParsed = null;
@@ -364,8 +355,13 @@ export function attachShaderStickerHost(
       if (runner && runner.status.ok && runner.status.faceAtlas) {
         runner.renderFrame(0, false);
       }
-      // Auto-unfocus if the focused face rotated out of view (e.g. cube flipped or reset).
-      if (focusedKey !== null && !findFocusedDraw(scene)) clearFocus();
+      // Cancel active drag if the dragged sticker face rotated out of view.
+      if (activeDragKey !== null && !findDrawByKey(scene, activeDragKey)) {
+        activeDragPointerId = null;
+        activeDragKey = null;
+        runner?.setPointerUp();
+        syncFocusState();
+      }
       // Geometry or rotation changed — repaint overlay immediately.
       if (!isHostCanvasActive()) paintFallbackOverlay();
       return;
@@ -402,7 +398,8 @@ export function attachShaderStickerHost(
     cubeBridge?.setGravityTilt(nextSettings.gravityTilt);
     const parsed = parseShaderSticker(shader);
     activeParsed = parsed;
-    if (!parsed.usesInteraction && focusedKey !== null) clearFocus();
+    if (!parsed.usesInteraction) clearFocus();
+    syncFocusState();
 
     const seq = ++loadSeq;
     void loadShaderRunner().then(({ ShaderStickerRunner: RunnerCtor }) => {
@@ -431,13 +428,13 @@ export function attachShaderStickerHost(
     });
   };
 
-  // ---- Coordinate mapping for click-to-focus shader interaction ----
+  // ---- Coordinate mapping for direct HTML-sticker-like shader interaction ----
 
-  const findFocusedDraw = (scene: HtmlStickerScene): HtmlStickerDraw | null => {
-    if (!focusedKey) return null;
+  const findDrawByKey = (scene: HtmlStickerScene, key: string | null): HtmlStickerDraw | null => {
+    if (!key) return null;
     for (let i = 0; i < scene.draws.length; i++) {
       const d = scene.draws[i];
-      if (!d.isBack && `${d.pieceIndex}:${d.faceIndex}` === focusedKey) return d;
+      if (!d.isBack && `${d.pieceIndex}:${d.faceIndex}` === key) return d;
     }
     return null;
   };
@@ -518,70 +515,80 @@ export function attachShaderStickerHost(
 
   const onWindowPointerDown = (event: PointerEvent): void => {
     if (!activeSource || !activeParsed?.usesInteraction || !runner) return;
-    if (event.button !== 0) return;
 
     const targetEl = event.target instanceof Element ? event.target : null;
-    if (isUiTarget(targetEl)) return;
+    if (isUiTarget(targetEl)) {
+      if (keyboardFocused) {
+        keyboardFocused = false;
+        runner.releaseAllKeys();
+        syncFocusState();
+      }
+      return;
+    }
+
+    if (event.button !== 0) return;
 
     const scene = lastScene ?? getScene();
     if (!scene.shader) return;
     const stageEl = getStageElement();
     const rect = stageEl.getBoundingClientRect();
+    const hit = hitTestStickerScene(scene, rect, event.clientX, event.clientY);
 
-    if (focusedKey !== null) {
-      const fDraw = findFocusedDraw(scene);
-      if (fDraw) {
-        const hit = hitTestStickerScene(scene, rect, event.clientX, event.clientY);
-        const onFocusedFace = hit ? isSameStickerFace(hit, fDraw) : false;
-        const refDraw = onFocusedFace && hit ? hit : findClosestFocusedDraw(scene, fDraw, rect, event.clientX, event.clientY);
-        const mapped = mapClientToShaderCoords(refDraw, scene, rect, event.clientX, event.clientY);
-        // Only stay inside the focused face if the user clicked on it (or on a seam inside its UV bounds,
-        // NOT on a different cube face).
-        if (mapped && (onFocusedFace || (!hit && mapped.inFace))) {
-          event.preventDefault();
-          event.stopImmediatePropagation();
-          activeDragPointerId = event.pointerId;
-          runner.setPointerDown(mapped.x, mapped.y);
-          return;
-        }
+    if (!hit) {
+      // Pressed on the black cube body or empty background -> let cube controls handle it
+      // and release shader keyboard focus (matching HTML sticker behavior).
+      if (keyboardFocused || hoveredSticker) {
+        keyboardFocused = false;
+        hoveredSticker = false;
+        runner.releaseAllKeys();
+        syncFocusState();
       }
-      // Clicked outside the focused face -> unfocus immediately and let cube handle the drag/click.
-      clearFocus();
       return;
     }
 
-    // Unfocused: record candidate tap on a visible sticker (never blocking drags/twists).
-    const hit = hitTestStickerScene(scene, rect, event.clientX, event.clientY);
-    if (hit) {
-      pendingTap = {
-        pointerId: event.pointerId,
-        x: event.clientX,
-        y: event.clientY,
-        key: `${hit.pieceIndex}:${hit.faceIndex}`,
-      };
-    } else {
-      pendingTap = null;
+    // Pressed directly on a visible sticker polygon -> interact with shader immediately.
+    hoveredSticker = true;
+    if (activeParsed.usesKeyboard) keyboardFocused = true;
+
+    if (activeParsed.usesMouse) {
+      const mapped = mapClientToShaderCoords(hit, scene, rect, event.clientX, event.clientY);
+      if (mapped) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        activeDragPointerId = event.pointerId;
+        activeDragKey = `${hit.pieceIndex}:${hit.faceIndex}`;
+        runner.setPointerDown(mapped.x, mapped.y);
+      }
     }
+    syncFocusState();
   };
 
   const onWindowPointerMove = (event: PointerEvent): void => {
-    if (activeDragPointerId === event.pointerId && focusedKey !== null && runner) {
+    if (!activeSource || !activeParsed?.usesInteraction || !runner) return;
+    const scene = lastScene ?? getScene();
+    if (!scene.shader) return;
+    const rect = getStageElement().getBoundingClientRect();
+
+    if (activeDragPointerId === event.pointerId) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      const scene = lastScene ?? getScene();
-      const fDraw = findFocusedDraw(scene);
-      if (fDraw) {
-        const rect = getStageElement().getBoundingClientRect();
-        const refDraw = findClosestFocusedDraw(scene, fDraw, rect, event.clientX, event.clientY);
+      const dragDraw = findDrawByKey(scene, activeDragKey);
+      if (dragDraw) {
+        const refDraw = findClosestFocusedDraw(scene, dragDraw, rect, event.clientX, event.clientY);
         const mapped = mapClientToShaderCoords(refDraw, scene, rect, event.clientX, event.clientY);
         if (mapped) runner.setPointerMove(mapped.x, mapped.y);
       }
       return;
     }
-    if (pendingTap && pendingTap.pointerId === event.pointerId) {
-      if (Math.hypot(event.clientX - pendingTap.x, event.clientY - pendingTap.y) > TAP_SLOP_PX) {
-        pendingTap = null;
-      }
+
+    // Track hover strictly against visible sticker polygons (never over black cube body seams).
+    if (event.buttons !== 0) return;
+    const overUi = isUiTarget(event.target);
+    const nextHover = !overUi && hitTestStickerScene(scene, rect, event.clientX, event.clientY) !== null;
+    if (nextHover !== hoveredSticker) {
+      hoveredSticker = nextHover;
+      if (!nextHover && !keyboardFocused) runner.releaseAllKeys();
+      syncFocusState();
     }
   };
 
@@ -590,10 +597,10 @@ export function attachShaderStickerHost(
       event.preventDefault();
       event.stopImmediatePropagation();
       const scene = lastScene ?? getScene();
-      const fDraw = findFocusedDraw(scene);
-      if (fDraw) {
-        const rect = getStageElement().getBoundingClientRect();
-        const refDraw = findClosestFocusedDraw(scene, fDraw, rect, event.clientX, event.clientY);
+      const dragDraw = findDrawByKey(scene, activeDragKey);
+      const rect = getStageElement().getBoundingClientRect();
+      if (dragDraw) {
+        const refDraw = findClosestFocusedDraw(scene, dragDraw, rect, event.clientX, event.clientY);
         const mapped = mapClientToShaderCoords(refDraw, scene, rect, event.clientX, event.clientY);
         if (mapped) runner.setPointerUp(mapped.x, mapped.y);
         else runner.setPointerUp();
@@ -601,30 +608,25 @@ export function attachShaderStickerHost(
         runner.setPointerUp();
       }
       activeDragPointerId = null;
-      return;
-    }
-
-    if (pendingTap && pendingTap.pointerId === event.pointerId) {
-      const tap = pendingTap;
-      pendingTap = null;
-      if (Math.hypot(event.clientX - tap.x, event.clientY - tap.y) <= TAP_SLOP_PX && activeParsed?.usesInteraction) {
-        // Focus this shader face on clean tap (without stealing drags/twists).
-        focusedKey = tap.key;
-        notifyFocus();
-      }
+      activeDragKey = null;
+      hoveredSticker = !isUiTarget(event.target)
+        && Boolean(scene.shader)
+        && hitTestStickerScene(scene, rect, event.clientX, event.clientY) !== null;
+      syncFocusState();
     }
   };
 
   const onWindowPointerCancel = (event: PointerEvent): void => {
     if (activeDragPointerId === event.pointerId) {
       activeDragPointerId = null;
+      activeDragKey = null;
       runner?.setPointerUp();
+      syncFocusState();
     }
-    if (pendingTap?.pointerId === event.pointerId) pendingTap = null;
   };
 
   const shouldForwardKey = (event: KeyboardEvent): boolean => {
-    if (focusedKey === null || !runner || !activeParsed?.usesInteraction) return false;
+    if (!isKeyRoutingActive()) return false;
     // Let browser Cmd/Meta shortcuts (Cmd+R, Cmd+L, Cmd+W, DevTools) work normally.
     if (event.metaKey) return false;
     const active = document.activeElement;
@@ -636,7 +638,7 @@ export function attachShaderStickerHost(
     if (!shouldForwardKey(event) || !runner) return;
     runner.onKeyDown(event.keyCode, event.repeat);
     event.stopImmediatePropagation();
-    // Prevent browser/cube defaults for shader editor keys (Space, Tab, Backspace, Delete, Arrows, Ctrl+Z, Alt+*, etc.).
+    // Prevent browser/cube defaults for shader keys (Space, Tab, Backspace, Delete, Arrows, Ctrl+Z, Alt+*, etc.).
     if (
       event.ctrlKey
       || event.altKey
@@ -645,6 +647,9 @@ export function attachShaderStickerHost(
       || event.key === 'Backspace'
       || event.key === 'Delete'
       || event.key === 'Home'
+      || event.key === 'End'
+      || event.key === 'PageUp'
+      || event.key === 'PageDown'
       || event.key.startsWith('Arrow')
     ) {
       event.preventDefault();
@@ -660,7 +665,9 @@ export function attachShaderStickerHost(
   const onWindowBlur = (): void => {
     runner?.releaseAllKeys();
     activeDragPointerId = null;
-    pendingTap = null;
+    activeDragKey = null;
+    hoveredSticker = false;
+    syncFocusState();
   };
 
   window.addEventListener('pointerdown', onWindowPointerDown, { capture: true });
@@ -672,20 +679,42 @@ export function attachShaderStickerHost(
   window.addEventListener('blur', onWindowBlur);
 
   return {
+    preload: () => Promise.resolve(),
     syncScene,
     getOverlaySource(): ShaderOverlaySource | null {
       if (!activeSource || !runner || !runner.status.ok) return null;
       const st = runner.status;
+      const shaderCanvas = runner.canvas;
+      const aspect = activeSettings.aspect;
+      const faceAtlas = st.faceAtlas;
+      const tileW = st.atlasTileW;
+      const tileH = st.atlasTileH;
+      const mapping = activeSettings.mapping;
+      const atlasCols = st.atlasCols;
+      const slotByDraw = activeSlotByDraw;
       return {
-        canvas: runner.canvas,
-        aspect: activeSettings.aspect,
-        focusedKey,
-        faceAtlas: st.faceAtlas,
-        mapping: activeSettings.mapping,
-        tileW: st.atlasTileW,
-        tileH: st.atlasTileH,
-        atlasCols: st.atlasCols,
-        slotByDraw: activeSlotByDraw,
+        canvas: shaderCanvas,
+        aspect,
+        focusedKey: null,
+        faceAtlas,
+        mapping,
+        tileW,
+        tileH,
+        atlasCols,
+        slotByDraw,
+        draw(ctx, canvas, scene) {
+          const blit = makeShaderBitmapBlit(
+            shaderCanvas,
+            aspect,
+            faceAtlas,
+            tileW,
+            tileH,
+            mapping,
+            atlasCols,
+            slotByDraw,
+          );
+          drawStickerSceneOverlays(ctx, canvas, scene, blit, { focusedKey: null });
+        },
       };
     },
     getSnapshotCanvas(): HTMLCanvasElement | null {
@@ -712,7 +741,7 @@ export function attachShaderStickerHost(
       };
     },
     isFocused(): boolean {
-      return focusedKey !== null;
+      return isKeyRoutingActive();
     },
     isInteractiveActive(): boolean {
       return Boolean(activeSource && activeParsed?.usesInteraction);

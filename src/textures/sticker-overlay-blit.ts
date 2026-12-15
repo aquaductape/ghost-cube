@@ -229,6 +229,7 @@ export type StickerBlitFn = (
   shell: number,
   pieceIndex: number,
   faceIndex: number,
+  isWall?: boolean,
 ) => void;
 
 export interface DrawStickerOverlaysOptions {
@@ -280,7 +281,11 @@ export function drawStickerSceneOverlays(
 
   // Inflate occluder hull slightly (~0.45 device px) so `evenodd` clipping cleanly
   // covers the front piece's anti-aliased silhouette with no bright back-sticker halo.
-  const clipOutPoly = (op: Float32Array): void => {
+  // Lazily cache each occluder's `Path2D` once per frame so folded walls + stickers +
+  // decals don't rebuild the same cutout polygon hundreds of times per frame.
+  const occPaths = new Array<Path2D | null>(occluders.length).fill(null);
+  const occBodyPaths = new Array<Path2D | null>(occluders.length).fill(null);
+  const buildInflatedCutout = (op: Float32Array): Path2D => {
     const len = op.length;
     let cx = 0, cy = 0;
     const count = len >> 1;
@@ -291,8 +296,8 @@ export function drawStickerSceneOverlays(
     cx /= count;
     cy /= count;
     const pad = 0.45;
-    c2d.beginPath();
-    c2d.rect(0, 0, cv.width, cv.height);
+    const path = new Path2D();
+    path.rect(0, 0, cv.width, cv.height);
     for (let m = 0; m < len; m += 2) {
       const px = (op[m] + ox) * scaleX;
       const py = (op[m + 1] + oy) * scaleY;
@@ -301,22 +306,45 @@ export function drawStickerSceneOverlays(
       const dist = Math.hypot(dx, dy);
       const ex = dist > 1e-3 ? px + (dx / dist) * pad : px;
       const ey = dist > 1e-3 ? py + (dy / dist) * pad : py;
-      if (m === 0) c2d.moveTo(ex, ey);
-      else c2d.lineTo(ex, ey);
+      if (m === 0) path.moveTo(ex, ey);
+      else path.lineTo(ex, ey);
     }
-    c2d.closePath();
-    c2d.clip('evenodd');
+    path.closePath();
+    return path;
+  };
+  const clipOutOcc = (k: number, useBody: boolean): void => {
+    if (useBody) {
+      let path = occBodyPaths[k];
+      if (!path) {
+        const bp = occluders[k].bodyPoly;
+        if (!bp || bp.length < 6) return;
+        path = buildInflatedCutout(bp);
+        occBodyPaths[k] = path;
+      }
+      c2d.clip(path, 'evenodd');
+    } else {
+      let path = occPaths[k];
+      if (!path) {
+        const op = occluders[k].poly;
+        if (op.length < 6) return;
+        path = buildInflatedCutout(op);
+        occPaths[k] = path;
+      }
+      c2d.clip(path, 'evenodd');
+    }
   };
 
   c2d.imageSmoothingEnabled = true;
   c2d.imageSmoothingQuality = 'high';
+  const needKey = Boolean(trackKey || focusedKey);
 
   for (let i = 0; i < draws.length; i++) {
     const d = draws[i];
-    const key = `${d.pieceIndex}:${d.faceIndex}`;
-    if (!d.isBack && trackKey && key === trackKey) activeDraw = d;
-    if (!d.isBack && focusedKey && key === focusedKey) focusedDraw = d;
-    if (!d.isBack && !activeDraw) activeDraw = d;
+    if (needKey && !d.isBack) {
+      const key = `${d.pieceIndex}:${d.faceIndex}`;
+      if (trackKey && key === trackKey) activeDraw = d;
+      if (focusedKey && key === focusedKey) focusedDraw = d;
+    }
 
     // Draw folded 3D sidewalls first so the top polygon cleanly seals the crease tuck.
     const walls = d.walls;
@@ -340,15 +368,15 @@ export function drawStickerSceneOverlays(
           if (occ.orderIndex < d.orderIndex) break;
           if (occ.orderIndex === d.orderIndex) {
             if (d.isBack && occ.bodyPoly && occ.bodyPoly.length >= 6) {
-              clipOutPoly(occ.bodyPoly);
+              clipOutOcc(k, true);
             }
             break;
           }
           if (occ.maxX < w.minX || occ.minX > w.maxX || occ.maxY < w.minY || occ.minY > w.maxY) continue;
-          if (occ.poly.length >= 6) clipOutPoly(occ.poly);
+          if (occ.poly.length >= 6) clipOutOcc(k, false);
         }
 
-        blitSticker(c2d, w.a, w.b, w.c, w.d, w.e, w.f, ox, oy, scaleX, scaleY, d.shell, d.pieceIndex, d.faceIndex);
+        blitSticker(c2d, w.a, w.b, w.c, w.d, w.e, w.f, ox, oy, scaleX, scaleY, d.shell, d.pieceIndex, d.faceIndex, true);
 
         if (w.shadeAlpha > 0.005) {
           c2d.setTransform(1, 0, 0, 1, 0, 0);
@@ -391,10 +419,10 @@ export function drawStickerSceneOverlays(
       const occ = occluders[k];
       if (occ.orderIndex <= d.orderIndex) break;
       if (occ.maxX < d.minX || occ.minX > d.maxX || occ.maxY < d.minY || occ.minY > d.maxY) continue;
-      if (occ.poly.length >= 6) clipOutPoly(occ.poly);
+      if (occ.poly.length >= 6) clipOutOcc(k, false);
     }
 
-    blitSticker(c2d, d.a, d.b, d.c, d.d, d.e, d.f, ox, oy, scaleX, scaleY, d.shell, d.pieceIndex, d.faceIndex);
+    blitSticker(c2d, d.a, d.b, d.c, d.d, d.e, d.f, ox, oy, scaleX, scaleY, d.shell, d.pieceIndex, d.faceIndex, false);
 
     if (d.lit < 0.72 || d.lit > 0.78) {
       c2d.setTransform(1, 0, 0, 1, 0, 0);
@@ -427,7 +455,7 @@ export function drawStickerSceneOverlays(
       const occ = occluders[k];
       if (occ.orderIndex <= item.orderIndex) break;
       if (occ.maxX < item.minX || occ.minX > item.maxX || occ.maxY < item.minY || occ.minY > item.maxY) continue;
-      if (occ.poly.length >= 6) clipOutPoly(occ.poly);
+      if (occ.poly.length >= 6) clipOutOcc(k, false);
     }
 
     c2d.setTransform(
@@ -515,19 +543,21 @@ export function drawStickerSceneOverlays(
     c2d.restore();
   }
 
-  // Crisp perspective-accurate cyan rim on every sticker belonging to the focused face.
-  if (focusedDraw) {
+  // Crisp perspective-accurate cyan rim on every sticker belonging to the focused face
+  // (or every visible front sticker when `focusedKey === '*'` in Whole-cube mode).
+  const focusAll = focusedKey === '*';
+  if (focusAll || focusedDraw) {
     const strokeW = Math.max(1.8, 1.8 * ((scaleX + scaleY) * 0.5));
     for (let i = 0; i < draws.length; i++) {
       const d = draws[i];
-      if (d.poly.length < 6 || !isSameStickerFace(d, focusedDraw)) continue;
+      if (d.poly.length < 6 || d.isBack || (!focusAll && !isSameStickerFace(d, focusedDraw!))) continue;
       c2d.save();
       c2d.setTransform(1, 0, 0, 1, 0, 0);
       for (let k = occluders.length - 1; k >= 0; k--) {
         const occ = occluders[k];
         if (occ.orderIndex <= d.orderIndex) break;
         if (occ.maxX < d.minX || occ.minX > d.maxX || occ.maxY < d.minY || occ.minY > d.maxY) continue;
-        if (occ.poly.length >= 6) clipOutPoly(occ.poly);
+        if (occ.poly.length >= 6) clipOutOcc(k, false);
       }
       c2d.beginPath();
       c2d.moveTo((d.poly[0] + ox) * scaleX, (d.poly[1] + oy) * scaleY);
@@ -602,9 +632,9 @@ export function makeShaderBitmapBlit(
     c2d.drawImage(shaderCanvas, sx, sy + sh - bh, sw, bh, dx, dy + dh - 0.5, dw, edgeBleed + 0.5);
   };
   const cols = Math.max(1, atlasCols);
-  return (c2d, a, b, c, d, e, f, ox, oy, scaleX, scaleY, shell, pieceIndex, faceIndex) => {
+  return (c2d, a, b, c, d, e, f, ox, oy, scaleX, scaleY, shell, pieceIndex, faceIndex, isWall) => {
     c2d.imageSmoothingEnabled = true;
-    c2d.imageSmoothingQuality = 'high';
+    c2d.imageSmoothingQuality = isWall ? 'low' : 'high';
     c2d.setTransform(
       a * scaleX,
       b * scaleY,
@@ -644,6 +674,144 @@ export function makeShaderBitmapBlit(
         drawEdgeBleed(c2d, 0, 0, shaderCanvas.width, shaderCanvas.height, rect.x, rect.y, rect.w, rect.h);
       }
       c2d.drawImage(shaderCanvas, rect.x, rect.y, rect.w, rect.h);
+    }
+  };
+}
+
+export interface PreparedVideoBlitAtlas {
+  readonly canvas: HTMLCanvasElement;
+  readonly mapping: ShaderStickerMapping;
+  /** Clamped edge-bleed margin baked into each side, expressed in `[0..240]` sticker units. */
+  readonly bleedU: number;
+  readonly bleedV: number;
+  /** For `mapping === 'cube'`: full padded tile slot dimensions and inner sample rect. */
+  readonly slotW: number;
+  readonly slotH: number;
+  readonly guard: number;
+  readonly sampleW: number;
+  readonly sampleH: number;
+}
+
+/**
+ * Build a `StickerBlitFn` for drawing a live `<video>` stream (e.g. `getDisplayMedia`
+ * tab capture) or frozen video frame `<canvas>` in `[0..240, 0..240]` sticker space.
+ * When `prepared` is provided (pre-staged & pre-bled offscreen GPU canvas updated at
+ * most once per video frame), every sticker and folded wall renders in a single fast
+ * `drawImage` call with zero per-sticker `<video>` YUV imports or edge-bleed loops.
+ */
+export function makeVideoBitmapBlit(
+  source: CanvasImageSource,
+  srcW: number,
+  srcH: number,
+  aspect: ShaderStickerAspect,
+  mapping: ShaderStickerMapping = 'face',
+  prepared?: PreparedVideoBlitAtlas | null,
+): StickerBlitFn {
+  if (prepared && prepared.canvas.width > 0 && prepared.canvas.height > 0) {
+    const { canvas, bleedU, bleedV, slotW, slotH, guard, sampleW, sampleH } = prepared;
+    const dx = -bleedU;
+    const dy = -bleedV;
+    const dw = STICKER_TEX_SIZE + bleedU * 2;
+    const dh = STICKER_TEX_SIZE + bleedV * 2;
+    if (prepared.mapping === 'cube') {
+      return (c2d, a, b, c, d, e, f, ox, oy, scaleX, scaleY, shell, _p, _f, isWall) => {
+        c2d.imageSmoothingEnabled = true;
+        c2d.imageSmoothingQuality = isWall ? 'low' : 'high';
+        c2d.setTransform(
+          a * scaleX,
+          b * scaleY,
+          c * scaleX,
+          d * scaleY,
+          (e + ox) * scaleX,
+          (f + oy) * scaleY,
+        );
+        const s = shell >= 0 && shell < 6 ? shell : 2;
+        const [col, row] = WHOLE_CUBE_WRAP_TILE[s];
+        c2d.drawImage(
+          canvas,
+          col * slotW + guard,
+          row * slotH + guard,
+          sampleW,
+          sampleH,
+          dx,
+          dy,
+          dw,
+          dh,
+        );
+      };
+    }
+    return (c2d, a, b, c, d, e, f, ox, oy, scaleX, scaleY, _s, _p, _f, isWall) => {
+      c2d.imageSmoothingEnabled = true;
+      c2d.imageSmoothingQuality = isWall ? 'low' : 'high';
+      c2d.setTransform(
+        a * scaleX,
+        b * scaleY,
+        c * scaleX,
+        d * scaleY,
+        (e + ox) * scaleX,
+        (f + oy) * scaleY,
+      );
+      c2d.drawImage(canvas, dx, dy, dw, dh);
+    };
+  }
+
+  const safeW = Math.max(1, srcW);
+  const safeH = Math.max(1, srcH);
+  const wrap2dCube = mapping === 'cube';
+  const cellW = safeW / 3;
+  const cellH = safeH / 2;
+  const rect = computeShaderBlitRect(safeW, safeH, wrap2dCube ? 'stretch' : aspect, STICKER_TEX_SIZE);
+  const letterboxed = !wrap2dCube && aspect === 'contain' && (rect.x > 0.5 || rect.y > 0.5);
+  const edgeBleed = 8;
+
+  const drawEdgeBleed = (
+    c2d: CanvasRenderingContext2D,
+    sx: number,
+    sy: number,
+    sw: number,
+    sh: number,
+    dx: number,
+    dy: number,
+    dw: number,
+    dh: number,
+  ): void => {
+    const bw = Math.min(1, sw);
+    const bh = Math.min(1, sh);
+    c2d.drawImage(source, sx, sy, bw, sh, dx - edgeBleed, dy - edgeBleed, edgeBleed + 0.5, dh + edgeBleed * 2);
+    c2d.drawImage(source, sx + sw - bw, sy, bw, sh, dx + dw - 0.5, dy - edgeBleed, edgeBleed + 0.5, dh + edgeBleed * 2);
+    c2d.drawImage(source, sx, sy, sw, bh, dx, dy - edgeBleed, dw, edgeBleed + 0.5);
+    c2d.drawImage(source, sx, sy + sh - bh, sw, bh, dx, dy + dh - 0.5, dw, edgeBleed + 0.5);
+  };
+
+  return (c2d, a, b, c, d, e, f, ox, oy, scaleX, scaleY, shell, _p, _f, isWall) => {
+    c2d.imageSmoothingEnabled = true;
+    c2d.imageSmoothingQuality = isWall ? 'low' : 'high';
+    c2d.setTransform(
+      a * scaleX,
+      b * scaleY,
+      c * scaleX,
+      d * scaleY,
+      (e + ox) * scaleX,
+      (f + oy) * scaleY,
+    );
+    if (letterboxed) {
+      c2d.fillStyle = '#16181f';
+      c2d.fillRect(-edgeBleed, -edgeBleed, STICKER_TEX_SIZE + edgeBleed * 2, STICKER_TEX_SIZE + edgeBleed * 2);
+    }
+    if (wrap2dCube) {
+      const s = shell >= 0 && shell < 6 ? shell : 2;
+      const [col, row] = WHOLE_CUBE_WRAP_TILE[s];
+      const sx = Math.max(0, Math.min(safeW - 1, col * cellW));
+      const sy = Math.max(0, Math.min(safeH - 1, row * cellH));
+      const sw = Math.max(1, Math.min(safeW - sx, cellW));
+      const sh = Math.max(1, Math.min(safeH - sy, cellH));
+      drawEdgeBleed(c2d, sx, sy, sw, sh, 0, 0, STICKER_TEX_SIZE, STICKER_TEX_SIZE);
+      c2d.drawImage(source, sx, sy, sw, sh, 0, 0, STICKER_TEX_SIZE, STICKER_TEX_SIZE);
+    } else {
+      if (!letterboxed) {
+        drawEdgeBleed(c2d, 0, 0, safeW, safeH, rect.x, rect.y, rect.w, rect.h);
+      }
+      c2d.drawImage(source, 0, 0, safeW, safeH, rect.x, rect.y, rect.w, rect.h);
     }
   };
 }

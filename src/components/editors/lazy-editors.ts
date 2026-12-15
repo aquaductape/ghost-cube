@@ -6,3 +6,4 @@ import { lazy } from 'solid-js';
 export const LazyColorPickerBody = lazy(() => import('./ColorPicker'));
 export const LazyFaceAlignPopover = lazy(() => import('./FaceAlignPopover'));
 export const LazyInsetGradientForm = lazy(() => import('./InsetGradientForm'));
+export const LazyCastPopover = lazy(() => import('./CastPopover'));

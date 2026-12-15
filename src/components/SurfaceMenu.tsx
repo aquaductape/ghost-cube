@@ -18,8 +18,8 @@ import {
   parseHtmlStickerSettings,
   stripHtmlStickerMeta,
   upsertHtmlStickerMeta,
-} from '../textures/html-sticker-compat';
-import type { HtmlStickerScheme, HtmlStickerSettings } from '../textures/html-sticker-compat';
+} from '../textures/html-sticker-meta';
+import type { HtmlStickerScheme, HtmlStickerSettings } from '../textures/html-sticker-meta';
 import {
   SHADER_GRAVITY_TILT_DEFAULT,
   SHADER_GRAVITY_TILT_MAX,
@@ -31,24 +31,37 @@ import {
 } from '../textures/shader-sticker';
 import type { ShaderStickerSettings } from '../textures/shader-sticker';
 import type { ShaderRunnerStatus } from '../textures/shader-runner';
-import { isHtmlInCanvasSupported } from '../html-in-canvas';
+import { isHtmlInCanvasSupported } from '../textures/html-in-canvas-loader';
+import { isLiveTabCaptureSupported, parseLiveWebsiteUrl } from '../live-tab/live-tab-loader';
 import { STICKER_TEX_SIZE } from '../renderer';
 import type { CustomTheme } from '../renderer';
 import { AppContext } from '../state/app-context';
 import { getStickerInset, loadStickerInset } from '../textures/sticker-inset-loader';
 import type { StickerInsetModule } from '../textures/sticker-inset-loader';
 import { ColorDot } from '../ui/ColorDot';
-import { CheckIcon, ChevronLeftIcon, CloseIcon, ShareIcon } from '../ui/icons';
-import { BTN_COLOR_PICK, BTN_ICON, BTN_PILL, ariaBool } from '../ui/styles';
+import { CheckIcon, ChevronLeftIcon, CloseIcon, ExternalLinkIcon, ScreenShareIcon, ShareIcon } from '../ui/icons';
+import { BTN_BASE, BTN_COLOR_PICK, BTN_ICON, BTN_PILL, BTN_PRESSED, ariaBool } from '../ui/styles';
 
 import { LazyInsetGradientForm } from './editors/lazy-editors';
 
+const BTN_LIVE_SM = `${BTN_BASE} ${BTN_PRESSED} inline-flex items-center justify-center h-[30px] max-sm:h-[34px] px-[8px] max-sm:px-[11px] text-[0.76rem] max-sm:text-[0.84rem] font-[550] whitespace-nowrap flex-none`;
+const BTN_LIVE_MD = `${BTN_BASE} ${BTN_PRESSED} inline-flex items-center justify-center h-[34px] px-[9px] max-sm:px-[11px] text-[0.78rem] max-sm:text-[0.84rem] font-[550] whitespace-nowrap flex-none`;
+const BTN_LIVE_COLOR_SM =
+  'color-pick inline-flex items-center gap-[6px] h-[30px] max-sm:h-[34px] pl-[6px] pr-[8px] max-sm:pl-[7px] max-sm:pr-[10px] border border-line rounded-[8px] bg-surface text-ink text-[0.76rem] max-sm:text-[0.84rem] font-[550] whitespace-nowrap flex-none cursor-pointer transition-[border-color,box-shadow,opacity] duration-150 hover:enabled:border-line-strong aria-[expanded=true]:border-ink aria-[expanded=true]:shadow-[0_0_0_1px_var(--ink)] disabled:opacity-[0.38] disabled:pointer-events-none disabled:cursor-default focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
+
 export const SurfaceMenu: VoidComponent = () => {
-  const { engine, theme } = useContext(AppContext);
+  const { engine, cube, theme } = useContext(AppContext);
   let colorBtnEl: HTMLButtonElement | undefined;
   let edgeColorBtnEl: HTMLButtonElement | undefined;
   let alignBtnEl: HTMLButtonElement | undefined;
+  let castBtnEl: HTMLButtonElement | undefined;
   let pasteEl: HTMLTextAreaElement | undefined;
+
+  const liveSupported = isLiveTabCaptureSupported();
+  const [liveStatus, setLiveStatus] = createSignal(engine.liveTabHost.getStatus());
+  const [liveBridge, setLiveBridge] = createSignal(engine.liveTabHost.bridge.getState());
+  const [pendingWebsiteUrl, setPendingWebsiteUrl] = createSignal<{ url: string; host: string } | null>(null);
+  const liveAvailable = createMemo(() => liveSupported || liveStatus().remoteAvailable || liveStatus().active);
 
   const isStickers = createMemo(() => theme.surfaceTarget() === 'stickers');
   const title = createMemo(() => (isStickers() ? (theme.custom.metallic ? 'Finish' : 'Stickers') : 'Body'));
@@ -58,8 +71,13 @@ export const SurfaceMenu: VoidComponent = () => {
       ? ((isStickers() ? theme.custom.stickerCss : theme.custom.plasticCss)?.trim() || null)
       : null
   ));
+  const liveActive = createMemo(() => isStickers() && !theme.custom.metallic && liveStatus().active);
+  const isRemoteLive = createMemo(() => liveActive() && liveStatus().transport === 'remote');
+  const isCastLive = createMemo(() => liveActive() && liveStatus().transport === 'cast');
+  const isRemoteOrCastLive = createMemo(() => isRemoteLive() || isCastLive());
+  const isCastOpen = createMemo(() => theme.activePopover()?.kind === 'cast');
   const showInsetToggle = createMemo(() => isStickers() && !theme.custom.metallic);
-  const insetOn = createMemo(() => showInsetToggle() && Boolean(theme.custom.stickerInset));
+  const insetOn = createMemo(() => showInsetToggle() && !liveActive() && Boolean(theme.custom.stickerInset));
 
   const parsedInsetGrad = createMemo(() => {
     void theme.patternRevision();
@@ -70,21 +88,41 @@ export const SurfaceMenu: VoidComponent = () => {
     return mod.parseLinearGradientSpec(css);
   });
 
-  const hideAlign = createMemo(() => !activeCss() || insetOn());
+  const hideAlign = createMemo(() => (!activeCss() && !liveActive()) || insetOn());
 
   const activeHtmlSettings = createMemo<HtmlStickerSettings | null>(() => {
-    if (!isStickers()) return null;
+    if (!isStickers() || liveActive()) return null;
     const css = activeCss();
     if (!css || !isHtmlMarkup(css)) return null;
     return parseHtmlStickerSettings(css);
   });
 
   const activeShaderSettings = createMemo<ShaderStickerSettings | null>(() => {
-    if (!isStickers()) return null;
+    if (!isStickers() || liveActive()) return null;
     const css = activeCss();
     if (!css || !isShaderMarkup(css)) return null;
     return parseShaderStickerSettings(css);
   });
+
+  const startLiveTab = async (): Promise<void> => {
+    setInvalidInput(false);
+    const ok = await engine.liveTabHost.start();
+    if (ok) {
+      setPendingWebsiteUrl(null);
+      cube.say('Live tab active.');
+    }
+  };
+
+  const openWebsiteTab = async (site: { url: string; host: string }): Promise<void> => {
+    setInvalidInput(false);
+    const ok = await engine.liveTabHost.startFromUrl(site.url);
+    if (ok) {
+      setPendingWebsiteUrl(null);
+      setLocalDraft('');
+      if (pasteEl) pasteEl.value = '';
+      cube.say(`Live tab: ${site.host}`);
+    }
+  };
 
   const [shaderStatus, setShaderStatus] = createSignal<ShaderRunnerStatus | null>(
     engine.shaderHost.getStatus(),
@@ -128,7 +166,14 @@ export const SurfaceMenu: VoidComponent = () => {
     return css ? css.replace(/\s+/g, ' ').trim() : '';
   });
   const [localDraft, setLocalDraft] = createSignal('');
-  const pasteDraft = createMemo(() => (pasteFocused() ? localDraft() : syncedCssText()));
+  const pasteDraft = createMemo(() => (
+    pasteFocused()
+      ? localDraft()
+      : ((isStickers() ? pendingWebsiteUrl()?.url : null) ?? syncedCssText())
+  ));
+  const activeWebsiteUrl = createMemo(() => (
+    isStickers() ? (pendingWebsiteUrl() ?? parseLiveWebsiteUrl(pasteDraft())) : null
+  ));
   const [invalidInput, setInvalidInput] = createSignal(() => {
     void syncedCssText();
     void pasteFocused();
@@ -164,12 +209,30 @@ export const SurfaceMenu: VoidComponent = () => {
     },
   );
 
+  // Warm the lazy live-tab runtime (extension bridge + LAN remote-browser discovery)
+  // once the user opens the Stickers view instead of on initial app startup.
+  createEffect(
+    () => isStickers(),
+    (stickers) => {
+      if (stickers) void engine.liveTabHost.preload();
+    },
+  );
+
   onSettled(() => {
     setShaderStatus(engine.shaderHost.getStatus());
+    setLiveStatus(engine.liveTabHost.getStatus());
+    setLiveBridge(engine.liveTabHost.bridge.getState());
+    if (engine.liveTabHost.bridge.getState().connected) {
+      engine.liveTabHost.bridge.refreshTabs();
+    }
     const unsubShader = engine.shaderHost.onStatusChange((st) => setShaderStatus(st));
+    const unsubLive = engine.liveTabHost.onStatusChange((st) => setLiveStatus(st));
+    const unsubBridge = engine.liveTabHost.bridge.onStateChange((st) => setLiveBridge(st));
     return () => {
       clearTimeout(codeTimer);
       unsubShader();
+      unsubLive();
+      unsubBridge();
     };
   });
 
@@ -178,8 +241,13 @@ export const SurfaceMenu: VoidComponent = () => {
     const trimmed = raw.trim();
     setInvalidInput(false);
     const stickersMode = isStickers();
+    const stopLiveIfNeeded = (): void => {
+      if (stickersMode && engine.liveTabHost.isActive()) engine.liveTabHost.stop();
+    };
 
     if (!trimmed) {
+      setPendingWebsiteUrl(null);
+      stopLiveIfNeeded();
       const cur = theme.getCustomSnapshot();
       const hadCss = stickersMode ? Boolean(cur.stickerCss) : Boolean(cur.plasticCss);
       if (hadCss) {
@@ -199,6 +267,8 @@ export const SurfaceMenu: VoidComponent = () => {
         if (commit) setInvalidInput(true);
         return;
       }
+      setPendingWebsiteUrl(null);
+      stopLiveIfNeeded();
       engine.htmlInCanvas.allowHtmlScripts(trimmed);
       if (theme.theme() !== 'custom') theme.applyTheme('custom');
       theme.applyCustom(
@@ -209,6 +279,8 @@ export const SurfaceMenu: VoidComponent = () => {
     }
 
     if (stickersMode && isShaderMarkup(trimmed)) {
+      setPendingWebsiteUrl(null);
+      stopLiveIfNeeded();
       if (theme.theme() !== 'custom') theme.applyTheme('custom');
       theme.applyCustom(
         { stickers: '#16181f', stickerCss: trimmed, stickerInset: false, metallic: false },
@@ -216,6 +288,15 @@ export const SurfaceMenu: VoidComponent = () => {
       );
       return;
     }
+
+    if (stickersMode) {
+      const site = parseLiveWebsiteUrl(trimmed);
+      if (site) {
+        setPendingWebsiteUrl(site);
+        return;
+      }
+    }
+    setPendingWebsiteUrl(null);
 
     if (isSvgMarkup(trimmed) || isCssBackgroundInput(trimmed)) {
       const rawSvg = isSvgMarkup(trimmed);
@@ -258,6 +339,7 @@ export const SurfaceMenu: VoidComponent = () => {
         svgParseError = Boolean(parsed.documentElement.querySelector('parsererror'));
       }
       if (!svgParseError && res.layers.length > 0) {
+        stopLiveIfNeeded();
         if (theme.theme() !== 'custom') theme.applyTheme('custom');
         if (stickersMode) {
           const insetSpec = theme.custom.stickerInset ? getStickerInset()?.parseLinearGradientSpec(normalized) ?? null : null;
@@ -277,6 +359,7 @@ export const SurfaceMenu: VoidComponent = () => {
       if (!svgParseError && res.backgroundColor) {
         const bgHex = parseColorInput(res.backgroundColor);
         if (bgHex) {
+          stopLiveIfNeeded();
           if (theme.theme() !== 'custom') theme.applyTheme('custom');
           theme.applyCustom(
             stickersMode
@@ -291,6 +374,7 @@ export const SurfaceMenu: VoidComponent = () => {
 
     const solidHex = parseColorInput(trimmed);
     if (solidHex) {
+      stopLiveIfNeeded();
       if (theme.theme() !== 'custom') theme.applyTheme('custom');
       theme.applyCustom(
         stickersMode
@@ -367,6 +451,8 @@ export const SurfaceMenu: VoidComponent = () => {
 
   const tagInfo = createMemo<{ text: string; invalid: boolean } | null>(() => {
     if (invalidInput()) return { text: 'Invalid', invalid: true };
+    if (activeWebsiteUrl()) return { text: 'URL', invalid: false };
+    if (liveActive()) return { text: liveStatus().state === 'paused' ? 'PAUSED' : 'LIVE', invalid: false };
     if (shaderError()) return { text: 'GLSL err', invalid: true };
     const css = activeCss();
     if (css) {
@@ -383,10 +469,17 @@ export const SurfaceMenu: VoidComponent = () => {
     return null;
   });
 
-  const showClear = createMemo(() => Boolean(activeCss() || pasteDraft().trim() || invalidInput()));
+  const showClear = createMemo(() => Boolean(activeCss() || liveActive() || pendingWebsiteUrl() || pasteDraft().trim() || invalidInput()));
 
   return (
-    <div class="menu-view menu-surface flex flex-col flex-nowrap items-stretch gap-[8px] w-[min(450px,calc(100vw-54px))] max-sm:w-auto min-w-0 max-w-full">
+    <div
+      class={[
+        'menu-view menu-surface flex flex-col flex-nowrap items-stretch gap-[8px] max-sm:w-auto min-w-0 max-w-full',
+        liveActive()
+          ? 'w-[min(860px,calc(100vw-54px))]'
+          : 'w-[min(450px,calc(100vw-54px))]',
+      ]}
+    >
       <div class="flex items-center gap-[8px] min-w-0 max-sm:flex-wrap max-sm:gap-y-[6px]">
         <button
           id="surface-back"
@@ -399,9 +492,137 @@ export const SurfaceMenu: VoidComponent = () => {
           <ChevronLeftIcon />
         </button>
 
-        <span id="surface-title" class="text-[0.86rem] font-semibold text-ink mr-auto pl-[2px] whitespace-nowrap">
+        <span
+          id="surface-title"
+          class={[
+            'text-[0.86rem] font-semibold text-ink pl-[2px] whitespace-nowrap',
+            liveActive() ? 'max-sm:mr-auto' : 'mr-auto',
+          ]}
+        >
           {title()}
         </span>
+
+        <Show when={liveActive()}>
+          <span class="hidden sm:block w-[1px] h-[18px] bg-line/80 flex-none" aria-hidden="true" />
+          <div
+            id="surface-live-tab-status"
+            class="flex items-center gap-[5px] flex-1 min-w-0 max-sm:order-last max-sm:basis-full max-sm:flex-wrap"
+          >
+            <span
+              class="inline-flex items-center gap-[5px] text-[0.76rem] font-medium text-ink mr-auto min-w-0"
+              title={isRemoteOrCastLive() ? (liveStatus().label || liveStatus().remoteUrl || (isCastLive() ? 'Desktop cast' : 'Remote tab')) : (liveBridge().boundTab?.title || liveStatus().label || 'Live tab')}
+            >
+              <span
+                class={[
+                  'w-[6px] h-[6px] rounded-full flex-none',
+                  liveStatus().state === 'paused' ? 'bg-amber-400' : 'bg-emerald-400',
+                ]}
+              />
+              <span class="truncate">
+                {isRemoteOrCastLive() ? (liveStatus().label || (isCastLive() ? 'Desktop cast' : 'Remote tab')) : (liveBridge().boundTab?.title || liveStatus().label || 'Live tab')}
+              </span>
+              <Show when={liveStatus().width > 0 && liveStatus().height > 0}>
+                <span class="text-muted font-mono text-[0.7rem] flex-none">
+                  {liveStatus().width}×{liveStatus().height}
+                </span>
+              </Show>
+            </span>
+            <div class="inline-flex items-center gap-[5px] flex-none max-sm:ml-auto">
+              <Show
+                when={isRemoteOrCastLive()}
+                fallback={
+                  <>
+                    <button
+                      type="button"
+                      id="surface-live-tab-switch"
+                      class={BTN_LIVE_MD}
+                      title="Pick a different browser tab, window, or screen"
+                      onClick={() => void startLiveTab()}
+                    >
+                      Switch
+                    </button>
+                    <button
+                      ref={(el) => { castBtnEl = el; }}
+                      type="button"
+                      id="surface-live-tab-cast"
+                      data-popover-trigger="true"
+                      aria-haspopup="dialog"
+                      aria-expanded={ariaBool(isCastOpen())}
+                      aria-pressed={ariaBool(liveStatus().castState !== 'idle')}
+                      title="Cast this live tab to Mobile Chrome via 1-way QR (P2P WebRTC)"
+                      class={[
+                        BTN_LIVE_MD,
+                        'gap-[4px]',
+                        liveStatus().castState === 'connected'
+                          ? '!border-emerald-400/70'
+                          : '',
+                      ]}
+                      onClick={() => {
+                        if (!castBtnEl) return;
+                        if (isCastOpen()) {
+                          theme.closePopover();
+                          return;
+                        }
+                        theme.openPopover({ kind: 'cast', anchor: castBtnEl });
+                      }}
+                    >
+                      <Show when={liveStatus().castState === 'connected'}>
+                        <span class="w-[6px] h-[6px] rounded-full bg-emerald-400 flex-none" />
+                      </Show>
+                      <span>Cast</span>
+                    </button>
+                  </>
+                }
+              >
+                <Show when={isRemoteLive() || liveStatus().castCanInput}>
+                  <button
+                    type="button"
+                    id="surface-live-remote-back"
+                    class={BTN_LIVE_MD}
+                    aria-label="Go back in remote tab"
+                    title="Back"
+                    onClick={() => engine.liveTabHost.navigateRemote('back')}
+                  >
+                    ←
+                  </button>
+                  <button
+                    type="button"
+                    id="surface-live-remote-reload"
+                    class={BTN_LIVE_MD}
+                    aria-label="Reload remote tab"
+                    title="Reload"
+                    onClick={() => engine.liveTabHost.navigateRemote('reload')}
+                  >
+                    ↻
+                  </button>
+                </Show>
+              </Show>
+              <button
+                type="button"
+                id="surface-live-tab-pause"
+                class={BTN_LIVE_MD}
+                aria-pressed={ariaBool(liveStatus().state === 'paused')}
+                title={liveStatus().state === 'paused' ? 'Resume live capture' : 'Freeze current frame'}
+                onClick={() => engine.liveTabHost.togglePause()}
+              >
+                {liveStatus().state === 'paused' ? 'Resume' : 'Freeze'}
+              </button>
+              <button
+                type="button"
+                id="surface-live-tab-stop"
+                class={[BTN_LIVE_MD, 'hover:!text-danger hover:!border-danger-line']}
+                title="Stop live tab capture"
+                onClick={() => {
+                  engine.liveTabHost.stop();
+                  cube.say('Live tab stopped.');
+                }}
+              >
+                Stop
+              </button>
+            </div>
+          </div>
+          <span class="hidden sm:block w-[1px] h-[18px] bg-line/80 flex-none" aria-hidden="true" />
+        </Show>
 
         <button
           ref={(el) => { colorBtnEl = el; }}
@@ -445,7 +666,7 @@ export const SurfaceMenu: VoidComponent = () => {
           <span>Color</span>
         </button>
 
-        <Show when={showInsetToggle() && !activeShaderSettings()}>
+        <Show when={showInsetToggle() && !activeShaderSettings() && !liveActive()}>
           <button
             type="button"
             id="surface-inset"
@@ -509,94 +730,194 @@ export const SurfaceMenu: VoidComponent = () => {
       </div>
 
       <Show when={!theme.custom.metallic}>
-        <div class="flex items-center gap-[8px] min-w-0 max-sm:flex-wrap max-sm:gap-y-[6px]">
-          <span class="text-[0.76rem] font-medium text-muted mr-auto pl-[2px] whitespace-nowrap">Edge</span>
-
-          <button
-            type="button"
-            id="surface-edge-auto"
-            class={BTN_PILL}
-            aria-pressed={ariaBool(edgeMode() === 'auto')}
-            title="Automatically shade edge from surface color"
-            onClick={() => {
-              if (theme.theme() !== 'custom') theme.applyTheme('custom');
-              if (isEdgeColorOpen()) theme.closePopover();
-              theme.applyCustom(
-                isStickers() ? { stickerEdge: null } : { plasticEdge: null },
-                { immediateFavicon: false },
-              );
-            }}
-          >
-            Auto
-          </button>
-
-          <button
-            type="button"
-            id="surface-edge-folded"
-            class={BTN_PILL}
-            disabled={!activeCss()}
-            aria-pressed={ariaBool(edgeMode() === 'folded')}
-            title={
-              activeCss()
-                ? 'Fold pattern seamlessly around raised 3D edge'
-                : 'Paste a CSS/SVG pattern to fold onto edge'
-            }
-            onClick={() => {
-              const css = activeCss();
-              if (!css) return;
-              if (theme.theme() !== 'custom') theme.applyTheme('custom');
-              if (isEdgeColorOpen()) theme.closePopover();
-              theme.applyCustom(
-                isStickers() ? { stickerEdge: 'folded' } : { plasticEdge: 'folded' },
-                { immediateFavicon: false },
-              );
-            }}
-          >
-            Folded
-          </button>
-
-          <button
-            ref={(el) => { edgeColorBtnEl = el; }}
-            type="button"
-            id="surface-edge-color"
-            data-popover-trigger="true"
-            aria-haspopup="dialog"
-            aria-expanded={ariaBool(isEdgeColorOpen())}
-            aria-pressed={ariaBool(edgeMode() === 'color')}
-            title={`Choose custom ${title().toLowerCase()} edge color`}
+        <div
+          id={liveActive() ? 'surface-live-tab-settings' : undefined}
+          class={[
+            'flex items-center min-w-0',
+            liveActive()
+              ? (liveStatus().settings.mapping === 'face'
+                ? 'gap-[8px] flex-wrap min-[840px]:flex-nowrap min-[840px]:justify-between max-sm:gap-y-[6px]'
+                : 'gap-[10px] flex-wrap min-[840px]:flex-nowrap max-sm:gap-y-[6px]')
+              : 'gap-[8px] max-sm:flex-wrap max-sm:gap-y-[6px]',
+          ]}
+        >
+          <div
             class={[
-              BTN_COLOR_PICK,
-              'aria-[pressed=true]:border-ink aria-[pressed=true]:shadow-[0_0_0_1px_var(--ink)]',
+              'flex items-center min-w-0',
+              liveActive()
+                ? 'gap-[4px] max-sm:basis-full max-sm:gap-[5px]'
+                : 'gap-[8px] flex-1 max-sm:flex-wrap max-sm:gap-y-[6px]',
             ]}
-            onClick={() => {
-              if (!edgeColorBtnEl) return;
-              if (isEdgeColorOpen()) {
-                theme.closePopover();
-                return;
-              }
-              const target = isStickers() ? 'sticker-edge' : 'plastic-edge';
-              const hex = effectiveEdgeColor();
-              if (theme.theme() !== 'custom') theme.applyTheme('custom');
-              if (edgeMode() !== 'color') {
+          >
+            <span
+              class={[
+                'font-medium text-muted pl-[2px] whitespace-nowrap',
+                liveActive() ? 'text-[0.74rem] pr-[2px] max-sm:mr-auto' : 'text-[0.76rem] mr-auto',
+              ]}
+            >
+              Edge
+            </span>
+
+            <button
+              type="button"
+              id="surface-edge-auto"
+              class={liveActive() ? BTN_LIVE_SM : BTN_PILL}
+              aria-pressed={ariaBool(edgeMode() === 'auto')}
+              title="Automatically shade edge from surface color"
+              onClick={() => {
+                if (theme.theme() !== 'custom') theme.applyTheme('custom');
+                if (isEdgeColorOpen()) theme.closePopover();
                 theme.applyCustom(
-                  isStickers() ? { stickerEdge: hex } : { plasticEdge: hex },
+                  isStickers() ? { stickerEdge: null } : { plasticEdge: null },
                   { immediateFavicon: false },
                 );
+              }}
+            >
+              Auto
+            </button>
+
+            <button
+              type="button"
+              id="surface-edge-folded"
+              class={liveActive() ? BTN_LIVE_SM : BTN_PILL}
+              disabled={!activeCss() && !liveActive()}
+              aria-pressed={ariaBool(edgeMode() === 'folded')}
+              title={
+                activeCss() || liveActive()
+                  ? 'Fold pattern seamlessly around raised 3D edge'
+                  : 'Paste a CSS/SVG pattern or start Live tab to fold onto edge'
               }
-              theme.openPopover({
-                kind: 'color',
-                target,
-                anchor: edgeColorBtnEl,
-                label: `${title()} edge`,
-                hex: stripHexAlpha(hex),
-                alpha: true,
-                alphaValue: hexAlpha(hex),
-              });
-            }}
-          >
-            <ColorDot id="surface-edge-dot" color={effectiveEdgeColor()} />
-            <span>Color</span>
-          </button>
+              onClick={() => {
+                if (!activeCss() && !liveActive()) return;
+                if (theme.theme() !== 'custom') theme.applyTheme('custom');
+                if (isEdgeColorOpen()) theme.closePopover();
+                theme.applyCustom(
+                  isStickers() ? { stickerEdge: 'folded' } : { plasticEdge: 'folded' },
+                  { immediateFavicon: false },
+                );
+              }}
+            >
+              Folded
+            </button>
+
+            <button
+              ref={(el) => { edgeColorBtnEl = el; }}
+              type="button"
+              id="surface-edge-color"
+              data-popover-trigger="true"
+              aria-haspopup="dialog"
+              aria-expanded={ariaBool(isEdgeColorOpen())}
+              aria-pressed={ariaBool(edgeMode() === 'color')}
+              title={`Choose custom ${title().toLowerCase()} edge color`}
+              class={[
+                liveActive() ? BTN_LIVE_COLOR_SM : BTN_COLOR_PICK,
+                'aria-[pressed=true]:border-ink aria-[pressed=true]:shadow-[0_0_0_1px_var(--ink)]',
+              ]}
+              onClick={() => {
+                if (!edgeColorBtnEl) return;
+                if (isEdgeColorOpen()) {
+                  theme.closePopover();
+                  return;
+                }
+                const target = isStickers() ? 'sticker-edge' : 'plastic-edge';
+                const hex = effectiveEdgeColor();
+                if (theme.theme() !== 'custom') theme.applyTheme('custom');
+                if (edgeMode() !== 'color') {
+                  theme.applyCustom(
+                    isStickers() ? { stickerEdge: hex } : { plasticEdge: hex },
+                    { immediateFavicon: false },
+                  );
+                }
+                theme.openPopover({
+                  kind: 'color',
+                  target,
+                  anchor: edgeColorBtnEl,
+                  label: `${title()} edge`,
+                  hex: stripHexAlpha(hex),
+                  alpha: true,
+                  alphaValue: hexAlpha(hex),
+                });
+              }}
+            >
+              <ColorDot id="surface-edge-dot" color={effectiveEdgeColor()} />
+              <span>Color</span>
+            </button>
+          </div>
+
+          <Show when={liveActive()}>
+            <span class="hidden min-[840px]:block w-[1px] h-[18px] bg-line/80 flex-none" aria-hidden="true" />
+
+            <div class="flex items-center gap-[4px] min-w-0 max-sm:basis-full max-sm:gap-[5px]">
+              <span class="text-[0.74rem] font-medium text-muted pr-[2px] whitespace-nowrap max-sm:mr-auto">Apply</span>
+              <button
+                type="button"
+                id="surface-live-map-face"
+                class={BTN_LIVE_SM}
+                aria-pressed={ariaBool(liveStatus().settings.mapping === 'face')}
+                title="Repeat the live tab independently on each of the 6 cube faces"
+                onClick={() => engine.liveTabHost.updateSettings({ mapping: 'face' })}
+              >
+                Per face
+              </button>
+              <button
+                type="button"
+                id="surface-live-map-cube"
+                class={BTN_LIVE_SM}
+                aria-pressed={ariaBool(liveStatus().settings.mapping === 'cube')}
+                title="Span the live tab across all 6 faces in a seamless 3×2 wrap"
+                onClick={() => engine.liveTabHost.updateSettings({ mapping: 'cube' })}
+              >
+                Whole cube
+              </button>
+            </div>
+
+            <span class="hidden min-[840px]:block w-[1px] h-[18px] bg-line/80 flex-none" aria-hidden="true" />
+
+            <div class="flex items-center gap-[4px] min-w-0 max-sm:basis-full max-sm:gap-[5px]">
+              <span class="text-[0.74rem] font-medium text-muted pr-[2px] whitespace-nowrap max-sm:mr-auto">Fit</span>
+              <button
+                type="button"
+                id="surface-live-fit-sticker"
+                class={BTN_LIVE_SM}
+                aria-pressed={ariaBool(liveStatus().settings.fit === 'sticker')}
+                title="Zoom live tab to fit the outer sticker edges of each cube face"
+                onClick={() => engine.liveTabHost.updateSettings({ fit: 'sticker' })}
+              >
+                Sticker edge
+              </button>
+              <button
+                type="button"
+                id="surface-live-fit-body"
+                class={BTN_LIVE_SM}
+                aria-pressed={ariaBool(liveStatus().settings.fit === 'body')}
+                title="Span live tab edge-to-edge across the full cube body face"
+                onClick={() => engine.liveTabHost.updateSettings({ fit: 'body' })}
+              >
+                Body
+              </button>
+            </div>
+
+            <Show when={liveStatus().settings.mapping === 'face'}>
+              <span class="hidden min-[840px]:block w-[1px] h-[18px] bg-line/80 flex-none" aria-hidden="true" />
+
+              <div class="flex items-center gap-[4px] min-w-0 max-sm:basis-full max-sm:gap-[5px]">
+                <span class="text-[0.74rem] font-medium text-muted pr-[2px] whitespace-nowrap max-sm:mr-auto">Aspect</span>
+                <For each={(['cover', 'contain', 'stretch'] as const)}>
+                  {(mode) => (
+                    <button
+                      type="button"
+                      id={`surface-live-aspect-${mode}`}
+                      class={BTN_LIVE_SM}
+                      aria-pressed={ariaBool(liveStatus().settings.aspect === mode)}
+                      onClick={() => engine.liveTabHost.updateSettings({ aspect: mode })}
+                    >
+                      {mode[0].toUpperCase() + mode.slice(1)}
+                    </button>
+                  )}
+                </For>
+              </div>
+            </Show>
+          </Show>
         </div>
       </Show>
 
@@ -944,7 +1265,29 @@ export const SurfaceMenu: VoidComponent = () => {
         )}
       </Show>
 
-      <div class="flex items-center min-w-0">
+      <Show when={liveActive() && liveBridge().connected && liveBridge().boundTab && liveBridge().lastError}>
+        {(err) => (
+          <div
+            id="surface-live-bridge-error"
+            class="px-[8px] py-[4px] rounded-[7px] border border-danger-line bg-well text-danger text-[0.7rem] leading-[1.35] break-words"
+          >
+            {err()}
+          </div>
+        )}
+      </Show>
+
+      <Show when={isStickers() && !liveActive() && liveStatus().error}>
+        {(err) => (
+          <div
+            id="surface-live-tab-error"
+            class="px-[8px] py-[5px] rounded-[7px] border border-danger-line bg-well text-danger text-[0.72rem] leading-[1.35] break-words"
+          >
+            {err()}
+          </div>
+        )}
+      </Show>
+
+      <div class="flex items-center gap-[6px] min-w-0 max-sm:flex-wrap">
         <div
           id="surface-input-wrap"
           data-invalid={invalidInput() ? 'true' : undefined}
@@ -969,7 +1312,7 @@ export const SurfaceMenu: VoidComponent = () => {
             value={pasteDraft()}
             class="flex-1 min-w-0 h-full py-[7px] border-0 outline-none bg-transparent text-ink font-mono text-[0.78rem] leading-[1.35] resize-none whitespace-nowrap overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden placeholder:text-muted placeholder:font-sans placeholder:text-[0.8rem]"
             onFocus={() => {
-              setLocalDraft(syncedCssText());
+              setLocalDraft((isStickers() ? pendingWebsiteUrl()?.url : null) ?? syncedCssText());
               setPasteFocused(true);
               void loadCssToSvg();
             }}
@@ -987,21 +1330,25 @@ export const SurfaceMenu: VoidComponent = () => {
               const isPartialSelection = start !== end && !isFullSelection;
               const pasteIsHtml = isStickers() && isHtmlMarkup(trimmedPaste);
               const pasteIsShader = isStickers() && isShaderMarkup(trimmedPaste);
+              const pasteIsSite = isStickers() && Boolean(parseLiveWebsiteUrl(trimmedPaste));
               const pasteIsStandalone = pasteIsHtml
                 || pasteIsShader
+                || pasteIsSite
                 || isSvgMarkup(trimmedPaste)
                 || isCssBackgroundInput(trimmedPaste)
                 || Boolean(parseColorInput(trimmedPaste));
               const curIsHtml = isHtmlMarkup(curVal);
               const curIsShader = isShaderMarkup(curVal) || activeShaderSettings() !== null;
+              const curIsSite = isStickers() && Boolean(parseLiveWebsiteUrl(curVal));
               const curIsStandalone = curIsHtml
                 || curIsShader
+                || curIsSite
                 || isSvgMarkup(curVal)
                 || isCssBackgroundInput(curVal)
                 || Boolean(parseColorInput(curVal));
               // Replace the entire field when pasting a complete HTML/GLSL snippet (even over a
               // partial selection, since splicing into collapsed single-line code corrupts it)
-              // or when pasting standalone SVG/CSS/color without a partial sub-selection.
+              // or when pasting standalone SVG/CSS/color/URL without a partial sub-selection.
               const replaceAll = isFullSelection
                 || !curVal.trim()
                 || pasteIsHtml
@@ -1052,7 +1399,14 @@ export const SurfaceMenu: VoidComponent = () => {
                 event.preventDefault();
                 clearTimeout(codeTimer);
                 codeTimer = undefined;
-                applySurfaceCode(resolvePreservedCode(event.currentTarget.value), { commit: true });
+                const val = resolvePreservedCode(event.currentTarget.value);
+                const site = isStickers() ? parseLiveWebsiteUrl(val) : null;
+                if (site) {
+                  setPendingWebsiteUrl(site);
+                  void openWebsiteTab(site);
+                  return;
+                }
+                applySurfaceCode(val, { commit: true });
               }
             }}
             onBlur={(event) => {
@@ -1093,6 +1447,10 @@ export const SurfaceMenu: VoidComponent = () => {
                 codeTimer = undefined;
                 preservedRawCode = null;
                 setInvalidInput(false);
+                setPendingWebsiteUrl(null);
+                if (isStickers() && engine.liveTabHost.isActive()) {
+                  engine.liveTabHost.stop();
+                }
                 setLocalDraft('');
                 applySurfaceCode('', { commit: true });
                 pasteEl?.focus();
@@ -1102,6 +1460,182 @@ export const SurfaceMenu: VoidComponent = () => {
             </button>
           </Show>
         </div>
+
+        <Show when={liveActive()}>
+          <Show
+            when={isRemoteOrCastLive()}
+            fallback={
+              <Show
+                when={liveBridge().connected}
+                fallback={
+                  <span
+                    id="surface-live-bridge-hint"
+                    title="Load extension/ in Chrome to click & scroll on stickers"
+                    class="text-[0.71rem] text-muted whitespace-nowrap flex-none px-[2px] max-sm:order-last max-sm:basis-full max-sm:whitespace-normal"
+                  >
+                    Load <code class="font-mono text-[0.69rem] text-ink">extension/</code> for clicks
+                  </span>
+                }
+              >
+                <Show when={liveBridge().boundTab}>
+                  <span class="hidden sm:block w-[1px] h-[18px] bg-line/80 flex-none" aria-hidden="true" />
+                  <div
+                    id="surface-live-viewport-controls"
+                    class="flex items-center gap-[4px] flex-none max-sm:order-last max-sm:basis-full max-sm:gap-[5px]"
+                  >
+                    <span class="text-[0.74rem] font-medium text-muted pr-[2px] whitespace-nowrap max-sm:mr-auto">Viewport</span>
+                    <button
+                      type="button"
+                      id="surface-live-viewport-square"
+                      class={BTN_LIVE_MD}
+                      aria-pressed={ariaBool(liveBridge().squareViewport)}
+                      title={
+                        liveBridge().squareViewport
+                          ? `Restore captured tab to its original viewport size (currently ${liveBridge().squareViewportSize}×${liveBridge().squareViewportSize})`
+                          : `Resize captured tab viewport to 1:1 square via CDP (${liveBridge().squareViewportSize}×${liveBridge().squareViewportSize})`
+                      }
+                      onClick={() => engine.liveTabHost.bridge.setSquareViewport(!liveBridge().squareViewport)}
+                    >
+                      Square
+                    </button>
+                  </div>
+                  <span class="hidden sm:block w-[1px] h-[18px] bg-line/80 flex-none" aria-hidden="true" />
+                  <div
+                    id="surface-live-bridge-controls"
+                    class="flex items-center gap-[4px] flex-none max-sm:order-last max-sm:basis-full max-sm:gap-[5px]"
+                  >
+                    <span class="text-[0.74rem] font-medium text-muted pr-[2px] whitespace-nowrap max-sm:mr-auto">Input</span>
+                    <button
+                      type="button"
+                      id="surface-live-input-cdp"
+                      class={BTN_LIVE_MD}
+                      aria-pressed={ariaBool(liveBridge().inputMode === 'cdp')}
+                      title="Chrome Debugger CDP input (isTrusted: true — real :hover, scrolling, typing, maps; shows Chrome debug banner while live)"
+                      onClick={() => engine.liveTabHost.bridge.setInputMode('cdp')}
+                    >
+                      CDP{liveBridge().cdpAttached ? ' ●' : ''}
+                    </button>
+                    <button
+                      type="button"
+                      id="surface-live-input-dom"
+                      class={BTN_LIVE_MD}
+                      aria-pressed={ariaBool(liveBridge().inputMode === 'dom')}
+                      title="Content-script DOM event replay (no Chrome debugging banner)"
+                      onClick={() => engine.liveTabHost.bridge.setInputMode('dom')}
+                    >
+                      DOM
+                    </button>
+                  </div>
+                </Show>
+              </Show>
+            }
+          >
+            <Show when={isRemoteLive() || liveStatus().castCanSquare}>
+              <span class="hidden sm:block w-[1px] h-[18px] bg-line/80 flex-none" aria-hidden="true" />
+              <div
+                id="surface-live-viewport-controls"
+                class="flex items-center gap-[4px] flex-none max-sm:order-last max-sm:basis-full max-sm:gap-[5px]"
+              >
+                <span class="text-[0.74rem] font-medium text-muted pr-[2px] whitespace-nowrap max-sm:mr-auto">Viewport</span>
+                <button
+                  type="button"
+                  id="surface-live-viewport-square"
+                  class={BTN_LIVE_MD}
+                  aria-pressed={ariaBool(liveStatus().remoteSquareViewport)}
+                  title={
+                    liveStatus().remoteSquareViewport
+                      ? 'Restore tab viewport to original / widescreen size'
+                      : `Switch tab viewport to ${liveStatus().remoteSquareSize}×${liveStatus().remoteSquareSize} square`
+                  }
+                  onClick={() => engine.liveTabHost.setRemoteSquareViewport(!liveStatus().remoteSquareViewport)}
+                >
+                  Square
+                </button>
+              </div>
+            </Show>
+          </Show>
+        </Show>
+
+        <Show when={showInsetToggle() && liveAvailable()}>
+          <Show
+            when={activeWebsiteUrl()}
+            fallback={
+              <button
+                type="button"
+                id="surface-live-tab"
+                aria-pressed={ariaBool(liveActive())}
+                disabled={liveStatus().state === 'starting'}
+                title={
+                  liveActive()
+                    ? 'Stop live tab capture'
+                    : liveSupported
+                      ? 'Stream a live browser tab onto stickers'
+                      : 'Stream a live website from the local headless browser server'
+                }
+                class={[
+                  'inline-flex items-center justify-center gap-[5px] flex-none h-[34px] px-[10px] border rounded-[8px] bg-well text-ink text-[0.78rem] font-medium whitespace-nowrap cursor-pointer transition-[border-color,background-color,box-shadow] duration-150 hover:bg-surface hover:border-line-strong focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 disabled:opacity-60 disabled:cursor-wait',
+                  liveActive()
+                    ? 'border-emerald-400/65 bg-surface shadow-[0_0_0_1px_rgb(52_211_153/0.35)]'
+                    : 'border-line',
+                ]}
+                onClick={() => {
+                  if (liveActive()) {
+                    engine.liveTabHost.stop();
+                    cube.say('Live tab stopped.');
+                  } else {
+                    void startLiveTab();
+                  }
+                }}
+              >
+                <Show
+                  when={liveActive()}
+                  fallback={<ScreenShareIcon class="w-[14px] h-[14px] flex-none text-muted" />}
+                >
+                  <span
+                    class={[
+                      'w-[7px] h-[7px] rounded-full flex-none',
+                      liveStatus().state === 'paused'
+                        ? 'bg-amber-400'
+                        : 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.85)] animate-pulse',
+                    ]}
+                  />
+                </Show>
+                <span>
+                  <Show when={liveStatus().state === 'starting'} fallback={liveActive() ? 'Live' : 'Live tab'}>
+                    {liveSupported ? 'Picking' : 'Opening'}<span class="animated-ellipsis" aria-hidden="true"><span>.</span><span>.</span><span>.</span></span>
+                  </Show>
+                </span>
+              </button>
+            }
+          >
+            {(site) => (
+              <button
+                type="button"
+                id="surface-open-tab"
+                disabled={liveStatus().state === 'starting'}
+                title={
+                  isRemoteLive()
+                    ? `Navigate remote tab to ${site().host}`
+                    : !liveSupported
+                      ? `Stream ${site().host} via local remote browser server`
+                      : liveActive() && liveBridge().connected && liveBridge().boundTab
+                        ? `Navigate live tab to ${site().host}`
+                        : `Open ${site().host}, bind input, and pick tab to capture`
+                }
+                class="inline-flex items-center justify-center gap-[5px] flex-none h-[34px] px-[10px] border border-accent/65 rounded-[8px] bg-surface text-ink text-[0.78rem] font-medium whitespace-nowrap cursor-pointer shadow-[0_0_0_1px_color-mix(in_srgb,var(--accent)_25%,transparent)] transition-[border-color,background-color,box-shadow] duration-150 hover:border-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 disabled:opacity-60 disabled:cursor-wait"
+                onPointerDown={(e) => e.preventDefault()}
+                onClick={() => void openWebsiteTab(site())}
+              >
+                <ExternalLinkIcon class="w-[13px] h-[13px] flex-none text-accent" />
+                <span>
+                  <Show when={liveStatus().state === 'starting'} fallback="Open Tab">
+                    Opening<span class="animated-ellipsis" aria-hidden="true"><span>.</span><span>.</span><span>.</span></span>
+                  </Show>
+                </span>
+              </button>
+            )}
+          </Show>
+        </Show>
       </div>
     </div>
   );

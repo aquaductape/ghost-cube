@@ -5,7 +5,7 @@
 
 import { For, Show, createEffect, createMemo, createSignal, onSettled } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
-import { isHtmlInCanvasSupported } from '../html-in-canvas';
+import { isHtmlInCanvasSupported } from '../textures/html-in-canvas-loader';
 import { dot, mat3 } from '../math';
 import { Puzzle } from '../puzzles/puzzle';
 import { DEFAULT_CUSTOM_THEME, SHELL_UV_UPRIGHT, STICKER_TEX_SIZE } from '../renderer';
@@ -1303,34 +1303,69 @@ export const HtmlStickerLab: VoidComponent = () => {
     URL.revokeObjectURL(url);
   };
 
-  const importCollectionJson = async (file: File): Promise<void> => {
-    try {
-      const text = await file.text();
-      const parsed = JSON.parse(text) as unknown;
-      const list = Array.isArray(parsed)
-        ? parsed
-        : (parsed && typeof parsed === 'object' && Array.isArray((parsed as { items?: unknown }).items)
-          ? (parsed as { items: unknown[] }).items
-          : null);
-      if (!list) {
-        setStorageWarning('Invalid collection JSON file.');
-        return;
-      }
-      const byId = new Map(collection().map((item) => [item.id, item]));
-      let added = 0;
-      for (const raw of list) {
-        const item = normalizeCollectionItem(raw);
-        if (item) {
-          byId.set(item.id, item);
-          added++;
+  const [jsonDragActive, setJsonDragActive] = createSignal(false);
+
+  const isJsonFile = (file: File): boolean => (
+    file.name.toLowerCase().endsWith('.json')
+    || file.type === 'application/json'
+    || file.type === 'text/json'
+  );
+
+  const extractCollectionItems = (parsed: unknown): unknown[] | null => {
+    if (Array.isArray(parsed)) return parsed;
+    if (parsed && typeof parsed === 'object') {
+      const rec = parsed as { items?: unknown };
+      if (Array.isArray(rec.items)) return rec.items;
+      if (normalizeCollectionItem(parsed)) return [parsed];
+    }
+    return null;
+  };
+
+  const importCollectionJsonFiles = async (files: FileList | readonly File[]): Promise<void> => {
+    const all = Array.from(files);
+    if (all.length === 0) return;
+    const jsonFiles = all.filter(isJsonFile);
+    if (jsonFiles.length === 0) {
+      setStorageWarning('Drop a .json collection file to import.');
+      return;
+    }
+    const byId = new Map(collection().map((item) => [item.id, item]));
+    let added = 0;
+    let invalidCount = 0;
+    for (const file of jsonFiles) {
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text) as unknown;
+        const list = extractCollectionItems(parsed);
+        if (!list) {
+          invalidCount++;
+          continue;
         }
+        for (const raw of list) {
+          const item = normalizeCollectionItem(raw);
+          if (item) {
+            byId.set(item.id, item);
+            added++;
+          }
+        }
+      } catch {
+        invalidCount++;
       }
-      if (added > 0) {
-        commitCollection([...byId.values()]);
-        flashSaveFeedback(`Imported ${added}`);
+    }
+    if (added > 0) {
+      commitCollection([...byId.values()]);
+      flashSaveFeedback(`Imported ${added}`);
+      if (invalidCount > 0) {
+        setStorageWarning(`Imported ${added}; skipped ${invalidCount} invalid JSON ${invalidCount === 1 ? 'file' : 'files'}.`);
       }
-    } catch {
-      setStorageWarning('Could not parse collection JSON file.');
+    } else if (invalidCount > 0) {
+      setStorageWarning(
+        jsonFiles.length === 1
+          ? 'Could not parse collection JSON file.'
+          : 'Could not parse any dropped collection JSON files.',
+      );
+    } else {
+      setStorageWarning('Collection JSON file contained no valid stickers.');
     }
   };
 
@@ -1596,13 +1631,60 @@ export const HtmlStickerLab: VoidComponent = () => {
     const onStorage = (event: StorageEvent): void => {
       if (event.key === COLLECTION_STORAGE_KEY) setCollection(loadCollection());
     };
+    const hasDraggedFiles = (dt: DataTransfer | null): boolean => (
+      Boolean(dt && Array.from(dt.types).includes('Files'))
+    );
+    let dragDepth = 0;
+    const onWinDragEnter = (event: DragEvent): void => {
+      if (!hasDraggedFiles(event.dataTransfer)) return;
+      event.preventDefault();
+      dragDepth++;
+      setJsonDragActive(true);
+    };
+    const onWinDragOver = (event: DragEvent): void => {
+      if (!hasDraggedFiles(event.dataTransfer)) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+      if (!jsonDragActive()) setJsonDragActive(true);
+    };
+    const onWinDragLeave = (event: DragEvent): void => {
+      if (!hasDraggedFiles(event.dataTransfer)) return;
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) setJsonDragActive(false);
+    };
+    const onWinDrop = (event: DragEvent): void => {
+      if (!hasDraggedFiles(event.dataTransfer)) return;
+      event.preventDefault();
+      dragDepth = 0;
+      setJsonDragActive(false);
+      const files = event.dataTransfer?.files;
+      if (files && files.length > 0) {
+        void importCollectionJsonFiles(files);
+      }
+    };
+    const resetFileDrag = (): void => {
+      dragDepth = 0;
+      setJsonDragActive(false);
+    };
     document.addEventListener('pointerdown', onDocPointerDown);
     document.addEventListener('keydown', onDocKeyDown);
     window.addEventListener('storage', onStorage);
+    window.addEventListener('dragenter', onWinDragEnter);
+    window.addEventListener('dragover', onWinDragOver);
+    window.addEventListener('dragleave', onWinDragLeave);
+    window.addEventListener('drop', onWinDrop);
+    window.addEventListener('dragend', resetFileDrag);
+    window.addEventListener('blur', resetFileDrag);
     return () => {
       document.removeEventListener('pointerdown', onDocPointerDown);
       document.removeEventListener('keydown', onDocKeyDown);
       window.removeEventListener('storage', onStorage);
+      window.removeEventListener('dragenter', onWinDragEnter);
+      window.removeEventListener('dragover', onWinDragOver);
+      window.removeEventListener('dragleave', onWinDragLeave);
+      window.removeEventListener('drop', onWinDrop);
+      window.removeEventListener('dragend', resetFileDrag);
+      window.removeEventListener('blur', resetFileDrag);
       clearTimeout(copyTimer);
       clearTimeout(saveFeedbackTimer);
       clearTimeout(jsDebounceTimer);
@@ -1849,10 +1931,11 @@ export const HtmlStickerLab: VoidComponent = () => {
                   ref={(el) => { importFileEl = el; }}
                   type="file"
                   accept="application/json,.json"
+                  multiple
                   class="hidden"
                   onChange={(e) => {
-                    const file = e.currentTarget.files?.[0];
-                    if (file) void importCollectionJson(file);
+                    const files = e.currentTarget.files;
+                    if (files && files.length > 0) void importCollectionJsonFiles(files);
                     e.currentTarget.value = '';
                   }}
                 />
@@ -1866,6 +1949,8 @@ export const HtmlStickerLab: VoidComponent = () => {
                 </button>
                 <button
                   type="button"
+                  id="lab-import-json-btn"
+                  title="Click or drag & drop a .json collection file anywhere on the page"
                   class={ACTION_BTN_CLS}
                   onClick={() => importFileEl?.click()}
                 >
@@ -1886,7 +1971,7 @@ export const HtmlStickerLab: VoidComponent = () => {
               when={collection().length > 0}
               fallback={
                 <p class="m-0 text-[0.75rem] text-muted">
-                  No saved stickers yet — click <strong>Save</strong> to store your HTML, CSS, JS &amp; settings in this browser&apos;s localhost storage.
+                  No saved stickers yet — click <strong>Save</strong> to store your HTML, CSS, JS &amp; settings in localhost storage, or drag &amp; drop an exported <code>.json</code> file anywhere here to import.
                 </p>
               }
             >
@@ -2736,6 +2821,21 @@ export const HtmlStickerLab: VoidComponent = () => {
           </section>
         </div>
       </main>
+
+      <Show when={jsonDragActive()}>
+        <div
+          id="lab-json-drop-overlay"
+          aria-live="polite"
+          class="fixed inset-0 z-50 pointer-events-none flex items-center justify-center p-[24px] bg-[color-mix(in_oklab,var(--bg)_72%,transparent)] backdrop-blur-[3px]"
+        >
+          <div class="grid gap-[6px] justify-items-center text-center max-w-[420px] w-full px-[28px] py-[26px] rounded-[16px] border-2 border-dashed border-accent bg-raised shadow-[0_18px_48px_rgba(0,0,0,0.35)]">
+            <span class="text-[0.98rem] font-[650] text-ink">Drop JSON file to import collection</span>
+            <span class="text-[0.78rem] text-muted">
+              Merges stickers from exported <code>.json</code> files into your localhost collection
+            </span>
+          </div>
+        </div>
+      </Show>
     </div>
   );
 };

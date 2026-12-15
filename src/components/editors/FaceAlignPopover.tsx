@@ -3,12 +3,12 @@
 // (L, F, D, U, R, B) with live CSS/SVG pattern previews, Auto seam alignment,
 // and tap/Enter-to-rotate per face.
 
-import { Show, createEffect, createMemo, useContext } from 'solid-js';
+import { Show, createEffect, createMemo, createSignal, onSettled, useContext } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
 import { hexAlpha, stripHexAlpha } from '../../textures/color';
 import { getCssToSvg, isHtmlMarkup, loadCssToSvg } from '../../textures/css-svg-loader';
 import type { ImageSize } from '../../textures/css-svg-loader';
-import { parseHtmlStickerSettings } from '../../textures/html-sticker-compat';
+import { parseHtmlStickerSettings } from '../../textures/html-sticker-meta';
 import {
   SHADER_FACE_ATLAS_PAD,
   computeShaderBlitRect,
@@ -347,9 +347,17 @@ export const FaceAlignPopover: VoidComponent<FaceAlignPopoverProps> = (props) =>
   };
 
   // Render the Kociemba SVG net cleanly whenever custom pattern/alignment/rotations update.
+  const [liveTabStatus, setLiveTabStatus] = createSignal(engine.liveTabHost.getStatus());
+
+  onSettled(() => {
+    setLiveTabStatus(engine.liveTabHost.getStatus());
+    return engine.liveTabHost.onStatusChange((st) => setLiveTabStatus(st));
+  });
+
   createEffect(
     () => {
       void theme.patternRevision();
+      const lt = liveTabStatus();
       return {
         stickersMode: isStickers(),
         curRot: rot(),
@@ -362,9 +370,13 @@ export const FaceAlignPopover: VoidComponent<FaceAlignPopoverProps> = (props) =>
         stickerFaceRot: theme.custom.stickerFaceRot ? theme.custom.stickerFaceRot.join(',') : '',
         plasticAlign: theme.custom.plasticAlign,
         plasticFaceRot: theme.custom.plasticFaceRot ? theme.custom.plasticFaceRot.join(',') : '',
+        liveActive: lt.active,
+        liveFit: lt.settings.fit,
+        liveMapping: lt.settings.mapping,
+        liveAspect: lt.settings.aspect,
       };
     },
-    ({ stickersMode, curRot }) => {
+    ({ stickersMode, curRot, liveActive, liveFit: liveTabFit }) => {
       const host = netHostEl;
       if (!host) return;
       const custom = theme.getCustomSnapshot();
@@ -372,13 +384,16 @@ export const FaceAlignPopover: VoidComponent<FaceAlignPopoverProps> = (props) =>
 
       const stickerCss = !custom.metallic ? (custom.stickerCss?.trim() || null) : null;
       const plasticCss = !custom.metallic ? (custom.plasticCss?.trim() || null) : null;
-      const stickerIsHtml = Boolean(stickerCss && isHtmlMarkup(stickerCss));
-      const stickerIsShader = Boolean(stickerCss && isShaderMarkup(stickerCss));
-      const useLiveCanvas = stickersMode && (stickerIsHtml || stickerIsShader);
+      const stickerIsLiveTab = Boolean(stickersMode && !custom.metallic && liveActive);
+      const stickerIsHtml = Boolean(!stickerIsLiveTab && stickerCss && isHtmlMarkup(stickerCss));
+      const stickerIsShader = Boolean(!stickerIsLiveTab && stickerCss && isShaderMarkup(stickerCss));
+      const useLiveCanvas = stickersMode && (stickerIsLiveTab || stickerIsHtml || stickerIsShader);
       const shaderSettings = stickerIsShader && stickerCss ? parseShaderStickerSettings(stickerCss) : null;
-      const liveFit = stickerIsShader && shaderSettings
-        ? shaderSettings.fit
-        : (stickerIsHtml && stickerCss ? parseHtmlStickerSettings(stickerCss).fit : 'sticker');
+      const liveFit = stickerIsLiveTab
+        ? liveTabFit
+        : stickerIsShader && shaderSettings
+          ? shaderSettings.fit
+          : (stickerIsHtml && stickerCss ? parseHtmlStickerSettings(stickerCss).fit : 'sticker');
       const pAlign = Boolean(custom.plasticAlign);
       const pRot = normalizeFaceRot(custom.plasticFaceRot) ?? ([0, 0, 0, 0, 0, 0] as const);
       const sAlign = Boolean(custom.stickerAlign);
@@ -412,7 +427,7 @@ export const FaceAlignPopover: VoidComponent<FaceAlignPopoverProps> = (props) =>
         : null;
 
       const plasticArt = plasticCss ? mountCssArt(defs, plasticCss, `fa-pl-${seq}`, plArtId, imageSizes) : null;
-      const stickerArt = stickerCss && !stickerIsHtml && !stickerIsShader
+      const stickerArt = stickerCss && !stickerIsLiveTab && !stickerIsHtml && !stickerIsShader
         ? mountCssArt(defs, stickerCss, `fa-st-${seq}`, stArtId, imageSizes)
         : null;
 
@@ -542,10 +557,13 @@ export const FaceAlignPopover: VoidComponent<FaceAlignPopoverProps> = (props) =>
           if (!c2d) return;
           c2d.setTransform(1, 0, 0, 1, 0, 0);
           c2d.clearRect(0, 0, cw, ch);
+          const liveSnap = stickerIsLiveTab ? engine.liveTabHost.getSnapshotInfo() : null;
           const shaderSnap = stickerIsShader ? engine.shaderHost.getSnapshotInfo() : null;
           const snap = stickerIsShader
             ? (shaderSnap?.canvas ?? null)
-            : engine.htmlInCanvas.getHtmlStickerSnapshot();
+            : stickerIsLiveTab
+              ? null
+              : engine.htmlInCanvas.getHtmlStickerSnapshot();
           const sxC = cw / VB_W;
           const syC = ch / VB_H;
           for (let i = 0; i < KOCIEMBA_FACES.length; i++) {
@@ -563,8 +581,37 @@ export const FaceAlignPopover: VoidComponent<FaceAlignPopoverProps> = (props) =>
               c2d.closePath();
             }
             c2d.clip();
-            if (snap && snap.width > 0 && snap.height > 0) {
-              const fitBounds = liveFit === 'sticker' ? geom.stickerFit : geom.bodyFit;
+            const fitBounds = liveFit === 'sticker' ? geom.stickerFit : geom.bodyFit;
+            if (stickerIsLiveTab && liveSnap && liveSnap.width > 0 && liveSnap.height > 0) {
+              const [a, b, c, d, e, f] = faceTexMatrixCoeffs(
+                spec, sAlign, sRot[geom.shell], STICKER_TEX_SIZE, STICKER_TEX_SIZE, fitBounds,
+              );
+              c2d.setTransform(a * sxC, b * syC, c * sxC, d * syC, e * sxC, f * syC);
+              if (liveSnap.mapping === 'cube') {
+                const s = geom.shell >= 0 && geom.shell < 6 ? geom.shell : 2;
+                const [col, row] = WHOLE_CUBE_WRAP_TILE[s];
+                const cellW = liveSnap.width / 3;
+                const cellH = liveSnap.height / 2;
+                c2d.drawImage(
+                  liveSnap.source,
+                  col * cellW,
+                  row * cellH,
+                  cellW,
+                  cellH,
+                  0,
+                  0,
+                  STICKER_TEX_SIZE,
+                  STICKER_TEX_SIZE,
+                );
+              } else {
+                const rect = computeShaderBlitRect(liveSnap.width, liveSnap.height, liveSnap.aspect, STICKER_TEX_SIZE);
+                if (liveSnap.aspect === 'contain' && (rect.x > 0.5 || rect.y > 0.5)) {
+                  c2d.fillStyle = '#16181f';
+                  c2d.fillRect(0, 0, STICKER_TEX_SIZE, STICKER_TEX_SIZE);
+                }
+                c2d.drawImage(liveSnap.source, 0, 0, liveSnap.width, liveSnap.height, rect.x, rect.y, rect.w, rect.h);
+              }
+            } else if (snap && snap.width > 0 && snap.height > 0) {
               if (stickerIsShader && shaderSettings && shaderSnap) {
                 const [a, b, c, d, e, f] = faceTexMatrixCoeffs(
                   spec, sAlign, sRot[geom.shell], STICKER_TEX_SIZE, STICKER_TEX_SIZE, fitBounds,
@@ -628,9 +675,11 @@ export const FaceAlignPopover: VoidComponent<FaceAlignPopoverProps> = (props) =>
         wrap.append(svg, liveCanvas, topSvg);
         host.replaceChildren(wrap);
         paintLiveNet();
-        const unsub = stickerIsShader
-          ? engine.shaderHost.onSnapshot(paintLiveNet)
-          : engine.htmlInCanvas.onHtmlSnapshot(paintLiveNet);
+        const unsub = stickerIsLiveTab
+          ? engine.liveTabHost.onSnapshot(paintLiveNet)
+          : stickerIsShader
+            ? engine.shaderHost.onSnapshot(paintLiveNet)
+            : engine.htmlInCanvas.onHtmlSnapshot(paintLiveNet);
         if (restoreShell !== null) {
           host.querySelector<SVGElement>(`.fa-face[data-shell="${restoreShell}"]`)?.focus();
         }

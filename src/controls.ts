@@ -493,7 +493,6 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
       || cube.resetting
       || cube.opening
       || (cube.busy && !cube.broken)
-      || document.documentElement.dataset.shaderFocused === 'true'
     ) {
       // Another animation or interaction took over the view: drop glide cleanly
       // without clobbering its spinUp axis.
@@ -962,10 +961,16 @@ export function attachControls(cube: GhostCube, svg: SVGSVGElement, { orbitMode 
   });
 
   window.addEventListener('keydown', (event) => {
-    const pathTarget = typeof event.composedPath === 'function' ? event.composedPath()[0] : event.target;
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+    const pathTarget = path[0] ?? event.target;
     const activeTarget = pathTarget instanceof Element ? pathTarget : (event.target instanceof Element ? event.target : null);
-    if (activeTarget && (activeTarget.closest('input, textarea, select, dialog, .color-popover, [contenteditable]') || activeTarget.id === 'cube-html-sticker')) return;
-    if (document.documentElement.dataset.shaderFocused === 'true') return;
+    if (path.some((n) => n instanceof Element && n.id === 'cube-html-sticker')) return;
+    if (activeTarget && activeTarget.closest('input, textarea, select, dialog, .color-popover, [contenteditable]')) return;
+    if (
+      document.documentElement.dataset.shaderFocused === 'true'
+      || document.documentElement.dataset.htmlStickerFocused === 'true'
+      || document.documentElement.dataset.liveTabFocused === 'true'
+    ) return;
     const { key } = event;
     if ((event.metaKey || event.ctrlKey) && key.toLowerCase() === 'z') {
       event.preventDefault();

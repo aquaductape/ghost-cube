@@ -12,8 +12,8 @@ import { chromaForLightness, compositeHex, hexAlpha, hexToOklch, isDarkHex, oklc
 import type { Oklch } from './textures/color';
 import { getCssToSvg, isHtmlMarkup, loadCssToSvg } from './textures/css-svg-loader';
 import type { CssToSvgResult, ImageSize } from './textures/css-svg-loader';
-import { DEFAULT_HTML_STICKER_SETTINGS, parseHtmlStickerSettings } from './textures/html-sticker-compat';
-import type { HtmlStickerFit } from './textures/html-sticker-compat';
+import { DEFAULT_HTML_STICKER_SETTINGS, parseHtmlStickerSettings } from './textures/html-sticker-meta';
+import type { HtmlStickerFit } from './textures/html-sticker-meta';
 import { isShaderMarkup, parseShaderStickerSettings } from './textures/shader-sticker';
 import {
   INSET_SVG_SCALE,
@@ -138,6 +138,7 @@ export interface HtmlOccluderHull {
 export interface HtmlStickerScene {
   readonly html: string | null;
   readonly shader: string | null;
+  readonly liveTab: boolean;
   readonly inset: boolean;
   readonly align: boolean;
   readonly faceRot: readonly number[] | null;
@@ -1302,12 +1303,14 @@ export class Renderer {
   #theme: ThemeName = 'white';
   #custom: CustomTheme = { ...DEFAULT_CUSTOM_THEME };
   #customBuilt: Theme = buildCustomTheme(DEFAULT_CUSTOM_THEME);
-  #customKey = encodeCustomTheme(DEFAULT_CUSTOM_THEME);
+  #customKey = `${encodeCustomTheme(DEFAULT_CUSTOM_THEME)}#|0|`;
   readonly #stickerSlot = makeCssTexSlot('sticker');
   readonly #plasticSlot = makeCssTexSlot('plastic');
   #stickerHtml: string | null = null;
   #stickerShader: string | null = null;
   #htmlStickerFit: HtmlStickerFit = DEFAULT_HTML_STICKER_SETTINGS.fit;
+  #liveTabActive = false;
+  #liveTabFit: HtmlStickerFit = 'sticker';
   readonly #htmlPieceDraws: Omit<HtmlStickerDraw, 'orderIndex' | 'opacity'>[][];
   readonly #htmlPieceDecals: Omit<HtmlStickerDecalDraw, 'orderIndex' | 'opacity'>[][];
   readonly #htmlPieceHulls: (Omit<HtmlOccluderHull, 'orderIndex'> | null)[];
@@ -1683,26 +1686,39 @@ export class Renderer {
     if (this.#theme !== 'custom') return false;
     return isDarkHex(this.#surfaceHexForCustom());
   }
+  get #hasActiveStickerLiveTab(): boolean {
+    return this.#liveTabActive && this.#theme === 'custom' && !this.#custom.metallic;
+  }
   get #hasActiveStickerCss(): boolean {
-    return this.#theme === 'custom' && !this.#custom.metallic && this.#stickerSlot.active;
+    return !this.#hasActiveStickerLiveTab && this.#theme === 'custom' && !this.#custom.metallic && this.#stickerSlot.active;
   }
   get #hasActiveStickerHtml(): boolean {
-    return this.#theme === 'custom' && !this.#custom.metallic && this.#stickerHtml !== null;
+    return !this.#hasActiveStickerLiveTab && this.#theme === 'custom' && !this.#custom.metallic && this.#stickerHtml !== null;
   }
   get #hasActiveStickerShader(): boolean {
-    return this.#theme === 'custom' && !this.#custom.metallic && this.#stickerShader !== null;
+    return !this.#hasActiveStickerLiveTab && this.#theme === 'custom' && !this.#custom.metallic && this.#stickerShader !== null;
   }
   get #hasActiveStickerOverlay(): boolean {
-    return this.#hasActiveStickerHtml || this.#hasActiveStickerShader;
+    return this.#hasActiveStickerLiveTab || this.#hasActiveStickerHtml || this.#hasActiveStickerShader;
   }
   get #hasActiveStickerInsetContour(): boolean {
-    return this.#theme === 'custom' && !this.#custom.metallic && Boolean(this.#custom.stickerInset) && this.#stickerInsetSpec !== null;
+    return !this.#hasActiveStickerLiveTab && this.#theme === 'custom' && !this.#custom.metallic && Boolean(this.#custom.stickerInset) && this.#stickerInsetSpec !== null;
   }
   get #hasActivePlasticCss(): boolean {
     return this.#theme === 'custom' && !this.#custom.metallic && this.#plasticSlot.active;
   }
   // How many pixels a cubie is across, at the middle of the picture.
   get unit(): number { return this.focal / CAMERA; }
+
+  setLiveTabOverlay(active: boolean, fit?: HtmlStickerFit): void {
+    const nextFit = fit ?? this.#liveTabFit;
+    if (this.#liveTabActive === active && this.#liveTabFit === nextFit) return;
+    this.#liveTabActive = active;
+    this.#liveTabFit = nextFit;
+    this.#cssRevision++;
+    this.#drawn.fill(null);
+    this.#syncSurface();
+  }
 
   #syncSurface(): void {
     const dark = this.isDarkSurface;
@@ -1712,6 +1728,8 @@ export class Renderer {
     else delete this.#svg.dataset.htmlSticker;
     if (this.#hasActiveStickerShader) this.#svg.dataset.shaderSticker = 'true';
     else delete this.#svg.dataset.shaderSticker;
+    if (this.#hasActiveStickerLiveTab) this.#svg.dataset.liveTabSticker = 'true';
+    else delete this.#svg.dataset.liveTabSticker;
 
     let decalColor = dark ? '#ebe9e4' : '#14161b';
     if (this.#theme === 'custom' && this.#custom.logoColor) {
@@ -2974,7 +2992,10 @@ export class Renderer {
 
   setCustomTheme(next: Partial<CustomTheme>): void {
     const merged: CustomTheme = { ...this.#custom, ...next };
-    const key = encodeCustomTheme(merged);
+    // Include runtime-only live-tab sticker flags (which encodeCustomTheme omits when stickerCss is empty)
+    // so toggling Auto <-> Folded, Align faces, or face rotations updates immediately during live tab capture.
+    const liveSurfaceKey = `${merged.stickerEdge ?? ''}|${merged.stickerAlign ? '1' : '0'}|${merged.stickerFaceRot ? merged.stickerFaceRot.join('') : ''}`;
+    const key = `${encodeCustomTheme(merged)}#${liveSurfaceKey}`;
     if (key === this.#customKey) return;
     const metallicChanged = merged.metallic !== this.#custom.metallic;
     const paintChanged = merged.stickers !== this.#custom.stickers
@@ -2996,12 +3017,14 @@ export class Renderer {
   }
 
   get htmlStickerScene(): HtmlStickerScene {
+    const liveTab = this.#hasActiveStickerLiveTab;
     const html = this.#hasActiveStickerHtml ? this.#stickerHtml : null;
     const shader = this.#hasActiveStickerShader ? this.#stickerShader : null;
-    if ((!html && !shader) || !this.#viewW || !this.#viewH) {
+    if ((!liveTab && !html && !shader) || !this.#viewW || !this.#viewH) {
       return {
         html: null,
         shader: null,
+        liveTab: false,
         inset: false,
         align: false,
         faceRot: null,
@@ -3035,7 +3058,8 @@ export class Renderer {
     return {
       html,
       shader,
-      inset: Boolean(this.#custom.stickerInset),
+      liveTab,
+      inset: !liveTab && Boolean(this.#custom.stickerInset),
       align: Boolean(this.#custom.stickerAlign),
       faceRot: this.#custom.stickerFaceRot ?? null,
       originX: this.#viewW * 0.5,
@@ -4564,9 +4588,12 @@ export class Renderer {
       : 'hidden';
     const stickerShown = stickerMode === 'front';
     if ((stickerShown || (stickerMode === 'back' && htmlFolded)) && node.sticker && face.sticker && this.#hasActiveStickerOverlay && face.shell >= 0) {
-      const htmlFrame = this.#custom.stickerInset && node.sticker.localFrame
+      const fitToSticker = this.#hasActiveStickerLiveTab
+        ? this.#liveTabFit === 'sticker'
+        : this.#htmlStickerFit === 'sticker';
+      const htmlFrame = this.#custom.stickerInset && !this.#hasActiveStickerLiveTab && node.sticker.localFrame
         ? node.sticker.localFrame
-        : this.#tileFrame(node.sticker, Boolean(this.#custom.stickerAlign), sRot, this.#htmlStickerFit === 'sticker');
+        : this.#tileFrame(node.sticker, Boolean(this.#custom.stickerAlign), sRot, fitToSticker);
       if (htmlFrame) {
         const { origin, across, down, u0, v0, pxPerCubie } = htmlFrame;
         const tileEdges = htmlFolded ? this.#ensureTileEdges(node.sticker, face.sticker, face.normal) : null;

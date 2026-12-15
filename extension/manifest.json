@@ -1,0 +1,40 @@
+{
+  "manifest_version": 3,
+  "name": "Ghost Cube Live Tab Bridge",
+  "version": "0.4.0",
+  "incognito": "spanning",
+  "description": "Makes Ghost Cube live-tab stickers clickable and scrollable, and casts any desktop tab directly to Mobile Chrome via 1-way QR P2P WebRTC.",
+  "permissions": [
+    "activeTab",
+    "tabs",
+    "tabCapture",
+    "desktopCapture",
+    "offscreen",
+    "scripting",
+    "debugger",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://localhost/*",
+        "http://127.0.0.1/*",
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": ["bridge-content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "Ghost Cube Live Tab Bridge",
+    "default_popup": "popup.html"
+  }
+}

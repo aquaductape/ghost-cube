@@ -191,3 +191,19 @@ export const TrashIcon: VoidComponent<IconProps> = (props) => (
     <path d="M8.3 9v4.8M11.7 9v4.8" />
   </svg>
 );
+
+export const ScreenShareIcon: VoidComponent<IconProps> = (props) => (
+  <svg class={props.class ?? 'w-[14px] h-[14px] flex-none'} viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <rect x="2.5" y="3.5" width="15" height="10.5" rx="2" />
+    <path d="M7 17h6M10 14v3" />
+    <path d="M10 11.2V6.8M7.8 8.8L10 6.6l2.2 2.2" />
+  </svg>
+);
+
+export const ExternalLinkIcon: VoidComponent<IconProps> = (props) => (
+  <svg class={props.class ?? 'w-[12px] h-[12px] flex-none'} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M9.5 2.5h4v4" />
+    <path d="M13.5 2.5L7.5 8.5" />
+    <path d="M12 9.2v3a1.3 1.3 0 0 1-1.3 1.3H3.8a1.3 1.3 0 0 1-1.3-1.3V5.3A1.3 1.3 0 0 1 3.8 4h3" />
+  </svg>
+);

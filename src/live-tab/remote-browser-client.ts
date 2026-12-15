@@ -1,0 +1,285 @@
+// Lightweight WebSocket client for Ghost Cube's local headless Chromium
+// remote-browser server (`scripts/remote-browser-server.mjs`).
+// - Auto-discovers `/__remote-browser` on the same origin (Vite dev server / LAN / Tailscale)
+//   or connects to an explicit `?remote=ws://host:5174/__remote-browser` override.
+// - Decodes binary JPEG screencast frames off the main thread via `createImageBitmap`
+//   with latest-frame drop-stale backpressure so mobile GPUs never queue lag.
+
+import type { LiveTabInputEvent } from './live-tab-bridge';
+
+export type RemoteBrowserInputEvent =
+  | LiveTabInputEvent
+  | { readonly kind: 'text'; readonly text: string };
+
+export interface RemoteBrowserState {
+  readonly connected: boolean;
+  readonly streaming: boolean;
+  readonly url: string;
+  readonly title: string;
+  readonly width: number;
+  readonly height: number;
+  readonly squareViewport: boolean;
+  readonly squareSize: number;
+  readonly error: string | null;
+}
+
+export interface RemoteBrowserSession {
+  start(url?: string, options?: { square?: boolean; size?: number }): Promise<boolean>;
+  navigate(action: 'back' | 'forward' | 'reload' | 'goto', url?: string): void;
+  setSquareViewport(enabled: boolean, size?: number): void;
+  pause(): void;
+  resume(): void;
+  sendInput(event: RemoteBrowserInputEvent): void;
+  stop(): void;
+  getState(): RemoteBrowserState;
+}
+
+const DEFAULT_STATE: Readonly<RemoteBrowserState> = {
+  connected: false,
+  streaming: false,
+  url: '',
+  title: 'Remote tab',
+  width: 0,
+  height: 0,
+  squareViewport: true,
+  squareSize: 900,
+  error: null,
+};
+
+function parseExplicitRemoteWsUrl(): string | null {
+  if (typeof location === 'undefined') return null;
+  try {
+    const raw = new URLSearchParams(location.search).get('remote')?.trim();
+    if (!raw) return null;
+    if (/^wss?:\/\//i.test(raw)) return raw;
+    if (/^https?:\/\//i.test(raw)) {
+      const u = new URL(raw);
+      const proto = u.protocol === 'https:' ? 'wss:' : 'ws:';
+      const path = u.pathname && u.pathname !== '/' ? u.pathname : '/__remote-browser';
+      return `${proto}//${u.host}${path}`;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Probe whether a local/remote headless browser server is reachable.
+ * Returns the WebSocket URL to connect to, or `null` when unavailable.
+ */
+export async function discoverRemoteBrowserWsUrl(): Promise<string | null> {
+  const explicit = parseExplicitRemoteWsUrl();
+  if (explicit) return explicit;
+  if (typeof location === 'undefined' || (location.protocol !== 'http:' && location.protocol !== 'https:')) {
+    return null;
+  }
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? window.setTimeout(() => controller.abort(), 1500) : 0;
+  try {
+    const res = await fetch('/__remote-browser/status', {
+      cache: 'no-store',
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!res.ok) return null;
+    const ct = res.headers.get('content-type') || '';
+    if (!ct.includes('application/json')) return null;
+    const data = await res.json() as { ok?: boolean; wsPath?: string };
+    if (!data?.ok) return null;
+    const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsPath = typeof data.wsPath === 'string' && data.wsPath.startsWith('/')
+      ? data.wsPath
+      : '/__remote-browser';
+    return `${wsProto}//${location.host}${wsPath}`;
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function createRemoteBrowserSession(
+  wsUrl: string,
+  callbacks: {
+    onFrame: (bitmap: ImageBitmap) => void;
+    onState: (state: RemoteBrowserState) => void;
+    onClose: (reason?: string) => void;
+  },
+): RemoteBrowserSession {
+  let ws: WebSocket | null = null;
+  let state: RemoteBrowserState = { ...DEFAULT_STATE };
+  let closed = false;
+  let decoding = false;
+  let queuedBuf: ArrayBuffer | null = null;
+
+  const emitState = (patch: Partial<RemoteBrowserState>): void => {
+    state = { ...state, ...patch };
+    callbacks.onState(state);
+  };
+
+  const sendJson = (payload: Record<string, unknown>): void => {
+    if (closed || !ws || ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(JSON.stringify(payload));
+    } catch { /* ignore */ }
+  };
+
+  const decodeNext = (): void => {
+    if (closed || decoding || !queuedBuf) return;
+    const buf = queuedBuf;
+    queuedBuf = null;
+    decoding = true;
+    const blob = new Blob([buf], { type: 'image/jpeg' });
+    createImageBitmap(blob).then(
+      (bitmap) => {
+        decoding = false;
+        if (closed) {
+          bitmap.close();
+          return;
+        }
+        callbacks.onFrame(bitmap);
+        if (queuedBuf) decodeNext();
+      },
+      () => {
+        decoding = false;
+        if (queuedBuf) decodeNext();
+      },
+    );
+  };
+
+  const stop = (): void => {
+    if (closed) return;
+    closed = true;
+    queuedBuf = null;
+    const cur = ws;
+    ws = null;
+    if (cur) {
+      if (cur.readyState === WebSocket.OPEN) {
+        try { cur.send(JSON.stringify({ type: 'stop' })); } catch { /* ignore */ }
+      }
+      try { cur.close(); } catch { /* ignore */ }
+    }
+  };
+
+  const start = async (
+    url?: string,
+    options?: { square?: boolean; size?: number },
+  ): Promise<boolean> => {
+    if (closed) return false;
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean): void => {
+        if (settled) return;
+        settled = true;
+        resolve(ok);
+      };
+
+      let socket: WebSocket;
+      try {
+        socket = new WebSocket(wsUrl);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to connect to remote browser.';
+        emitState({ error: msg, connected: false, streaming: false });
+        finish(false);
+        return;
+      }
+      socket.binaryType = 'arraybuffer';
+      ws = socket;
+
+      const openTimeout = window.setTimeout(() => {
+        if (!settled) {
+          emitState({ error: 'Timed out connecting to local remote browser server.', connected: false });
+          stop();
+          finish(false);
+        }
+      }, 10_000);
+
+      socket.addEventListener('open', () => {
+        clearTimeout(openTimeout);
+        if (closed || ws !== socket) {
+          finish(false);
+          return;
+        }
+        emitState({ connected: true, error: null });
+        sendJson({
+          type: 'start',
+          ...(url ? { url } : {}),
+          ...(typeof options?.square === 'boolean' ? { square: options.square } : {}),
+          ...(typeof options?.size === 'number' ? { size: options.size } : {}),
+        });
+        finish(true);
+      });
+
+      socket.addEventListener('message', (event) => {
+        if (closed || ws !== socket) return;
+        if (event.data instanceof ArrayBuffer) {
+          queuedBuf = event.data;
+          decodeNext();
+          return;
+        }
+        if (typeof event.data === 'string') {
+          try {
+            const msg = JSON.parse(event.data) as Record<string, unknown>;
+            if (msg.type === 'state') {
+              emitState({
+                connected: true,
+                streaming: Boolean(msg.streaming),
+                url: typeof msg.url === 'string' ? msg.url : state.url,
+                title: typeof msg.title === 'string' && msg.title ? msg.title : state.title,
+                width: typeof msg.width === 'number' ? msg.width : state.width,
+                height: typeof msg.height === 'number' ? msg.height : state.height,
+                squareViewport: typeof msg.squareViewport === 'boolean' ? msg.squareViewport : state.squareViewport,
+                squareSize: typeof msg.squareSize === 'number' && msg.squareSize > 0 ? msg.squareSize : state.squareSize,
+                error: typeof msg.error === 'string' && msg.error ? msg.error : null,
+              });
+            }
+          } catch { /* ignore */ }
+        }
+      });
+
+      socket.addEventListener('error', () => {
+        clearTimeout(openTimeout);
+        if (!settled) {
+          emitState({ error: 'Could not reach local remote browser server.', connected: false });
+          finish(false);
+        }
+      });
+
+      socket.addEventListener('close', () => {
+        clearTimeout(openTimeout);
+        if (!settled) finish(false);
+        if (!closed) {
+          closed = true;
+          queuedBuf = null;
+          ws = null;
+          callbacks.onClose(state.error ?? undefined);
+        }
+      });
+    });
+  };
+
+  return {
+    start,
+    navigate(action, url) {
+      sendJson({ type: 'navigate', action, ...(url ? { url } : {}) });
+    },
+    setSquareViewport(enabled, size) {
+      sendJson({
+        type: 'set-viewport',
+        square: enabled,
+        ...(typeof size === 'number' && Number.isFinite(size) ? { size } : {}),
+      });
+    },
+    pause() {
+      sendJson({ type: 'pause' });
+    },
+    resume() {
+      sendJson({ type: 'resume' });
+    },
+    sendInput(event) {
+      sendJson({ type: 'input', ...event });
+    },
+    stop,
+    getState: () => state,
+  };
+}

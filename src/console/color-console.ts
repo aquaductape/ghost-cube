@@ -12,7 +12,7 @@ import { BUILTIN_CUSTOM_BASES, STICKER_TEX_SIZE, THEMES, autoLogoColorForCustom,
 import type { CubeSize } from '../cube';
 import type { CustomTheme, FaceRotations, ThemeName } from '../renderer';
 import { defaultInsetCss } from '../textures/sticker-inset-loader';
-import { stripHtmlStickerMeta } from '../textures/html-sticker-compat';
+import { stripHtmlStickerMeta } from '../textures/html-sticker-meta';
 import { isShaderMarkup } from '../textures/shader-sticker';
 import {
   buildThemeShareUrl,

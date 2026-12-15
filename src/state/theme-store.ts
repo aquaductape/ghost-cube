@@ -3,14 +3,15 @@
 // localStorage / ?color= URL sync, favicon updates, and DevTools console API.
 
 import { createSignal, createStore, onSettled } from 'solid-js';
-import { isHtmlInCanvasSupported } from '../html-in-canvas';
+import { isHtmlInCanvasSupported } from '../textures/html-in-canvas-loader';
+import { parseCastUrlHash, stripCastHashFromUrl } from '../live-tab/live-tab-loader';
 import { isHexColor, stripHexAlpha } from '../textures/color';
 import { installLazyColorConsole } from '../console/console-loader';
 import type { MainSlots, MenuView } from '../console/color-console';
 import { isHtmlMarkup, loadCssToSvg, onCssToSvgLoaded } from '../textures/css-svg-loader';
 import { setFavicon } from '../textures/favicon';
-import { inspectHtmlStickerScripts, stripHtmlStickerMeta } from '../textures/html-sticker-compat';
-import type { HtmlStickerScriptSummary } from '../textures/html-sticker-compat';
+import { inspectHtmlStickerScripts, stripHtmlStickerMeta } from '../textures/html-sticker-meta';
+import type { HtmlStickerScriptSummary } from '../textures/html-sticker-meta';
 import { isShaderMarkup } from '../textures/shader-sticker';
 import {
   BUILTIN_CUSTOM_BASES,
@@ -82,7 +83,16 @@ export interface SavedMenuPopoverRequest {
   anchor: HTMLElement;
 }
 
-export type ActivePopover = ColorPopoverRequest | FaceAlignPopoverRequest | SavedMenuPopoverRequest;
+export interface CastPopoverRequest {
+  kind: 'cast';
+  anchor: HTMLElement;
+}
+
+export type ActivePopover =
+  | ColorPopoverRequest
+  | FaceAlignPopoverRequest
+  | SavedMenuPopoverRequest
+  | CastPopoverRequest;
 
 export const BUILTIN_THEMES: readonly BuiltinTheme[] = ['black', 'white', 'silver'];
 export const BUILTIN_LABELS: Record<BuiltinTheme, string> = {
@@ -467,13 +477,18 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
     next: Partial<CustomTheme>,
     { save = true, immediateFavicon = true } = {},
   ): void => {
+    if (next.metallic === true && engine.liveTabHost.isActive()) {
+      engine.liveTabHost.stop();
+    }
     const stickerCss = 'stickerCss' in next
       ? (next.stickerCss?.trim() || null)
       : (customNow.stickerCss ?? null);
     const plasticCss = 'plasticCss' in next
       ? (next.plasticCss?.trim() || null)
       : (customNow.plasticCss ?? null);
-    const stickerInset = Boolean(stickerCss && ('stickerInset' in next ? next.stickerInset : customNow.stickerInset));
+    const liveTabActive = engine.liveTabHost.isActive();
+    const hasStickerSurface = Boolean(stickerCss || liveTabActive);
+    const stickerInset = Boolean(!liveTabActive && stickerCss && ('stickerInset' in next ? next.stickerInset : customNow.stickerInset));
     const merged: CustomTheme = {
       stickers: next.stickers ? next.stickers.toLowerCase() : customNow.stickers,
       plastic: next.plastic ? next.plastic.toLowerCase() : customNow.plastic,
@@ -487,14 +502,14 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
         : (customNow.logoFilmColor ?? null),
       logoOutline: normalizeLogoOutline('logoOutline' in next ? next.logoOutline : customNow.logoOutline),
       stickerCss,
-      stickerAlign: Boolean(stickerCss && !stickerInset && ('stickerAlign' in next ? next.stickerAlign : customNow.stickerAlign)),
-      stickerFaceRot: stickerCss && !stickerInset
+      stickerAlign: Boolean(hasStickerSurface && !stickerInset && ('stickerAlign' in next ? next.stickerAlign : customNow.stickerAlign)),
+      stickerFaceRot: hasStickerSurface && !stickerInset
         ? normalizeFaceRot('stickerFaceRot' in next ? next.stickerFaceRot : customNow.stickerFaceRot)
         : null,
       stickerInset,
       stickerEdge: normalizeSurfaceEdge(
         'stickerEdge' in next ? next.stickerEdge : customNow.stickerEdge,
-        Boolean(stickerCss),
+        hasStickerSurface,
       ),
       plasticCss,
       plasticAlign: Boolean(plasticCss && ('plasticAlign' in next ? next.plasticAlign : customNow.plasticAlign)),
@@ -538,7 +553,9 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
         closePopover();
       }
     } else if (pop?.kind === 'face-align') {
-      const hasCss = pop.target === 'stickers' ? Boolean(merged.stickerCss) && !merged.stickerInset : Boolean(merged.plasticCss);
+      const hasCss = pop.target === 'stickers'
+        ? (Boolean(merged.stickerCss) || liveTabActive) && !merged.stickerInset
+        : Boolean(merged.plasticCss);
       if (merged.metallic || !hasCss) closePopover();
     }
 
@@ -551,6 +568,9 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
   };
 
   const applyTheme = (name: ThemeName, save = true): void => {
+    if (name !== 'custom' && engine.liveTabHost.isActive()) {
+      engine.liveTabHost.stop();
+    }
     themeNow = name;
     setThemeSignal(name);
     if (name !== 'custom' && pendingSharedHtmlNow) {
@@ -663,6 +683,9 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
   const applySavedColor = (code: string): boolean => {
     const item = savedNow.find((entry) => entry.code === code);
     if (!item) return false;
+    if (engine.liveTabHost.isActive()) {
+      engine.liveTabHost.stop();
+    }
     touchSavedColor(code);
     if (item.stickerCss && isHtmlMarkup(item.stickerCss)) {
       engine.htmlInCanvas.allowHtmlScripts(item.stickerCss);
@@ -819,7 +842,11 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
 
     const needed: Promise<unknown>[] = [];
     if (!decoded.metallic) {
-      if (sCss && !isHtml && !isShader) {
+      if (isShader) {
+        needed.push(engine.shaderHost.preload());
+      } else if (isHtml && isHtmlInCanvasSupported()) {
+        needed.push(engine.htmlInCanvas.preloadHtmlRuntime());
+      } else if (sCss && !isHtml && !isShader) {
         if (decoded.stickerInset) {
           needed.push(
             loadStickerInset().then((mod) => (
@@ -880,7 +907,11 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
         const sIsHtml = Boolean(sCss && isHtmlMarkup(sCss));
         const sIsShader = Boolean(sCss && isShaderMarkup(sCss));
         const needed: Promise<unknown>[] = [];
-        if (sCss && !sIsHtml && !sIsShader) {
+        if (sIsShader) {
+          needed.push(engine.shaderHost.preload());
+        } else if (sIsHtml && isHtmlInCanvasSupported()) {
+          needed.push(engine.htmlInCanvas.preloadHtmlRuntime());
+        } else if (sCss && !sIsHtml && !sIsShader) {
           if (customNow.stickerInset) {
             needed.push(
               loadStickerInset().then((mod) => (
@@ -909,7 +940,23 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
       setPatternRevision((n) => n + 1);
       refreshFavicon(true);
     };
+    const tryJoinCastFromHash = (): void => {
+      const cast = parseCastUrlHash(location.hash);
+      if (!cast) return;
+      try {
+        history.replaceState(null, '', stripCastHashFromUrl(location.href));
+      } catch { /* ignore history restrictions */ }
+      say('Connecting to desktop cast…');
+      void engine.liveTabHost.joinCast(cast.roomId, cast.key).then((ok) => {
+        if (ok) say('Connected to desktop cast.');
+      });
+    };
+
     const onHashChange = (): void => {
+      if (parseCastUrlHash(location.hash)) {
+        tryJoinCastFromHash();
+        return;
+      }
       const rawParam = readSharedThemeParam(location);
       if (!rawParam) return;
       void decodeShareableTheme(rawParam).then((decoded) => {
@@ -917,6 +964,7 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
       });
     };
     window.addEventListener('hashchange', onHashChange);
+    tryJoinCastFromHash();
     cube.addEventListener('pattern', onPattern);
     cube.addEventListener('sizechange', onSizeChange);
     onCssToSvgLoaded(bumpPattern);
@@ -944,9 +992,46 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
       copyText,
     });
 
+    const unsubLiveTab = engine.liveTabHost.onStatusChange((st) => {
+      if (st.active) {
+        if (themeNow !== 'custom') {
+          applyCustom(BUILTIN_CUSTOM_BASES[themeNow], { save: false, immediateFavicon: false });
+          applyTheme('custom', false);
+        }
+        if (customNow.metallic || customNow.stickerInset) {
+          applyCustom({ metallic: false, stickerInset: false }, { save: false, immediateFavicon: false });
+        }
+      } else {
+        if (
+          activePopoverNow?.kind === 'cast'
+          || (
+            activePopoverNow?.kind === 'face-align'
+            && activePopoverNow.target === 'stickers'
+            && (!customNow.stickerCss || customNow.stickerInset)
+          )
+        ) {
+          closePopover();
+        }
+        if (
+          !customNow.stickerCss
+          && (customNow.stickerAlign || customNow.stickerFaceRot || customNow.stickerEdge === 'folded')
+        ) {
+          applyCustom(
+            {
+              stickerAlign: false,
+              stickerFaceRot: null,
+              stickerEdge: customNow.stickerEdge === 'folded' ? null : customNow.stickerEdge,
+            },
+            { save: false, immediateFavicon: false },
+          );
+        }
+      }
+    });
+
     return () => {
       clearTimeout(faviconTimer);
       clearTimeout(shareResetTimer);
+      unsubLiveTab();
       disposeColorConsole();
       window.removeEventListener('hashchange', onHashChange);
       cube.removeEventListener('pattern', onPattern);
