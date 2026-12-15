@@ -25,9 +25,10 @@ import type {
 } from '../cast/webrtc-cast';
 import {
   createRemoteBrowserSession,
-  discoverRemoteBrowserWsUrl,
+  discoverRemoteBrowser,
+  isAndroidBrowser,
 } from './remote-browser-client';
-import type { RemoteBrowserInputEvent, RemoteBrowserSession } from './remote-browser-client';
+import type { RemoteBrowserBackend, RemoteBrowserInputEvent, RemoteBrowserSession } from './remote-browser-client';
 import {
   DEFAULT_LIVE_TAB_SETTINGS,
   isLiveTabCaptureSupported,
@@ -147,8 +148,11 @@ export function attachLiveTabStickerHost(
   let startSeq = 0;
   let disposed = false;
 
-  // Local headless Chromium remote-browser state (Option 1 for Mobile Chrome / LAN).
+  // Local headless Chromium / Android WebView bridge state (Mobile Chrome / LAN).
   let remoteWsUrl: string | null = null;
+  let remoteBackend: RemoteBrowserBackend | null = null;
+  let remoteProbePromise: Promise<boolean> | null = null;
+  let lastAutoRemoteProbeAt = 0;
   let remoteSession: RemoteBrowserSession | null = null;
   let remoteFrame: ImageBitmap | null = null;
   let remoteUrl: string | null = null;
@@ -477,6 +481,7 @@ export function attachLiveTabStickerHost(
     active: state === 'live' || state === 'paused',
     transport,
     remoteAvailable: remoteWsUrl !== null,
+    remoteBackend,
     remoteUrl,
     remoteSquareViewport,
     remoteSquareSize,
@@ -1272,6 +1277,26 @@ export function attachLiveTabStickerHost(
     return true;
   };
 
+  const refreshRemoteAvailability = async (): Promise<boolean> => {
+    if (disposed) return false;
+    if (remoteProbePromise) return remoteProbePromise;
+    remoteProbePromise = discoverRemoteBrowser()
+      .then((found) => {
+        if (disposed) return false;
+        const nextUrl = found?.wsUrl ?? null;
+        const nextBackend = found?.backend ?? null;
+        const changed = nextUrl !== remoteWsUrl || nextBackend !== remoteBackend;
+        remoteWsUrl = nextUrl;
+        remoteBackend = nextBackend;
+        if (changed) notifyStatus();
+        return remoteWsUrl !== null;
+      })
+      .finally(() => {
+        remoteProbePromise = null;
+      });
+    return remoteProbePromise;
+  };
+
   const startRemote = async (url?: string): Promise<boolean> => {
     if (transport === 'remote' && remoteSession && (state === 'live' || state === 'paused')) {
       if (url) {
@@ -1292,11 +1317,13 @@ export function attachLiveTabStickerHost(
     }
 
     if (!remoteWsUrl) {
-      remoteWsUrl = await discoverRemoteBrowserWsUrl();
+      await refreshRemoteAvailability();
       if (seq !== startSeq || disposed) return false;
     }
     if (!remoteWsUrl) {
-      error = 'Local remote browser server not running. Run npm run dev:lan on your computer.';
+      error = isAndroidBrowser()
+        ? 'Android Bridge not running. Tap Start Bridge or toggle the Ghost Bridge Quick Settings tile.'
+        : 'Local remote browser server not running. Run npm run dev:lan on your computer.';
       if (!hadActiveStream) state = 'error';
       notifyStatus();
       return false;
@@ -1355,6 +1382,7 @@ export function attachLiveTabStickerHost(
           state = 'error';
           notifyStatus();
         }
+        void refreshRemoteAvailability();
       },
     });
     sessionRef = sess;
@@ -1364,7 +1392,7 @@ export function attachLiveTabStickerHost(
     if (url) {
       try { label = new URL(url).hostname; } catch { label = 'Remote tab'; }
     } else {
-      label = 'Remote tab';
+      label = remoteBackend === 'android-webview' ? 'Android WebView' : 'Remote tab';
     }
 
     const ok = await sess.start(url, { square: remoteSquareViewport, size: remoteSquareSize });
@@ -1373,11 +1401,18 @@ export function attachLiveTabStickerHost(
       return false;
     }
     if (!ok) {
-      const errMsg = sess.getState().error || 'Could not connect to local remote browser server.';
+      const errMsg = sess.getState().error || (
+        remoteBackend === 'android-webview'
+          ? 'Could not reach Ghost Cube Bridge on 127.0.0.1:17420.'
+          : 'Could not connect to local remote browser server.'
+      );
       releaseCurrentStream();
+      remoteWsUrl = null;
+      remoteBackend = null;
       state = 'error';
       error = errMsg;
       notifyStatus();
+      void refreshRemoteAvailability();
       return false;
     }
 
@@ -1681,12 +1716,22 @@ export function attachLiveTabStickerHost(
     }
   };
 
+  const sendRemoteKey = (key: string, code = key, keyCode = 0): void => {
+    if (!key) return;
+    if (transport === 'remote' && remoteSession && state === 'live') {
+      remoteSession.sendInput({ kind: 'keydown', key, code, keyCode });
+      remoteSession.sendInput({ kind: 'keyup', key, code, keyCode });
+    }
+  };
+
   const start = async (): Promise<boolean> => {
     if (!isLiveTabCaptureSupported()) {
-      if (remoteWsUrl || await discoverRemoteBrowserWsUrl().then((u) => { remoteWsUrl = u; return Boolean(u); })) {
+      if (remoteWsUrl || await refreshRemoteAvailability()) {
         return startRemote();
       }
-      error = 'Live tab capture is not supported in this browser.';
+      error = isAndroidBrowser()
+        ? 'Android Bridge not running. Tap Start Bridge or toggle the Ghost Bridge tile.'
+        : 'Live tab capture is not supported in this browser.';
       if (state === 'idle') state = 'error';
       notifyStatus();
       return false;
@@ -1770,10 +1815,12 @@ export function attachLiveTabStickerHost(
     }
 
     if (!isLiveTabCaptureSupported()) {
-      if (remoteWsUrl || await discoverRemoteBrowserWsUrl().then((u) => { remoteWsUrl = u; return Boolean(u); })) {
+      if (remoteWsUrl || await refreshRemoteAvailability()) {
         return startRemote(url);
       }
-      error = 'Live tab capture is not supported in this browser.';
+      error = isAndroidBrowser()
+        ? 'Android Bridge not running. Tap Start Bridge or toggle the Ghost Bridge tile.'
+        : 'Live tab capture is not supported in this browser.';
       if (state === 'idle') state = 'error';
       notifyStatus();
       return false;
@@ -2503,11 +2550,26 @@ export function attachLiveTabStickerHost(
     syncFocusState();
   };
 
+  const maybeAutoRefreshRemote = (): void => {
+    if (disposed || isLiveTabCaptureSupported()) return;
+    if (transport === 'remote' && (state === 'live' || state === 'paused')) return;
+    const now = performance.now();
+    if (now - lastAutoRemoteProbeAt < 750) return;
+    lastAutoRemoteProbeAt = now;
+    void refreshRemoteAvailability();
+  };
+
+  const onWindowFocus = (): void => {
+    maybeAutoRefreshRemote();
+  };
+
   // Safety net: if Ghost Cube returns to the foreground while CDP Square viewport is enabled
   // and Chrome's tab capturer is still emitting a widescreen surface (e.g. after visiting the
   // captured tab), ask the extension to bounce the CDP override once so the stream snaps 1:1.
+  // On Mobile Chrome, also re-probe the companion Android bridge when returning from the app/tile.
   const onDocumentVisibilityChange = (): void => {
     if (document.visibilityState !== 'visible') return;
+    maybeAutoRefreshRemote();
     if (state !== 'live' || !video) return;
     const bs = bridge.getState();
     if (!bs.connected || !bs.boundTab || !bs.squareViewport) return;
@@ -2545,12 +2607,8 @@ export function attachLiveTabStickerHost(
     }
   });
 
-  // Discover local headless Chromium remote-browser endpoint in the background (for Mobile Chrome / LAN).
-  void discoverRemoteBrowserWsUrl().then((url) => {
-    if (disposed || !url) return;
-    remoteWsUrl = url;
-    notifyStatus();
-  });
+  // Discover Android loopback bridge / local headless Chromium endpoint in the background.
+  void refreshRemoteAvailability();
 
   window.addEventListener('pointerdown', onWindowPointerDown, { capture: true });
   window.addEventListener('pointermove', onWindowPointerMove, { capture: true });
@@ -2561,6 +2619,7 @@ export function attachLiveTabStickerHost(
   window.addEventListener('keydown', onWindowKeyDown, { capture: true });
   window.addEventListener('keyup', onWindowKeyUp, { capture: true });
   window.addEventListener('blur', onWindowBlur);
+  window.addEventListener('focus', onWindowFocus);
   document.addEventListener('visibilitychange', onDocumentVisibilityChange);
 
   const syncScene = (): void => {
@@ -2598,6 +2657,8 @@ export function attachLiveTabStickerHost(
     navigateRemote,
     setRemoteSquareViewport,
     sendRemoteText,
+    sendRemoteKey,
+    refreshRemoteAvailability,
     attachStream,
     stop,
     togglePause,
@@ -2704,6 +2765,7 @@ export function attachLiveTabStickerHost(
       window.removeEventListener('keydown', onWindowKeyDown, { capture: true });
       window.removeEventListener('keyup', onWindowKeyUp, { capture: true });
       window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('focus', onWindowFocus);
       document.removeEventListener('visibilitychange', onDocumentVisibilityChange);
       stop();
       statusListeners.clear();

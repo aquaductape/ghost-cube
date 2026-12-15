@@ -32,7 +32,7 @@ import {
 import type { ShaderStickerSettings } from '../textures/shader-sticker';
 import type { ShaderRunnerStatus } from '../textures/shader-runner';
 import { isHtmlInCanvasSupported } from '../textures/html-in-canvas-loader';
-import { isLiveTabCaptureSupported, parseLiveWebsiteUrl } from '../live-tab/live-tab-loader';
+import { isAndroidMobileBrowser, isLiveTabCaptureSupported, parseLiveWebsiteUrl } from '../live-tab/live-tab-loader';
 import { STICKER_TEX_SIZE } from '../renderer';
 import type { CustomTheme } from '../renderer';
 import { AppContext } from '../state/app-context';
@@ -58,10 +58,16 @@ export const SurfaceMenu: VoidComponent = () => {
   let pasteEl: HTMLTextAreaElement | undefined;
 
   const liveSupported = isLiveTabCaptureSupported();
+  const androidMobile = isAndroidMobileBrowser();
   const [liveStatus, setLiveStatus] = createSignal(engine.liveTabHost.getStatus());
   const [liveBridge, setLiveBridge] = createSignal(engine.liveTabHost.bridge.getState());
   const [pendingWebsiteUrl, setPendingWebsiteUrl] = createSignal<{ url: string; host: string } | null>(null);
+  const [remoteTypeOpen, setRemoteTypeOpen] = createSignal(false);
+  const [remoteTypeDraft, setRemoteTypeDraft] = createSignal('');
+  let remoteTypeEl: HTMLInputElement | undefined;
+  const bridgeProbeTimers: number[] = [];
   const liveAvailable = createMemo(() => liveSupported || liveStatus().remoteAvailable || liveStatus().active);
+  const isAndroidBridge = createMemo(() => liveStatus().remoteBackend === 'android-webview');
 
   const isStickers = createMemo(() => theme.surfaceTarget() === 'stickers');
   const title = createMemo(() => (isStickers() ? (theme.custom.metallic ? 'Finish' : 'Stickers') : 'Body'));
@@ -121,6 +127,38 @@ export const SurfaceMenu: VoidComponent = () => {
       setLocalDraft('');
       if (pasteEl) pasteEl.value = '';
       cube.say(`Live tab: ${site.host}`);
+    }
+  };
+
+  const clearBridgeProbeTimers = (): void => {
+    while (bridgeProbeTimers.length) {
+      clearTimeout(bridgeProbeTimers.pop());
+    }
+  };
+
+  const launchAndroidBridge = (action: 'start' | 'signin', initialUrl?: string): void => {
+    const query = initialUrl ? `?url=${encodeURIComponent(initialUrl)}` : '';
+    const fallback = encodeURIComponent(location.href);
+    window.location.href = `intent://${action}${query}#Intent;scheme=ghostcube-bridge;package=com.ghostcube.bridge;S.browser_fallback_url=${fallback};end`;
+    if (action === 'start') {
+      clearBridgeProbeTimers();
+      for (const delay of [500, 1200, 2400]) {
+        bridgeProbeTimers.push(window.setTimeout(() => {
+          void engine.liveTabHost.refreshRemoteAvailability();
+        }, delay));
+      }
+    }
+  };
+
+  const submitRemoteType = (sendEnter: boolean): void => {
+    const text = remoteTypeDraft();
+    if (text) {
+      engine.liveTabHost.sendRemoteText(text);
+      setRemoteTypeDraft('');
+      if (remoteTypeEl) remoteTypeEl.value = '';
+    }
+    if (sendEnter) {
+      engine.liveTabHost.sendRemoteKey('Enter', 'Enter', 13);
     }
   };
 
@@ -209,12 +247,26 @@ export const SurfaceMenu: VoidComponent = () => {
     },
   );
 
-  // Warm the lazy live-tab runtime (extension bridge + LAN remote-browser discovery)
+  // Warm the lazy live-tab runtime (extension bridge + Android loopback / LAN remote-browser discovery)
   // once the user opens the Stickers view instead of on initial app startup.
   createEffect(
     () => isStickers(),
     (stickers) => {
-      if (stickers) void engine.liveTabHost.preload();
+      if (stickers) {
+        void engine.liveTabHost.preload().then(() => {
+          if (!liveSupported) void engine.liveTabHost.refreshRemoteAvailability();
+        });
+      }
+    },
+  );
+
+  createEffect(
+    () => isRemoteLive(),
+    (active) => {
+      if (!active && remoteTypeOpen()) {
+        setRemoteTypeOpen(false);
+        setRemoteTypeDraft('');
+      }
     },
   );
 
@@ -230,6 +282,7 @@ export const SurfaceMenu: VoidComponent = () => {
     const unsubBridge = engine.liveTabHost.bridge.onStateChange((st) => setLiveBridge(st));
     return () => {
       clearTimeout(codeTimer);
+      clearBridgeProbeTimers();
       unsubShader();
       unsubLive();
       unsubBridge();
@@ -595,6 +648,35 @@ export const SurfaceMenu: VoidComponent = () => {
                   >
                     ↻
                   </button>
+                  <Show when={isRemoteLive()}>
+                    <button
+                      type="button"
+                      id="surface-live-remote-type"
+                      class={BTN_LIVE_MD}
+                      aria-pressed={ariaBool(remoteTypeOpen())}
+                      title="Type text or Enter into a focused input on the streamed site"
+                      onClick={() => {
+                        const next = !remoteTypeOpen();
+                        setRemoteTypeOpen(next);
+                        if (next) {
+                          queueMicrotask(() => remoteTypeEl?.focus());
+                        }
+                      }}
+                    >
+                      Type
+                    </button>
+                  </Show>
+                  <Show when={isRemoteLive() && isAndroidBridge()}>
+                    <button
+                      type="button"
+                      id="surface-live-android-signin"
+                      class={BTN_LIVE_MD}
+                      title="Open the bridge WebView full-screen to sign into sites (cookies persist)"
+                      onClick={() => launchAndroidBridge('signin')}
+                    >
+                      Sign in
+                    </button>
+                  </Show>
                 </Show>
               </Show>
               <button
@@ -1287,6 +1369,62 @@ export const SurfaceMenu: VoidComponent = () => {
         )}
       </Show>
 
+      <Show when={isRemoteLive() && remoteTypeOpen()}>
+        <div
+          id="surface-live-remote-type-bar"
+          class="flex items-center gap-[5px] min-w-0"
+        >
+          <input
+            ref={(el) => { remoteTypeEl = el; }}
+            id="surface-live-remote-type-input"
+            type="text"
+            autocomplete="off"
+            placeholder="Type into focused field…"
+            aria-label="Send text to streamed site"
+            value={remoteTypeDraft()}
+            class="flex-1 min-w-0 h-[32px] px-[9px] rounded-[8px] border border-line bg-well text-ink text-[0.8rem] outline-none focus:bg-surface focus:border-accent"
+            onInput={(e) => setRemoteTypeDraft(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                submitRemoteType(true);
+              } else if (e.key === 'Escape') {
+                setRemoteTypeOpen(false);
+              }
+            }}
+          />
+          <button
+            type="button"
+            id="surface-live-remote-type-send"
+            class={BTN_LIVE_MD}
+            title="Send text"
+            onClick={() => submitRemoteType(false)}
+          >
+            Send
+          </button>
+          <button
+            type="button"
+            id="surface-live-remote-type-enter"
+            class={BTN_LIVE_MD}
+            aria-label="Send Enter key"
+            title="Send text and press Enter"
+            onClick={() => submitRemoteType(true)}
+          >
+            ↵
+          </button>
+          <button
+            type="button"
+            id="surface-live-remote-type-backspace"
+            class={BTN_LIVE_MD}
+            aria-label="Send Backspace key"
+            title="Backspace"
+            onClick={() => engine.liveTabHost.sendRemoteKey('Backspace', 'Backspace', 8)}
+          >
+            ⌫
+          </button>
+        </div>
+      </Show>
+
       <div class="flex items-center gap-[6px] min-w-0 max-sm:flex-wrap">
         <div
           id="surface-input-wrap"
@@ -1556,6 +1694,19 @@ export const SurfaceMenu: VoidComponent = () => {
           </Show>
         </Show>
 
+        <Show when={showInsetToggle() && !liveAvailable() && androidMobile}>
+          <button
+            type="button"
+            id="surface-start-android-bridge"
+            title="Start the companion Ghost Cube Bridge Android service on 127.0.0.1:17420"
+            class="inline-flex items-center justify-center gap-[5px] flex-none h-[34px] px-[10px] border border-line rounded-[8px] bg-well text-ink text-[0.78rem] font-medium whitespace-nowrap cursor-pointer transition-[border-color,background-color] duration-150 hover:bg-surface hover:border-line-strong focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
+            onClick={() => launchAndroidBridge('start', activeWebsiteUrl()?.url)}
+          >
+            <ScreenShareIcon class="w-[14px] h-[14px] flex-none text-muted" />
+            <span>Start Bridge</span>
+          </button>
+        </Show>
+
         <Show when={showInsetToggle() && liveAvailable()}>
           <Show
             when={activeWebsiteUrl()}
@@ -1570,7 +1721,9 @@ export const SurfaceMenu: VoidComponent = () => {
                     ? 'Stop live tab capture'
                     : liveSupported
                       ? 'Stream a live browser tab onto stickers'
-                      : 'Stream a live website from the local headless browser server'
+                      : isAndroidBridge()
+                        ? 'Stream a live website from the local Android Bridge (127.0.0.1:17420)'
+                        : 'Stream a live website from the local headless browser server'
                 }
                 class={[
                   'inline-flex items-center justify-center gap-[5px] flex-none h-[34px] px-[10px] border rounded-[8px] bg-well text-ink text-[0.78rem] font-medium whitespace-nowrap cursor-pointer transition-[border-color,background-color,box-shadow] duration-150 hover:bg-surface hover:border-line-strong focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 disabled:opacity-60 disabled:cursor-wait',
@@ -1617,7 +1770,9 @@ export const SurfaceMenu: VoidComponent = () => {
                   isRemoteLive()
                     ? `Navigate remote tab to ${site().host}`
                     : !liveSupported
-                      ? `Stream ${site().host} via local remote browser server`
+                      ? (isAndroidBridge()
+                        ? `Stream ${site().host} via local Android Bridge`
+                        : `Stream ${site().host} via local remote browser server`)
                       : liveActive() && liveBridge().connected && liveBridge().boundTab
                         ? `Navigate live tab to ${site().host}`
                         : `Open ${site().host}, bind input, and pick tab to capture`

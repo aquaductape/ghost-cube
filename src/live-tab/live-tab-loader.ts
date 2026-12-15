@@ -7,12 +7,13 @@
 import type { HtmlStickerScene } from '../renderer';
 import type { CastConnectionState } from '../cast/webrtc-cast';
 import type { LiveTabBridge, LiveTabBridgeState, LiveTabInputEvent, LiveTabInputMode, OpenAndCaptureResult } from './live-tab-bridge';
+import type { RemoteBrowserBackend } from './remote-browser-client';
 import type { HtmlStickerFit } from '../textures/html-sticker-meta';
 import type { ShaderStickerAspect, ShaderStickerMapping } from '../textures/shader-sticker';
 import type { StickerCubeBridge } from '../textures/sticker-cube-api';
 import type { PreparedVideoBlitAtlas } from '../textures/sticker-overlay-blit';
 
-export type { CastConnectionState };
+export type { CastConnectionState, RemoteBrowserBackend };
 
 export interface LiveTabStickerSettings {
   readonly mapping: ShaderStickerMapping;
@@ -34,6 +35,7 @@ export interface LiveTabStatus {
   readonly active: boolean;
   readonly transport: LiveTabTransport | null;
   readonly remoteAvailable: boolean;
+  readonly remoteBackend: RemoteBrowserBackend | null;
   readonly remoteUrl: string | null;
   readonly remoteSquareViewport: boolean;
   readonly remoteSquareSize: number;
@@ -87,6 +89,8 @@ export interface LiveTabStickerHost {
   navigateRemote(action: 'back' | 'forward' | 'reload' | 'goto', url?: string): void;
   setRemoteSquareViewport(enabled: boolean, size?: number): void;
   sendRemoteText(text: string): void;
+  sendRemoteKey(key: string, code?: string, keyCode?: number): void;
+  refreshRemoteAvailability(): Promise<boolean>;
   attachStream(stream: MediaStream, knownBoundTabId?: number): Promise<boolean>;
   stop(): void;
   togglePause(): void;
@@ -128,6 +132,10 @@ export function stripCastHashFromUrl(href: string): string {
 export function isLiveTabCaptureSupported(): boolean {
   return typeof navigator !== 'undefined'
     && typeof navigator.mediaDevices?.getDisplayMedia === 'function';
+}
+
+export function isAndroidMobileBrowser(): boolean {
+  return typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || '');
 }
 
 const WEBSITE_URL_RE = /^(?:https?:\/\/\S+|www\.[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[^\s]*)?)$/i;
@@ -194,6 +202,7 @@ export function createLazyLiveTabStickerHost(
     active: false,
     transport: null,
     remoteAvailable: false,
+    remoteBackend: null,
     remoteUrl: null,
     remoteSquareViewport: pendingRemoteSquare?.enabled ?? true,
     remoteSquareSize: pendingRemoteSquare?.size ?? 900,
@@ -374,6 +383,10 @@ export function createLazyLiveTabStickerHost(
     sendRemoteText(text) {
       real?.sendRemoteText(text);
     },
+    sendRemoteKey(key, code, keyCode) {
+      real?.sendRemoteKey(key, code, keyCode);
+    },
+    refreshRemoteAvailability: () => ensureReal().then((h) => h.refreshRemoteAvailability()),
     attachStream: (stream, knownBoundTabId) => ensureReal().then((h) => h.attachStream(stream, knownBoundTabId)),
     stop() {
       real?.stop();

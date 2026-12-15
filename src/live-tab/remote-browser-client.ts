@@ -1,11 +1,30 @@
 // Lightweight WebSocket client for Ghost Cube's local headless Chromium
-// remote-browser server (`scripts/remote-browser-server.mjs`).
-// - Auto-discovers `/__remote-browser` on the same origin (Vite dev server / LAN / Tailscale)
-//   or connects to an explicit `?remote=ws://host:5174/__remote-browser` override.
+// remote-browser server (`scripts/remote-browser-server.mjs`) and the companion
+// Android background WebView bridge (`android-bridge/` on 127.0.0.1:17420).
+// - Auto-discovers the Android loopback bridge on Android browsers, same-origin
+//   `/__remote-browser` (Vite dev server / LAN / Tailscale), or an explicit
+//   `?remote=ws://host:5174/__remote-browser` override.
 // - Decodes binary JPEG screencast frames off the main thread via `createImageBitmap`
 //   with latest-frame drop-stale backpressure so mobile GPUs never queue lag.
 
 import type { LiveTabInputEvent } from './live-tab-bridge';
+
+export const ANDROID_BRIDGE_PORT = 17420;
+export const ANDROID_BRIDGE_ORIGIN = `http://127.0.0.1:${ANDROID_BRIDGE_PORT}`;
+export const ANDROID_BRIDGE_STATUS_URL = `${ANDROID_BRIDGE_ORIGIN}/__remote-browser/status`;
+export const ANDROID_BRIDGE_DEEP_LINK_START = 'ghostcube-bridge://start';
+export const ANDROID_BRIDGE_DEEP_LINK_SIGNIN = 'ghostcube-bridge://signin';
+
+export type RemoteBrowserBackend = 'android-webview' | 'remote-browser';
+
+export interface DiscoveredRemoteBrowser {
+  readonly wsUrl: string;
+  readonly backend: RemoteBrowserBackend;
+}
+
+export function isAndroidBrowser(): boolean {
+  return typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || '');
+}
 
 export type RemoteBrowserInputEvent =
   | LiveTabInputEvent
@@ -64,38 +83,80 @@ function parseExplicitRemoteWsUrl(): string | null {
   }
 }
 
-/**
- * Probe whether a local/remote headless browser server is reachable.
- * Returns the WebSocket URL to connect to, or `null` when unavailable.
- */
-export async function discoverRemoteBrowserWsUrl(): Promise<string | null> {
-  const explicit = parseExplicitRemoteWsUrl();
-  if (explicit) return explicit;
-  if (typeof location === 'undefined' || (location.protocol !== 'http:' && location.protocol !== 'https:')) {
-    return null;
-  }
+async function probeRemoteStatus(
+  statusUrl: string,
+  wsOrigin: string,
+  timeoutMs: number,
+): Promise<DiscoveredRemoteBrowser | null> {
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
-  const timer = controller ? window.setTimeout(() => controller.abort(), 1500) : 0;
+  const timer = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : 0;
   try {
-    const res = await fetch('/__remote-browser/status', {
+    const res = await fetch(statusUrl, {
       cache: 'no-store',
+      credentials: 'omit',
       ...(controller ? { signal: controller.signal } : {}),
     });
     if (!res.ok) return null;
     const ct = res.headers.get('content-type') || '';
     if (!ct.includes('application/json')) return null;
-    const data = await res.json() as { ok?: boolean; wsPath?: string };
+    const data = await res.json() as { ok?: boolean; wsPath?: string; backend?: string };
     if (!data?.ok) return null;
-    const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsPath = typeof data.wsPath === 'string' && data.wsPath.startsWith('/')
       ? data.wsPath
       : '/__remote-browser';
-    return `${wsProto}//${location.host}${wsPath}`;
+    const backend: RemoteBrowserBackend = data.backend === 'android-webview'
+      ? 'android-webview'
+      : 'remote-browser';
+    return {
+      wsUrl: `${wsOrigin}${wsPath}`,
+      backend,
+    };
   } catch {
     return null;
   } finally {
     if (timer) clearTimeout(timer);
   }
+}
+
+/**
+ * Probe whether the companion Android loopback bridge (`127.0.0.1:17420`) or a
+ * local/remote headless browser server is reachable.
+ */
+export async function discoverRemoteBrowser(): Promise<DiscoveredRemoteBrowser | null> {
+  const explicit = parseExplicitRemoteWsUrl();
+  if (explicit) {
+    return { wsUrl: explicit, backend: 'remote-browser' };
+  }
+  if (typeof location === 'undefined' || (location.protocol !== 'http:' && location.protocol !== 'https:')) {
+    return null;
+  }
+
+  // On Android browsers, prefer the on-device companion bridge on loopback so both
+  // GitHub Pages (HTTPS) and localhost dev sessions stream natively without a desktop host.
+  if (isAndroidBrowser()) {
+    const androidBridge = await probeRemoteStatus(
+      ANDROID_BRIDGE_STATUS_URL,
+      `ws://127.0.0.1:${ANDROID_BRIDGE_PORT}`,
+      500,
+    );
+    if (androidBridge) return androidBridge;
+  }
+
+  const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return probeRemoteStatus(
+    '/__remote-browser/status',
+    `${wsProto}//${location.host}`,
+    1500,
+  );
+}
+
+/**
+ * Probe whether a local/remote browser bridge is reachable.
+ * Returns the WebSocket URL to connect to, or `null` when unavailable.
+ */
+export async function discoverRemoteBrowserWsUrl(): Promise<string | null> {
+  const discovered = await discoverRemoteBrowser();
+  return discovered ? discovered.wsUrl : null;
 }
 
 export function createRemoteBrowserSession(

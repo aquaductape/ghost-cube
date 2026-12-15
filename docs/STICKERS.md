@@ -125,9 +125,13 @@ Streams a live interactive web page directly onto the cube (`src/live-tab/`, `sr
   - Start either from **Cast** inside Desktop Ghost Cube's Stickers menu, or 1-click **Cast this tab to phone** directly from the extension toolbar popup (uses MV3 `tabCapture` + persistent `offscreen.html` so casting keeps running after the popup closes).
   - Pairs desktop and phone over WebRTC via a single QR code (`#cast=...`) using ephemeral public relays with end-to-end AES-GCM encrypted signaling (plus an offline manual offer/answer fallback).
   - Streams desktop video P2P onto the mobile cube and forwards single-finger taps, drags, scrolling, back/reload, and **Square 1:1** back to desktop.
+- **Mobile Chrome — Companion Android Bridge (`android-bridge/`):**
+  - Sideloaded Android Foreground Service app (`./android-bridge/build-apk.sh`, `adb install -r`) that hosts a hardware-accelerated Chromium `WebView` inside a private `VirtualDisplay` + `Presentation` (`240 dpi` / `1.5×`) backed by an `ImageReader`, so GPU layers, scrolling, animations, WebGL, and video keep rendering while **Mobile Chrome** stays in the foreground (no root, no Accessibility service, no overlay permission).
+  - Serves `http://127.0.0.1:17420/__remote-browser/status` and `ws://127.0.0.1:17420/__remote-browser` with CORS + `Access-Control-Allow-Private-Network: true` so both `https://aquaductape.github.io/ghost-cube/` and `http://localhost:5173/` auto-discover and connect directly over loopback (re-probed automatically on `visibilitychange`/`focus`).
+  - Includes a persistent notification (`Sign in` / `Stop`), **Ghost Bridge** Quick Settings tile, `ghostcube-bridge://start|stop|signin` deep links (`Start Bridge` / `Sign in` buttons in Stickers), mobile **Type** bar (`Send` / `↵` / `⌫`), and full-screen interactive `WebView` reparenting with persistent cookies.
 - **Mobile Chrome — Local Remote Browser (optional):**
   - `scripts/remote-browser-server.mjs` runs a local headless Chromium CDP server over WebSocket (`src/live-tab/remote-browser-client.ts`) for standalone mobile browsing over LAN or `adb`.
-- **Display controls:** `Apply to` (`Per face` / `Whole cube`), `Fit` (`Sticker edge` / `Body`), `Aspect` (`Cover` / `Contain` / `Stretch`), `Edge` (`Auto` / `Folded` / `Color`), `Viewport` (`Auto` / `Square`), plus `Switch`, `Freeze`, `Stop`, and `←`/`↻` navigation.
+- **Display controls:** `Apply to` (`Per face` / `Whole cube`), `Fit` (`Sticker edge` / `Body`), `Aspect` (`Cover` / `Contain` / `Stretch`), `Edge` (`Auto` / `Folded` / `Color`), `Viewport` (`Auto` / `Square`), plus `Switch`, `Freeze`, `Stop`, `←`/`↻` navigation, and remote `Type`/`Sign in`.
 
 ---
 
@@ -191,5 +195,5 @@ Implemented in `src/textures/sticker-cube-api.ts` with a **near-zero-overhead** 
 - **HTML stickers:** `src/textures/html-in-canvas.ts`, `src/textures/html-sticker-meta.ts`, `src/textures/html-sticker-compat.ts`, `src/textures/html-sticker-properties.ts`
 - **GLSL shader stickers:** `src/textures/shader-sticker.ts`, `src/textures/shader-runner.ts`, `src/textures/shader-sticker-host.ts`
 - **Cube Sticker API:** `src/textures/sticker-cube-api.ts`
-- **Live Tab & Cast:** `src/live-tab/`, `src/cast/`, `extension/`, `scripts/remote-browser-server.mjs`
+- **Live Tab & Cast:** `src/live-tab/`, `src/cast/`, `extension/`, `scripts/remote-browser-server.mjs`, `android-bridge/`
 - **UI & Dev Labs:** `src/components/SurfaceMenu.tsx`, `src/components/SharedHtmlPrompt.tsx`, `src/components/ShaderFocusPill.tsx`, `src/components/editors/`, `src/dev/`

@@ -1,3 +1,8 @@
 node_modules/
 dist/
 local_stickers
+android-bridge/build/
+android-bridge/app/build/
+android-bridge/.gradle/
+android-bridge/.debug.keystore
+android-bridge/local.properties

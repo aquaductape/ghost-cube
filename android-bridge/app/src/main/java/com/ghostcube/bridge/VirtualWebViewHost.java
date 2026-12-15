@@ -1,0 +1,802 @@
+package com.ghostcube.bridge;
+
+import android.app.Activity;
+import android.app.Presentation;
+import android.content.Context;
+import android.content.MutableContextWrapper;
+import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
+import android.hardware.display.DisplayManager;
+import android.hardware.display.VirtualDisplay;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import android.view.Display;
+import android.view.Gravity;
+import android.view.Surface;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
+import android.webkit.CookieManager;
+import android.webkit.JsPromptResult;
+import android.webkit.JsResult;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+
+import org.json.JSONObject;
+
+/**
+ * Hosts a hardware-accelerated Chromium WebView inside a private VirtualDisplay
+ * + Presentation backed by a modular {@link FrameTransport}.
+ *
+ * Keeps GPU layers, CSS animations, WebGL maps, scrolling, and video rendering
+ * smoothly while Mobile Chrome remains in the foreground (zero root, zero
+ * Accessibility service, zero SYSTEM_ALERT_WINDOW overlay permission).
+ *
+ * Also supports seamlessly reparenting the exact same live WebView into
+ * {@link MainActivity} for interactive full-screen sign-in with persistent cookies.
+ */
+public final class VirtualWebViewHost {
+    private static final String TAG = "GhostCubeVirtualHost";
+
+    public interface StateCallback {
+        void onMetadataChanged(String url, String title, int width, int height, boolean squareViewport, int squareSize);
+        void onError(String message);
+    }
+
+    private final Context serviceContext;
+    private final FrameTransport frameTransport;
+    private final StateCallback stateCallback;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final InputInjector inputInjector = new InputInjector();
+
+    private DisplayManager displayManager;
+    private VirtualDisplay virtualDisplay;
+    private Context presentationContext;
+    private VirtualWebPresentation presentation;
+    private FrameLayout presentationRoot;
+    private MutableContextWrapper webViewContext;
+    private VirtualWebView webView;
+
+    private boolean initialized = false;
+    private boolean released = false;
+    private boolean streaming = false;
+    private boolean attachedToActivity = false;
+    private FrameLayout activityHostContainer = null;
+
+    private boolean squareViewport = true;
+    private int squareSize = BridgeState.DEFAULT_SQUARE_SIZE;
+    private int vpWidth = BridgeState.DEFAULT_SQUARE_SIZE;
+    private int vpHeight = BridgeState.DEFAULT_SQUARE_SIZE;
+    private String currentUrl = "";
+    private String currentTitle = "Android WebView";
+
+    // Gentle repaint nudge right after navigation/resize so static pages always emit a fresh frame.
+    private final Runnable repaintNudge = () -> {
+        if (!released && webView != null && !attachedToActivity) {
+            webView.postInvalidateOnAnimation();
+        }
+    };
+
+    public VirtualWebViewHost(
+            Context serviceContext,
+            FrameTransport frameTransport,
+            StateCallback stateCallback
+    ) {
+        this.serviceContext = serviceContext.getApplicationContext();
+        this.frameTransport = frameTransport;
+        this.stateCallback = stateCallback;
+    }
+
+    public FrameTransport getFrameTransport() {
+        return frameTransport;
+    }
+
+    public int getWidth() {
+        return vpWidth;
+    }
+
+    public int getHeight() {
+        return vpHeight;
+    }
+
+    public boolean isSquareViewport() {
+        return squareViewport;
+    }
+
+    public int getSquareSize() {
+        return squareSize;
+    }
+
+    public String getCurrentUrl() {
+        return currentUrl.isEmpty() ? BridgeState.DEFAULT_URL : currentUrl;
+    }
+
+    public String getCurrentTitle() {
+        return currentTitle;
+    }
+
+    public boolean isStreaming() {
+        return streaming;
+    }
+
+    public boolean isAttachedToActivity() {
+        return attachedToActivity;
+    }
+
+    /** Ensure VirtualDisplay, Presentation, and WebView are initialized on the main thread. */
+    public void ensureInitialized() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post(this::ensureInitialized);
+            return;
+        }
+        if (initialized || released) {
+            return;
+        }
+        try {
+            displayManager = (DisplayManager) serviceContext.getSystemService(Context.DISPLAY_SERVICE);
+            if (displayManager == null) {
+                emitError("DisplayManager unavailable.");
+                return;
+            }
+
+            vpWidth = squareViewport ? squareSize : BridgeState.WIDE_WIDTH;
+            vpHeight = squareViewport ? squareSize : BridgeState.WIDE_HEIGHT;
+
+            Surface surface = frameTransport.configureSurface(vpWidth, vpHeight);
+            if (surface == null) {
+                emitError("Failed to allocate VirtualDisplay capture surface.");
+                return;
+            }
+
+            int flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+                    | DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION;
+            virtualDisplay = displayManager.createVirtualDisplay(
+                    "GhostCubeLiveWebView",
+                    vpWidth,
+                    vpHeight,
+                    BridgeState.VIRTUAL_DENSITY_DPI,
+                    surface,
+                    flags
+            );
+            if (virtualDisplay == null || virtualDisplay.getDisplay() == null) {
+                emitError("Failed to create VirtualDisplay.");
+                return;
+            }
+
+            Display display = virtualDisplay.getDisplay();
+            Context displayContext = serviceContext.createDisplayContext(display);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                presentationContext = displayContext.createWindowContext(
+                        WindowManager.LayoutParams.TYPE_PRIVATE_PRESENTATION,
+                        null
+                );
+            } else {
+                presentationContext = displayContext;
+            }
+
+            webViewContext = new MutableContextWrapper(presentationContext);
+            webView = createConfiguredWebView(webViewContext);
+            webView.setVirtualPresentationMode(true);
+
+            presentationRoot = new FrameLayout(presentationContext);
+            presentationRoot.setBackgroundColor(Color.WHITE);
+            presentationRoot.addView(webView, new FrameLayout.LayoutParams(vpWidth, vpHeight));
+
+            presentation = new VirtualWebPresentation(presentationContext, display, presentationRoot, vpWidth, vpHeight);
+            presentation.show();
+
+            webView.onResume();
+            webView.resumeTimers();
+            webView.forceVirtualFocus();
+
+            initialized = true;
+            Log.i(TAG, "VirtualDisplay + Presentation initialized (" + vpWidth + "x" + vpHeight
+                    + " @ " + BridgeState.VIRTUAL_DENSITY_DPI + "dpi)");
+            notifyMetadata();
+        } catch (Throwable t) {
+            Log.e(TAG, "Failed to initialize VirtualWebViewHost", t);
+            emitError("VirtualDisplay init failed: " + t.getMessage());
+        }
+    }
+
+    private VirtualWebView createConfiguredWebView(Context ctx) {
+        VirtualWebView wv = new VirtualWebView(ctx);
+        wv.setBackgroundColor(Color.WHITE);
+        wv.setFocusable(true);
+        wv.setFocusableInTouchMode(true);
+        wv.setVerticalScrollBarEnabled(false);
+        wv.setHorizontalScrollBarEnabled(false);
+
+        WebSettings settings = wv.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setDatabaseEnabled(true);
+        settings.setMediaPlaybackRequiresUserGesture(false);
+        settings.setUseWideViewPort(true);
+        settings.setLoadWithOverviewMode(true);
+        settings.setBuiltInZoomControls(false);
+        settings.setDisplayZoomControls(false);
+        settings.setSupportZoom(false);
+        settings.setSupportMultipleWindows(false);
+        settings.setJavaScriptCanOpenWindowsAutomatically(false);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+
+        // Strip "; wv" marker from WebView UA so Google/OAuth sign-in flows don't block login.
+        String ua = settings.getUserAgentString();
+        if (ua != null && ua.contains("; wv)")) {
+            settings.setUserAgentString(ua.replace("; wv)", ")"));
+        }
+
+        CookieManager cookies = CookieManager.getInstance();
+        cookies.setAcceptCookie(true);
+        cookies.setAcceptThirdPartyCookies(wv, true);
+
+        wv.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                Uri uri = request != null ? request.getUrl() : null;
+                if (uri == null) return false;
+                String scheme = uri.getScheme();
+                if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
+                    return false; // Keep navigation inside this WebView.
+                }
+                // Block external intent:// / market:// jumps from stealing Mobile Chrome focus.
+                return true;
+            }
+
+            @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                if (isHttpUrl(url)) {
+                    currentUrl = url;
+                    String host = extractHost(url);
+                    if (currentTitle.isEmpty() || "Android WebView".equals(currentTitle)) {
+                        currentTitle = host;
+                    }
+                    notifyMetadata();
+                }
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (isHttpUrl(url)) {
+                    currentUrl = url;
+                }
+                String title = view.getTitle();
+                if (title != null && !title.trim().isEmpty()) {
+                    currentTitle = title.trim();
+                } else if (isHttpUrl(currentUrl)) {
+                    currentTitle = extractHost(currentUrl);
+                }
+                notifyMetadata();
+                scheduleRepaintNudges();
+                CookieManager.getInstance().flush();
+            }
+
+            @Override
+            public void doUpdateVisitedHistory(WebView view, String url, boolean isReload) {
+                if (isHttpUrl(url) && !url.equals(currentUrl)) {
+                    currentUrl = url;
+                    String title = view.getTitle();
+                    if (title != null && !title.trim().isEmpty()) {
+                        currentTitle = title.trim();
+                    }
+                    notifyMetadata();
+                }
+            }
+        });
+
+        wv.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onReceivedTitle(WebView view, String title) {
+                if (title != null && !title.trim().isEmpty()) {
+                    currentTitle = title.trim();
+                    notifyMetadata();
+                }
+            }
+
+            @Override
+            public boolean onJsAlert(WebView view, String url, String message, JsResult result) {
+                if (!attachedToActivity) {
+                    result.confirm();
+                    return true;
+                }
+                return super.onJsAlert(view, url, message, result);
+            }
+
+            @Override
+            public boolean onJsConfirm(WebView view, String url, String message, JsResult result) {
+                if (!attachedToActivity) {
+                    result.cancel();
+                    return true;
+                }
+                return super.onJsConfirm(view, url, message, result);
+            }
+
+            @Override
+            public boolean onJsPrompt(
+                    WebView view,
+                    String url,
+                    String message,
+                    String defaultValue,
+                    JsPromptResult result
+            ) {
+                if (!attachedToActivity) {
+                    result.cancel();
+                    return true;
+                }
+                return super.onJsPrompt(view, url, message, defaultValue, result);
+            }
+        });
+
+        return wv;
+    }
+
+    public void startSession(String rawUrl, Boolean square, Integer size) {
+        mainHandler.post(() -> {
+            if (released) return;
+            ensureInitialized();
+            if (!initialized || webView == null) return;
+
+            boolean vpChanged = updateViewportFields(square, size);
+            if (vpChanged) {
+                applyViewportResizeLocked();
+            }
+
+            streaming = true;
+            if (!attachedToActivity) {
+                frameTransport.setActive(true);
+            }
+            webView.onResume();
+            webView.resumeTimers();
+
+            String normalized = normalizeHttpUrl(rawUrl);
+            if (normalized != null) {
+                String loadedUrl = webView.getUrl();
+                boolean sameUrl = normalized.equals(currentUrl) && loadedUrl != null && !"about:blank".equals(loadedUrl);
+                if (!sameUrl) {
+                    currentUrl = normalized;
+                    currentTitle = extractHost(normalized);
+                    webView.loadUrl(normalized);
+                }
+            } else if (currentUrl.isEmpty()) {
+                currentUrl = BridgeState.DEFAULT_URL;
+                currentTitle = extractHost(currentUrl);
+                webView.loadUrl(currentUrl);
+            }
+
+            notifyMetadata();
+            scheduleRepaintNudges();
+        });
+    }
+
+    public void setStreaming(boolean active) {
+        mainHandler.post(() -> {
+            if (released) return;
+            streaming = active;
+            if (!initialized || webView == null) return;
+            frameTransport.setActive(active && !attachedToActivity);
+            if (active) {
+                webView.onResume();
+                webView.resumeTimers();
+                scheduleRepaintNudges();
+            }
+            notifyMetadata();
+        });
+    }
+
+    public void navigate(String action, String rawUrl) {
+        mainHandler.post(() -> {
+            if (released) return;
+            ensureInitialized();
+            if (!initialized || webView == null) return;
+            if ("goto".equals(action)) {
+                String normalized = normalizeHttpUrl(rawUrl);
+                if (normalized != null) {
+                    currentUrl = normalized;
+                    currentTitle = extractHost(normalized);
+                    webView.loadUrl(normalized);
+                    notifyMetadata();
+                }
+            } else if ("reload".equals(action)) {
+                webView.reload();
+            } else if ("back".equals(action)) {
+                if (webView.canGoBack()) {
+                    webView.goBack();
+                }
+            } else if ("forward".equals(action)) {
+                if (webView.canGoForward()) {
+                    webView.goForward();
+                }
+            }
+            scheduleRepaintNudges();
+        });
+    }
+
+    public void setViewport(Boolean square, Integer size) {
+        mainHandler.post(() -> {
+            if (released) return;
+            boolean changed = updateViewportFields(square, size);
+            if (initialized && changed) {
+                applyViewportResizeLocked();
+            }
+            notifyMetadata();
+            scheduleRepaintNudges();
+        });
+    }
+
+    public void dispatchInput(JSONObject msg) {
+        mainHandler.post(() -> {
+            if (released || !initialized || webView == null || attachedToActivity) return;
+            inputInjector.dispatch(webView, msg, vpWidth, vpHeight);
+        });
+    }
+
+    /**
+     * Temporarily reparents the live WebView into MainActivity for interactive sign-in
+     * (preserving cookies, login sessions, and page state).
+     */
+    public void attachToActivity(Activity activity, FrameLayout hostContainer) {
+        mainHandler.post(() -> {
+            if (released || activity == null || hostContainer == null) return;
+            ensureInitialized();
+            if (!initialized || webView == null) return;
+
+            if (currentUrl.isEmpty()) {
+                currentUrl = BridgeState.DEFAULT_URL;
+                currentTitle = extractHost(currentUrl);
+                webView.loadUrl(currentUrl);
+            }
+
+            if (attachedToActivity && activityHostContainer == hostContainer) {
+                return;
+            }
+            detachWebViewFromParent();
+            frameTransport.setActive(false);
+            inputInjector.reset();
+
+            webViewContext.setBaseContext(activity);
+            webView.setVirtualPresentationMode(false);
+            webView.setVerticalScrollBarEnabled(true);
+            webView.setHorizontalScrollBarEnabled(true);
+            hostContainer.addView(
+                    webView,
+                    new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+            );
+            attachedToActivity = true;
+            activityHostContainer = hostContainer;
+            webView.onResume();
+            webView.resumeTimers();
+            webView.requestFocus();
+
+            BridgeState.update(
+                    null, null, null, null, true,
+                    getCurrentUrl(), currentTitle, vpWidth, vpHeight,
+                    squareViewport, squareSize, null, null, false
+            );
+        });
+    }
+
+    /** Returns the live WebView from MainActivity back to the VirtualDisplay Presentation. */
+    public void detachFromActivity(FrameLayout hostContainer) {
+        mainHandler.post(() -> {
+            if (released || !initialized || webView == null) return;
+            if (!attachedToActivity) return;
+            if (hostContainer != null && activityHostContainer != hostContainer) return;
+
+            CookieManager.getInstance().flush();
+            detachWebViewFromParent();
+            attachedToActivity = false;
+            activityHostContainer = null;
+
+            webViewContext.setBaseContext(presentationContext);
+            webView.setVirtualPresentationMode(true);
+            webView.setVerticalScrollBarEnabled(false);
+            webView.setHorizontalScrollBarEnabled(false);
+            presentationRoot.addView(webView, new FrameLayout.LayoutParams(vpWidth, vpHeight));
+            webView.onResume();
+            webView.resumeTimers();
+            webView.forceVirtualFocus();
+
+            frameTransport.setActive(streaming);
+            scheduleRepaintNudges();
+
+            BridgeState.update(
+                    null, null, null, null, false,
+                    getCurrentUrl(), currentTitle, vpWidth, vpHeight,
+                    squareViewport, squareSize, null, null, false
+            );
+            notifyMetadata();
+        });
+    }
+
+    private void detachWebViewFromParent() {
+        if (webView == null) return;
+        if (webView.getParent() instanceof ViewGroup) {
+            ((ViewGroup) webView.getParent()).removeView(webView);
+        }
+    }
+
+    private boolean updateViewportFields(Boolean square, Integer size) {
+        boolean nextSquare = square != null ? square : squareViewport;
+        int nextSquareSize = squareSize;
+        if (size != null && size > 0) {
+            nextSquareSize = Math.max(BridgeState.VIEWPORT_MIN, Math.min(BridgeState.VIEWPORT_MAX, size));
+        }
+        int nextW = nextSquare ? nextSquareSize : BridgeState.WIDE_WIDTH;
+        int nextH = nextSquare ? nextSquareSize : BridgeState.WIDE_HEIGHT;
+        boolean changed = (nextSquare != squareViewport)
+                || (nextSquareSize != squareSize)
+                || (nextW != vpWidth)
+                || (nextH != vpHeight);
+        squareViewport = nextSquare;
+        squareSize = nextSquareSize;
+        vpWidth = nextW;
+        vpHeight = nextH;
+        return changed;
+    }
+
+    private void applyViewportResizeLocked() {
+        if (virtualDisplay == null || presentation == null || presentationRoot == null) {
+            return;
+        }
+        try {
+            Surface nextSurface = frameTransport.configureSurface(vpWidth, vpHeight);
+            if (nextSurface == null) {
+                return;
+            }
+            virtualDisplay.resize(vpWidth, vpHeight, BridgeState.VIRTUAL_DENSITY_DPI);
+            virtualDisplay.setSurface(nextSurface);
+            presentation.resizeWindow(vpWidth, vpHeight);
+            ViewGroup.LayoutParams rootLp = presentationRoot.getLayoutParams();
+            if (rootLp != null) {
+                rootLp.width = vpWidth;
+                rootLp.height = vpHeight;
+                presentationRoot.setLayoutParams(rootLp);
+            }
+            presentationRoot.requestLayout();
+            if (!attachedToActivity && webView != null) {
+                ViewGroup.LayoutParams lp = webView.getLayoutParams();
+                if (lp == null) {
+                    webView.setLayoutParams(new FrameLayout.LayoutParams(vpWidth, vpHeight));
+                } else {
+                    lp.width = vpWidth;
+                    lp.height = vpHeight;
+                    webView.setLayoutParams(lp);
+                }
+                webView.requestLayout();
+                webView.invalidate();
+            }
+            Log.i(TAG, "Resized VirtualDisplay to " + vpWidth + "x" + vpHeight);
+        } catch (Throwable t) {
+            Log.e(TAG, "Failed to resize VirtualDisplay", t);
+            emitError("Resize failed: " + t.getMessage());
+        }
+    }
+
+    private void scheduleRepaintNudges() {
+        mainHandler.removeCallbacks(repaintNudge);
+        mainHandler.postDelayed(repaintNudge, 80L);
+        mainHandler.postDelayed(repaintNudge, 320L);
+    }
+
+    private void notifyMetadata() {
+        BridgeState.update(
+                null, null, null, streaming, attachedToActivity,
+                getCurrentUrl(), currentTitle, vpWidth, vpHeight,
+                squareViewport, squareSize, null, null, false
+        );
+        if (stateCallback != null) {
+            stateCallback.onMetadataChanged(
+                    getCurrentUrl(),
+                    currentTitle,
+                    vpWidth,
+                    vpHeight,
+                    squareViewport,
+                    squareSize
+            );
+        }
+    }
+
+    private void emitError(String message) {
+        BridgeState.update(
+                null, null, null, null, null,
+                null, null, null, null, null, null, null,
+                message, false
+        );
+        if (stateCallback != null) {
+            stateCallback.onError(message);
+        }
+    }
+
+    public void release() {
+        mainHandler.post(() -> {
+            if (released) return;
+            released = true;
+            streaming = false;
+            mainHandler.removeCallbacks(repaintNudge);
+            inputInjector.reset();
+            frameTransport.setActive(false);
+
+            try {
+                CookieManager.getInstance().flush();
+            } catch (Throwable ignored) {
+            }
+
+            if (webView != null) {
+                try {
+                    detachWebViewFromParent();
+                    webView.stopLoading();
+                    webView.loadUrl("about:blank");
+                    webView.onPause();
+                    webView.destroy();
+                } catch (Throwable ignored) {
+                }
+                webView = null;
+            }
+            attachedToActivity = false;
+            activityHostContainer = null;
+
+            if (presentation != null) {
+                try {
+                    presentation.dismiss();
+                } catch (Throwable ignored) {
+                }
+                presentation = null;
+            }
+            presentationRoot = null;
+
+            if (virtualDisplay != null) {
+                try {
+                    virtualDisplay.release();
+                } catch (Throwable ignored) {
+                }
+                virtualDisplay = null;
+            }
+
+            frameTransport.release();
+            initialized = false;
+        });
+    }
+
+    public static String normalizeHttpUrl(String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return null;
+        String candidate = (trimmed.startsWith("http://") || trimmed.startsWith("https://"))
+                ? trimmed
+                : ("https://" + trimmed);
+        try {
+            Uri uri = Uri.parse(candidate);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if ((!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))
+                    || host == null || host.isEmpty()) {
+                return null;
+            }
+            return uri.toString();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static boolean isHttpUrl(String url) {
+        return url != null && (url.startsWith("http://") || url.startsWith("https://"));
+    }
+
+    private static String extractHost(String url) {
+        try {
+            String host = Uri.parse(url).getHost();
+            return (host != null && !host.isEmpty()) ? host : "Android WebView";
+        } catch (Throwable ignored) {
+            return "Android WebView";
+        }
+    }
+
+    /**
+     * WebView subclass that keeps Chromium window focus & visibility active while
+     * hosted inside a background VirtualDisplay Presentation (when Mobile Chrome
+     * holds display-0 focus), and restores normal focus behavior when reparented
+     * into MainActivity for interactive sign-in.
+     */
+    private static final class VirtualWebView extends WebView {
+        private boolean virtualMode = true;
+
+        VirtualWebView(Context context) {
+            super(context);
+        }
+
+        void setVirtualPresentationMode(boolean enabled) {
+            this.virtualMode = enabled;
+        }
+
+        void forceVirtualFocus() {
+            if (!virtualMode) return;
+            super.onWindowVisibilityChanged(VISIBLE);
+            super.onWindowFocusChanged(true);
+            requestFocus();
+        }
+
+        @Override
+        public boolean hasWindowFocus() {
+            return virtualMode || super.hasWindowFocus();
+        }
+
+        @Override
+        public void onWindowFocusChanged(boolean hasWindowFocus) {
+            super.onWindowFocusChanged(virtualMode || hasWindowFocus);
+        }
+
+        @Override
+        protected void onWindowVisibilityChanged(int visibility) {
+            super.onWindowVisibilityChanged(virtualMode ? VISIBLE : visibility);
+        }
+    }
+
+    private static final class VirtualWebPresentation extends Presentation {
+        private final FrameLayout root;
+        private int width;
+        private int height;
+
+        VirtualWebPresentation(Context outerContext, Display display, FrameLayout root, int width, int height) {
+            super(outerContext, display, R.style.Theme_GhostCubeBridge_VirtualPresentation);
+            this.root = root;
+            this.width = width;
+            this.height = height;
+        }
+
+        @Override
+        protected void onCreate(android.os.Bundle savedInstanceState) {
+            super.onCreate(savedInstanceState);
+            Window window = getWindow();
+            if (window != null) {
+                window.requestFeature(Window.FEATURE_NO_TITLE);
+                window.setType(WindowManager.LayoutParams.TYPE_PRIVATE_PRESENTATION);
+                window.setBackgroundDrawable(new ColorDrawable(Color.WHITE));
+                window.addFlags(
+                        WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+                                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                );
+                window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            }
+            setContentView(root, new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+            ));
+            resizeWindow(width, height);
+        }
+
+        void resizeWindow(int nextW, int nextH) {
+            this.width = nextW;
+            this.height = nextH;
+            Window window = getWindow();
+            if (window != null) {
+                window.setLayout(nextW, nextH);
+                WindowManager.LayoutParams lp = window.getAttributes();
+                lp.width = nextW;
+                lp.height = nextH;
+                lp.x = 0;
+                lp.y = 0;
+                lp.gravity = Gravity.TOP | Gravity.LEFT;
+                window.setAttributes(lp);
+            }
+            ViewGroup.LayoutParams rlp = root.getLayoutParams();
+            if (rlp != null) {
+                rlp.width = nextW;
+                rlp.height = nextH;
+                root.setLayoutParams(rlp);
+            }
+            root.requestLayout();
+        }
+    }
+}

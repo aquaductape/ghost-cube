@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Ghost Cube Bridge</string>
+    <string name="tile_label">Ghost Bridge</string>
+    <string name="notif_channel_name">Live Tab Bridge</string>
+    <string name="notif_channel_desc">Keeps the local 127.0.0.1 WebView streaming server running for Mobile Chrome.</string>
+</resources>
