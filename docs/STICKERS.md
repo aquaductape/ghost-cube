@@ -132,6 +132,8 @@ Streams a live interactive web page directly onto the cube (`src/live-tab/`, `sr
 - **Mobile Chrome — Local Remote Browser (optional):**
   - `scripts/remote-browser-server.mjs` runs a local headless Chromium CDP server over WebSocket (`src/live-tab/remote-browser-client.ts`) for standalone mobile browsing over LAN or `adb`.
 - **Display controls:** `Apply to` (`Per face` / `Whole cube`), `Fit` (`Sticker edge` / `Body`), `Aspect` (`Cover` / `Contain` / `Stretch`), `Edge` (`Auto` / `Folded` / `Color`), `Viewport` (`Auto` / `Square`), plus `Switch`, `Freeze`, `Stop`, `←`/`↻` navigation, and remote `Type`/`Sign in`.
+  - **Visibility toggle:** The **Live tab** / **Start Bridge** buttons in Stickers are hidden by default (`false`) and can be enabled under **Help → Settings → Show "Live tab" / "Start Bridge"** (joining a `#cast=` QR link or pasting a website URL still works).
+  - **Mobile compact mode:** On mobile viewports (`< 640px`), an active Live Tab menu collapses to **3 compact rows** (status + `More`/`Less` expand toggle, playback/nav actions, and URL/Type bar) so the cube stays unobstructed; tapping **More** expands `Color`, `Align faces`, `Edge`, `Apply`, `Fit`, `Aspect`, and `Viewport`.
 
 ---
 

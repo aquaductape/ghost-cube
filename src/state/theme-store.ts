@@ -2,14 +2,15 @@
 // saved swatches, pinned main-menu slots, menu navigation, popovers,
 // localStorage / ?color= URL sync, favicon updates, and DevTools console API.
 
-import { createSignal, createStore, onSettled } from 'solid-js';
+import { createEffect, createSignal, createStore, onSettled } from 'solid-js';
 import { isHtmlInCanvasSupported } from '../textures/html-in-canvas-loader';
 import { parseCastUrlHash, stripCastHashFromUrl } from '../live-tab/live-tab-loader';
 import { isHexColor, stripHexAlpha } from '../textures/color';
 import { installLazyColorConsole } from '../console/console-loader';
 import type { MainSlots, MenuView } from '../console/color-console';
 import { isHtmlMarkup, loadCssToSvg, onCssToSvgLoaded } from '../textures/css-svg-loader';
-import { setFavicon } from '../textures/favicon';
+import { resetFavicon, setFavicon } from '../textures/favicon';
+import { customFavicon } from './app-settings';
 import { inspectHtmlStickerScripts, stripHtmlStickerMeta } from '../textures/html-sticker-meta';
 import type { HtmlStickerScriptSummary } from '../textures/html-sticker-meta';
 import { isShaderMarkup } from '../textures/shader-sticker';
@@ -434,10 +435,30 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
 
   const refreshFavicon = (immediate = true): void => {
     clearTimeout(faviconTimer);
+    if (!customFavicon()) {
+      resetFavicon();
+      return;
+    }
     const sizes = cube.renderer.customImageSizes;
     if (immediate) setFavicon(cube.puzzle, themeNow, customNow, sizes);
-    else faviconTimer = window.setTimeout(() => setFavicon(cube.puzzle, themeNow, customNow, sizes), 120);
+    else {
+      faviconTimer = window.setTimeout(() => {
+        if (!customFavicon()) resetFavicon();
+        else setFavicon(cube.puzzle, themeNow, customNow, sizes);
+      }, 120);
+    }
   };
+
+  createEffect(
+    () => customFavicon(),
+    (enabled) => {
+      if (enabled) refreshFavicon(true);
+      else {
+        clearTimeout(faviconTimer);
+        resetFavicon();
+      }
+    },
+  );
 
   const closePopover = (): void => {
     activePopoverNow = null;

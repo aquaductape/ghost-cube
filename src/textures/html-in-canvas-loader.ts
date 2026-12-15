@@ -59,17 +59,23 @@ export function createLazyHtmlInCanvas(
   loadCubeBridge?: () => Promise<StickerCubeBridge>,
   getLiveTabOverlaySource?: () => LiveTabOverlaySource | null,
   onBootReady?: () => void,
+  initialMode: HtmlInCanvasMode = 'always',
+  initialRoundedBevels = false,
 ): HtmlInCanvasController {
   const supported = isHtmlInCanvasSupported();
   let real: HtmlInCanvasController | null = null;
   let loadPromise: Promise<HtmlInCanvasController | null> | null = null;
 
-  let mode: HtmlInCanvasMode = 'always';
+  let mode: HtmlInCanvasMode = initialMode;
   let metallic = false;
   let shaderEnabled = true;
-  let roundedBevels = false;
+  let roundedBevels = initialRoundedBevels;
   let wantHtmlPreload = false;
   let pendingPaint = false;
+
+  if (roundedBevels) {
+    onRoundedBevelsChange?.(true);
+  }
 
   const trustedScriptHtml = new Set<string>();
   const snapshotListeners = new Set<() => void>();
@@ -132,9 +138,10 @@ export function createLazyHtmlInCanvas(
     return loadPromise;
   };
 
-  // On Chrome with `#canvas-draw-element`, start loading immediately so metallic/plastic
-  // shading mounts seamlessly on boot. On other browsers this stays completely unloaded.
-  if (supported) {
+  // On Chrome with `#canvas-draw-element` (when enabled in settings), start loading
+  // immediately so metallic/plastic shading mounts seamlessly on boot. On other browsers
+  // or when disabled, this stays completely unloaded until turned back on.
+  if (supported && mode !== 'off') {
     void ensureReal();
   }
 
@@ -143,6 +150,7 @@ export function createLazyHtmlInCanvas(
     setMode(next: HtmlInCanvasMode): HtmlInCanvasStatus {
       mode = next;
       if (real) return real.setMode(next);
+      if (supported && next !== 'off') void ensureReal();
       return fallbackStatus();
     },
     setShader(enabled: boolean): HtmlInCanvasStatus {

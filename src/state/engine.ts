@@ -17,6 +17,12 @@ import { createLazyLiveTabStickerHost } from '../live-tab/live-tab-loader';
 import type { LiveTabStickerHost } from '../live-tab/live-tab-loader';
 import type { StickerCubeBridge } from '../textures/sticker-cube-api';
 import { Story } from '../sequences/story';
+import {
+  htmlInCanvasEnabled,
+  roundedBevels as roundedBevelsPref,
+  setHtmlInCanvasPref,
+  setRoundedBevelsPref,
+} from './app-settings';
 
 const SIZE_BOOT_CAP_MS = 1500;
 const HIC_BOOT_CAP_MS = 1200;
@@ -97,15 +103,18 @@ export function getOrCreateEngine(): GhostEngine {
   };
   let shaderHostRef: ShaderStickerHost | null = null;
   let liveTabHostRef: LiveTabStickerHost | null = null;
+  const initialHicMode: HtmlInCanvasMode = htmlInCanvasEnabled() ? 'always' : 'off';
+  const initialRoundedBevels = roundedBevelsPref();
   let hicCapTimer: number | undefined;
-  const holdHicBoot = isHtmlInCanvasSupported();
+  const holdHicBoot = isHtmlInCanvasSupported() && initialHicMode !== 'off';
   const releaseHicBoot = (): void => {
-    if (!holdHicBoot) return;
     if (hicCapTimer !== undefined) {
       clearTimeout(hicCapTimer);
       hicCapTimer = undefined;
     }
-    cube.setBootHold(false, 'hic');
+    if (holdHicBoot) cube.setBootHold(false, 'hic');
+    shaderHostRef?.syncScene();
+    liveTabHostRef?.syncScene();
   };
   if (holdHicBoot) {
     cube.setBootHold(true, 'hic');
@@ -129,6 +138,8 @@ export function getOrCreateEngine(): GhostEngine {
     loadCubeBridge,
     () => liveTabHostRef?.getOverlaySource() ?? null,
     releaseHicBoot,
+    initialHicMode,
+    initialRoundedBevels,
   );
   const shaderHost = createLazyShaderStickerHost(
     svg,
@@ -192,6 +203,7 @@ export function getOrCreateEngine(): GhostEngine {
     configurable: true,
   });
   consoleCube.setHtmlInCanvas = (mode: HtmlInCanvasMode) => {
+    setHtmlInCanvasPref(mode !== 'off');
     const res = htmlInCanvas.setMode(mode);
     shaderHost.syncScene();
     liveTabHost.syncScene();
@@ -199,7 +211,10 @@ export function getOrCreateEngine(): GhostEngine {
   };
   consoleCube.setShader = (enabled: boolean) => htmlInCanvas.setShader(enabled);
   consoleCube.setMetallicShader = (enabled: boolean) => htmlInCanvas.setShader(enabled);
-  consoleCube.setRoundedBevels = (enabled: boolean) => htmlInCanvas.setRoundedBevels(enabled);
+  consoleCube.setRoundedBevels = (enabled: boolean) => {
+    setRoundedBevelsPref(enabled);
+    return htmlInCanvas.setRoundedBevels(enabled);
+  };
 
   // Plain value assignment keeps Chrome DevTools `throwOnSideEffect` autocomplete
   // working immediately for `cube.`, `cube.front.`, and `cube.colors.` even before

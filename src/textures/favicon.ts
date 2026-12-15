@@ -166,6 +166,22 @@ export function faviconSvg(
     + `<g ${svgFillAttrs(shapes)}>${polygons.join('')}</g></svg>`;
 }
 
+const DEFAULT_FAVICON_HREF = (
+  typeof document !== 'undefined'
+    ? document.querySelector<HTMLLinkElement>('link[rel="icon"]')?.getAttribute('href')
+    : null
+) || 'assets/favicon.svg';
+
+function ensureFaviconLink(): HTMLLinkElement {
+  let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+  if (!link) {
+    link = document.createElement('link');
+    link.rel = 'icon';
+    document.head.append(link);
+  }
+  return link;
+}
+
 // Point the page's icon at the drawing for this finish.
 export function setFavicon(
   puzzle: Puzzle,
@@ -173,12 +189,14 @@ export function setFavicon(
   custom?: CustomTheme,
   imageSizes?: Readonly<Record<string, ImageSize>>,
 ): void {
-  let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
-  if (!link) {
-    link = document.createElement('link');
-    link.rel = 'icon';
-    document.head.append(link);
-  }
+  const link = ensureFaviconLink();
   link.type = 'image/svg+xml';
   link.href = `data:image/svg+xml,${encodeURIComponent(faviconSvg(puzzle, theme, custom, imageSizes))}`;
+}
+
+// Restore the page's original static icon (`assets/favicon.svg`).
+export function resetFavicon(): void {
+  const link = ensureFaviconLink();
+  link.type = 'image/svg+xml';
+  link.href = DEFAULT_FAVICON_HREF;
 }

@@ -36,16 +36,18 @@ import { isAndroidMobileBrowser, isLiveTabCaptureSupported, parseLiveWebsiteUrl 
 import { STICKER_TEX_SIZE } from '../renderer';
 import type { CustomTheme } from '../renderer';
 import { AppContext } from '../state/app-context';
+import { showLiveTabButtons } from '../state/app-settings';
+import { isMobileViewport } from '../state/picker-prefs';
 import { getStickerInset, loadStickerInset } from '../textures/sticker-inset-loader';
 import type { StickerInsetModule } from '../textures/sticker-inset-loader';
 import { ColorDot } from '../ui/ColorDot';
-import { CheckIcon, ChevronLeftIcon, CloseIcon, ExternalLinkIcon, ScreenShareIcon, ShareIcon } from '../ui/icons';
+import { CheckIcon, ChevronDownIcon, ChevronLeftIcon, CloseIcon, ExternalLinkIcon, ScreenShareIcon, ShareIcon } from '../ui/icons';
 import { BTN_BASE, BTN_COLOR_PICK, BTN_ICON, BTN_PILL, BTN_PRESSED, ariaBool } from '../ui/styles';
 
 import { LazyInsetGradientForm } from './editors/lazy-editors';
 
 const BTN_LIVE_SM = `${BTN_BASE} ${BTN_PRESSED} inline-flex items-center justify-center h-[30px] max-sm:h-[34px] px-[8px] max-sm:px-[11px] text-[0.76rem] max-sm:text-[0.84rem] font-[550] whitespace-nowrap flex-none`;
-const BTN_LIVE_MD = `${BTN_BASE} ${BTN_PRESSED} inline-flex items-center justify-center h-[34px] px-[9px] max-sm:px-[11px] text-[0.78rem] max-sm:text-[0.84rem] font-[550] whitespace-nowrap flex-none`;
+const BTN_LIVE_MD = `${BTN_BASE} ${BTN_PRESSED} inline-flex items-center justify-center h-[34px] px-[9px] max-sm:px-[8px] text-[0.78rem] max-sm:text-[0.78rem] font-[550] whitespace-nowrap flex-none`;
 const BTN_LIVE_COLOR_SM =
   'color-pick inline-flex items-center gap-[6px] h-[30px] max-sm:h-[34px] pl-[6px] pr-[8px] max-sm:pl-[7px] max-sm:pr-[10px] border border-line rounded-[8px] bg-surface text-ink text-[0.76rem] max-sm:text-[0.84rem] font-[550] whitespace-nowrap flex-none cursor-pointer transition-[border-color,box-shadow,opacity] duration-150 hover:enabled:border-line-strong aria-[expanded=true]:border-ink aria-[expanded=true]:shadow-[0_0_0_1px_var(--ink)] disabled:opacity-[0.38] disabled:pointer-events-none disabled:cursor-default focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
 
@@ -64,6 +66,7 @@ export const SurfaceMenu: VoidComponent = () => {
   const [pendingWebsiteUrl, setPendingWebsiteUrl] = createSignal<{ url: string; host: string } | null>(null);
   const [remoteTypeOpen, setRemoteTypeOpen] = createSignal(false);
   const [remoteTypeDraft, setRemoteTypeDraft] = createSignal('');
+  const [mobileLiveExpanded, setMobileLiveExpanded] = createSignal(false);
   let remoteTypeEl: HTMLInputElement | undefined;
   const bridgeProbeTimers: number[] = [];
   const liveAvailable = createMemo(() => liveSupported || liveStatus().remoteAvailable || liveStatus().active);
@@ -78,6 +81,7 @@ export const SurfaceMenu: VoidComponent = () => {
       : null
   ));
   const liveActive = createMemo(() => isStickers() && !theme.custom.metallic && liveStatus().active);
+  const mobileLiveCompact = createMemo(() => isMobileViewport() && liveActive() && !mobileLiveExpanded());
   const isRemoteLive = createMemo(() => liveActive() && liveStatus().transport === 'remote');
   const isCastLive = createMemo(() => liveActive() && liveStatus().transport === 'cast');
   const isRemoteOrCastLive = createMemo(() => isRemoteLive() || isCastLive());
@@ -248,14 +252,26 @@ export const SurfaceMenu: VoidComponent = () => {
   );
 
   // Warm the lazy live-tab runtime (extension bridge + Android loopback / LAN remote-browser discovery)
-  // once the user opens the Stickers view instead of on initial app startup.
+  // once the user enables Live tab buttons or enters an active/URL live-tab flow.
   createEffect(
-    () => isStickers(),
-    (stickers) => {
-      if (stickers) {
+    () => ({
+      stickers: isStickers(),
+      wantLive: showLiveTabButtons() || liveActive() || Boolean(activeWebsiteUrl()),
+    }),
+    ({ stickers, wantLive }) => {
+      if (stickers && wantLive) {
         void engine.liveTabHost.preload().then(() => {
           if (!liveSupported) void engine.liveTabHost.refreshRemoteAvailability();
         });
+      }
+    },
+  );
+
+  createEffect(
+    () => liveActive(),
+    (active) => {
+      if (!active && mobileLiveExpanded()) {
+        setMobileLiveExpanded(false);
       }
     },
   );
@@ -545,24 +561,11 @@ export const SurfaceMenu: VoidComponent = () => {
           <ChevronLeftIcon />
         </button>
 
-        <span
-          id="surface-title"
-          class={[
-            'text-[0.86rem] font-semibold text-ink pl-[2px] whitespace-nowrap',
-            liveActive() ? 'max-sm:mr-auto' : 'mr-auto',
-          ]}
-        >
-          {title()}
-        </span>
-
-        <Show when={liveActive()}>
-          <span class="hidden sm:block w-[1px] h-[18px] bg-line/80 flex-none" aria-hidden="true" />
-          <div
-            id="surface-live-tab-status"
-            class="flex items-center gap-[5px] flex-1 min-w-0 max-sm:order-last max-sm:basis-full max-sm:flex-wrap"
-          >
+        <Show
+          when={!mobileLiveCompact()}
+          fallback={
             <span
-              class="inline-flex items-center gap-[5px] text-[0.76rem] font-medium text-ink mr-auto min-w-0"
+              class="inline-flex items-center gap-[5px] text-[0.8rem] font-medium text-ink flex-1 min-w-0"
               title={isRemoteOrCastLive() ? (liveStatus().label || liveStatus().remoteUrl || (isCastLive() ? 'Desktop cast' : 'Remote tab')) : (liveBridge().boundTab?.title || liveStatus().label || 'Live tab')}
             >
               <span
@@ -574,13 +577,58 @@ export const SurfaceMenu: VoidComponent = () => {
               <span class="truncate">
                 {isRemoteOrCastLive() ? (liveStatus().label || (isCastLive() ? 'Desktop cast' : 'Remote tab')) : (liveBridge().boundTab?.title || liveStatus().label || 'Live tab')}
               </span>
-              <Show when={liveStatus().width > 0 && liveStatus().height > 0}>
-                <span class="text-muted font-mono text-[0.7rem] flex-none">
-                  {liveStatus().width}×{liveStatus().height}
-                </span>
-              </Show>
             </span>
-            <div class="inline-flex items-center gap-[5px] flex-none max-sm:ml-auto">
+          }
+        >
+          <span
+            id="surface-title"
+            class={[
+              'text-[0.86rem] font-semibold text-ink pl-[2px] whitespace-nowrap',
+              liveActive() ? 'max-sm:mr-auto' : 'mr-auto',
+            ]}
+          >
+            {title()}
+          </span>
+        </Show>
+
+        <Show when={liveActive()}>
+          <span class="hidden sm:block w-[1px] h-[18px] bg-line/80 flex-none" aria-hidden="true" />
+          <div
+            id="surface-live-tab-status"
+            class={[
+              'flex items-center gap-[5px] flex-1 min-w-0 max-sm:order-last max-sm:basis-full',
+              mobileLiveCompact()
+                ? 'max-sm:flex-nowrap max-sm:gap-[4px] max-sm:overflow-x-auto max-sm:[scrollbar-width:none] max-sm:[&::-webkit-scrollbar]:hidden'
+                : 'max-sm:flex-wrap',
+            ]}
+          >
+            <Show when={!mobileLiveCompact()}>
+              <span
+                class="inline-flex items-center gap-[5px] text-[0.76rem] font-medium text-ink mr-auto min-w-0"
+                title={isRemoteOrCastLive() ? (liveStatus().label || liveStatus().remoteUrl || (isCastLive() ? 'Desktop cast' : 'Remote tab')) : (liveBridge().boundTab?.title || liveStatus().label || 'Live tab')}
+              >
+                <span
+                  class={[
+                    'w-[6px] h-[6px] rounded-full flex-none',
+                    liveStatus().state === 'paused' ? 'bg-amber-400' : 'bg-emerald-400',
+                  ]}
+                />
+                <span class="truncate">
+                  {isRemoteOrCastLive() ? (liveStatus().label || (isCastLive() ? 'Desktop cast' : 'Remote tab')) : (liveBridge().boundTab?.title || liveStatus().label || 'Live tab')}
+                </span>
+                <Show when={liveStatus().width > 0 && liveStatus().height > 0}>
+                  <span class="text-muted font-mono text-[0.7rem] flex-none">
+                    {liveStatus().width}×{liveStatus().height}
+                  </span>
+                </Show>
+              </span>
+            </Show>
+            <div
+              class={[
+                'inline-flex items-center gap-[5px] flex-none',
+                mobileLiveCompact() ? 'max-sm:w-full max-sm:gap-[4px]' : 'max-sm:ml-auto',
+              ]}
+            >
               <Show
                 when={isRemoteOrCastLive()}
                 fallback={
@@ -706,88 +754,107 @@ export const SurfaceMenu: VoidComponent = () => {
           <span class="hidden sm:block w-[1px] h-[18px] bg-line/80 flex-none" aria-hidden="true" />
         </Show>
 
-        <button
-          ref={(el) => { colorBtnEl = el; }}
-          type="button"
-          id="surface-color-btn"
-          data-popover-trigger="true"
-          aria-haspopup="dialog"
-          aria-expanded={ariaBool(isColorOpen())}
-          title={`Choose ${title().toLowerCase()} color`}
-          class={BTN_COLOR_PICK}
-          onClick={() => {
-            if (!colorBtnEl) return;
-            if (isColorOpen()) {
-              theme.closePopover();
-              return;
-            }
-            const target = theme.surfaceTarget();
-            const hex = surfaceHex();
-            theme.openPopover({
-              kind: 'color',
-              target,
-              anchor: colorBtnEl,
-              label: title(),
-              hex: stripHexAlpha(hex),
-              alpha: target === 'stickers' ? !theme.custom.metallic : true,
-              alphaValue: hexAlpha(hex),
-            });
-          }}
-        >
-          <ColorDot
-            id="surface-dot"
-            color={surfaceHex()}
-            cssPattern={activeCss()}
-            inset={insetOn()}
-            backingColor={theme.custom.plastic}
-            isPlastic={!isStickers()}
-            idPrefix="dot-sf"
-            imageSizes={engine.cube.renderer.customImageSizes}
-            revision={theme.patternRevision()}
-          />
-          <span>Color</span>
-        </button>
-
-        <Show when={showInsetToggle() && !activeShaderSettings() && !liveActive()}>
+        <Show when={!mobileLiveCompact()}>
           <button
+            ref={(el) => { colorBtnEl = el; }}
             type="button"
-            id="surface-inset"
-            class={BTN_PILL}
-            aria-pressed={ariaBool(insetOn())}
-            title="Inset CSS/SVG pattern per sticker"
-            onClick={handleInsetToggle}
-          >
-            Inset
-          </button>
-        </Show>
-
-        <Show when={!hideAlign()}>
-          <button
-            ref={(el) => { alignBtnEl = el; }}
-            type="button"
-            id="surface-align"
+            id="surface-color-btn"
             data-popover-trigger="true"
             aria-haspopup="dialog"
-            aria-expanded={ariaBool(isAlignOpen())}
-            title="Align or rotate pattern on individual cube faces"
-            class={[
-              BTN_PILL,
-              'aria-[expanded=true]:border-ink aria-[expanded=true]:shadow-[0_0_0_1px_var(--ink)]',
-            ]}
+            aria-expanded={ariaBool(isColorOpen())}
+            title={`Choose ${title().toLowerCase()} color`}
+            class={BTN_COLOR_PICK}
             onClick={() => {
-              if (!alignBtnEl) return;
-              if (isAlignOpen()) {
+              if (!colorBtnEl) return;
+              if (isColorOpen()) {
                 theme.closePopover();
                 return;
               }
+              const target = theme.surfaceTarget();
+              const hex = surfaceHex();
               theme.openPopover({
-                kind: 'face-align',
-                target: theme.surfaceTarget(),
-                anchor: alignBtnEl,
+                kind: 'color',
+                target,
+                anchor: colorBtnEl,
+                label: title(),
+                hex: stripHexAlpha(hex),
+                alpha: target === 'stickers' ? !theme.custom.metallic : true,
+                alphaValue: hexAlpha(hex),
               });
             }}
           >
-            Align faces
+            <ColorDot
+              id="surface-dot"
+              color={surfaceHex()}
+              cssPattern={activeCss()}
+              inset={insetOn()}
+              backingColor={theme.custom.plastic}
+              isPlastic={!isStickers()}
+              idPrefix="dot-sf"
+              imageSizes={engine.cube.renderer.customImageSizes}
+              revision={theme.patternRevision()}
+            />
+            <span>Color</span>
+          </button>
+
+          <Show when={showInsetToggle() && !activeShaderSettings() && !liveActive()}>
+            <button
+              type="button"
+              id="surface-inset"
+              class={BTN_PILL}
+              aria-pressed={ariaBool(insetOn())}
+              title="Inset CSS/SVG pattern per sticker"
+              onClick={handleInsetToggle}
+            >
+              Inset
+            </button>
+          </Show>
+
+          <Show when={!hideAlign()}>
+            <button
+              ref={(el) => { alignBtnEl = el; }}
+              type="button"
+              id="surface-align"
+              data-popover-trigger="true"
+              aria-haspopup="dialog"
+              aria-expanded={ariaBool(isAlignOpen())}
+              title="Align or rotate pattern on individual cube faces"
+              class={[
+                BTN_PILL,
+                'aria-[expanded=true]:border-ink aria-[expanded=true]:shadow-[0_0_0_1px_var(--ink)]',
+              ]}
+              onClick={() => {
+                if (!alignBtnEl) return;
+                if (isAlignOpen()) {
+                  theme.closePopover();
+                  return;
+                }
+                theme.openPopover({
+                  kind: 'face-align',
+                  target: theme.surfaceTarget(),
+                  anchor: alignBtnEl,
+                });
+              }}
+            >
+              Align faces
+            </button>
+          </Show>
+        </Show>
+
+        <Show when={isMobileViewport() && liveActive()}>
+          <button
+            type="button"
+            id="surface-live-mobile-expand"
+            aria-expanded={ariaBool(mobileLiveExpanded())}
+            aria-label={mobileLiveExpanded() ? 'Collapse live tab options' : 'Expand live tab options'}
+            title={mobileLiveExpanded() ? 'Show fewer live tab options' : 'Show all live tab options'}
+            class={[BTN_LIVE_MD, 'gap-[4px]']}
+            onClick={() => setMobileLiveExpanded((v) => !v)}
+          >
+            <span>{mobileLiveExpanded() ? 'Less' : 'More'}</span>
+            <ChevronDownIcon
+              class={`w-[11px] h-[11px] transition-transform duration-150 ${mobileLiveExpanded() ? 'rotate-180' : ''}`}
+            />
           </button>
         </Show>
 
@@ -811,7 +878,7 @@ export const SurfaceMenu: VoidComponent = () => {
         </Show>
       </div>
 
-      <Show when={!theme.custom.metallic}>
+      <Show when={!theme.custom.metallic && !mobileLiveCompact()}>
         <div
           id={liveActive() ? 'surface-live-tab-settings' : undefined}
           class={[
@@ -1425,7 +1492,8 @@ export const SurfaceMenu: VoidComponent = () => {
         </div>
       </Show>
 
-      <div class="flex items-center gap-[6px] min-w-0 max-sm:flex-wrap">
+      <Show when={!(mobileLiveCompact() && isRemoteLive() && remoteTypeOpen())}>
+      <div class={['flex items-center gap-[6px] min-w-0', mobileLiveCompact() ? 'flex-nowrap' : 'max-sm:flex-wrap']}>
         <div
           id="surface-input-wrap"
           data-invalid={invalidInput() ? 'true' : undefined}
@@ -1599,7 +1667,7 @@ export const SurfaceMenu: VoidComponent = () => {
           </Show>
         </div>
 
-        <Show when={liveActive()}>
+        <Show when={liveActive() && !mobileLiveCompact()}>
           <Show
             when={isRemoteOrCastLive()}
             fallback={
@@ -1694,7 +1762,7 @@ export const SurfaceMenu: VoidComponent = () => {
           </Show>
         </Show>
 
-        <Show when={showInsetToggle() && !liveAvailable() && androidMobile}>
+        <Show when={showInsetToggle() && showLiveTabButtons() && !liveAvailable() && androidMobile}>
           <button
             type="button"
             id="surface-start-android-bridge"
@@ -1707,7 +1775,7 @@ export const SurfaceMenu: VoidComponent = () => {
           </button>
         </Show>
 
-        <Show when={showInsetToggle() && liveAvailable()}>
+        <Show when={showInsetToggle() && liveAvailable() && (Boolean(activeWebsiteUrl()) || showLiveTabButtons())}>
           <Show
             when={activeWebsiteUrl()}
             fallback={
@@ -1792,6 +1860,7 @@ export const SurfaceMenu: VoidComponent = () => {
           </Show>
         </Show>
       </div>
+      </Show>
     </div>
   );
 };
