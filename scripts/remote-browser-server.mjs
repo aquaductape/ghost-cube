@@ -352,6 +352,91 @@ function handleClientSocket(ws, sharedBrowser) {
     pendingAckTimer = setTimeout(poll, 25);
   };
 
+  let focusSeq = 0;
+  let lastFocus = { editable: false, inputType: '', inputMode: '', enterKeyHint: '', multiline: false };
+  let focusProbeTimer = null;
+  let focusFollowUpTimer = null;
+  let focusProbeToken = 0;
+
+  const cancelFocusProbes = () => {
+    focusProbeToken++;
+    if (focusProbeTimer) { clearTimeout(focusProbeTimer); focusProbeTimer = null; }
+    if (focusFollowUpTimer) { clearTimeout(focusFollowUpTimer); focusFollowUpTimer = null; }
+  };
+
+  const emitEditableFocus = (info, forceBump = false) => {
+    const editable = Boolean(info?.editable);
+    const next = {
+      editable,
+      inputType: editable ? String(info?.inputType || 'text') : '',
+      inputMode: editable ? String(info?.inputMode || '') : '',
+      enterKeyHint: editable ? String(info?.enterKeyHint || '') : '',
+      multiline: editable && Boolean(info?.multiline),
+    };
+    const changed = next.editable !== lastFocus.editable
+      || next.inputType !== lastFocus.inputType
+      || next.inputMode !== lastFocus.inputMode
+      || next.enterKeyHint !== lastFocus.enterKeyHint
+      || next.multiline !== lastFocus.multiline;
+    if (!changed && !(editable && forceBump)) return;
+    lastFocus = next;
+    focusSeq++;
+    sendJson({ type: 'input-focus', ...next, seq: focusSeq });
+  };
+
+  const INSPECT_EDITABLE_EXPR = `(() => {
+    try {
+      let el = document.activeElement;
+      while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+      if (!el) return { editable: false };
+      const tag = (el.tagName || '').toLowerCase();
+      const ce = Boolean(el.isContentEditable);
+      const skip = { button:1, submit:1, reset:1, checkbox:1, radio:1, range:1, color:1, file:1, image:1, hidden:1 };
+      const type = tag === 'input' ? String(el.type || 'text').toLowerCase() : '';
+      const editable = ce || tag === 'textarea' || (tag === 'input' && !skip[type] && !el.disabled && !el.readOnly);
+      if (!editable) return { editable: false };
+      return {
+        editable: true,
+        inputType: type || (tag === 'textarea' ? 'textarea' : 'text'),
+        inputMode: el.getAttribute('inputmode') || '',
+        enterKeyHint: el.getAttribute('enterkeyhint') || '',
+        multiline: tag === 'textarea' || ce,
+      };
+    } catch { return { editable: false }; }
+  })()`;
+
+  const probeEditableFocus = async (token, fromTap, allowFollowUp) => {
+    if (!cdp || !sessionId || disposed || token !== focusProbeToken) return;
+    try {
+      const res = await cdp.send('Runtime.evaluate', {
+        expression: INSPECT_EDITABLE_EXPR,
+        returnByValue: true,
+      }, sessionId);
+      if (disposed || token !== focusProbeToken) return;
+      const val = res?.result?.value;
+      if (val && val.editable) {
+        emitEditableFocus(val, fromTap);
+      } else {
+        emitEditableFocus({ editable: false }, false);
+        if (allowFollowUp) {
+          focusFollowUpTimer = setTimeout(() => {
+            focusFollowUpTimer = null;
+            void probeEditableFocus(token, true, false);
+          }, 130);
+        }
+      }
+    } catch { /* ignore during navigation */ }
+  };
+
+  const scheduleFocusProbe = (fromTap, delayMs) => {
+    cancelFocusProbes();
+    const token = focusProbeToken;
+    focusProbeTimer = setTimeout(() => {
+      focusProbeTimer = null;
+      void probeEditableFocus(token, fromTap, fromTap);
+    }, delayMs);
+  };
+
   const refreshMetadata = async () => {
     if (!cdp || !sessionId || disposed) return;
     try {
@@ -444,6 +529,8 @@ function handleClientSocket(ws, sharedBrowser) {
           }
           scheduleAck(params.sessionId);
         } else if (ev.method === 'Page.frameNavigated' && !ev.params?.frame?.parentId) {
+          cancelFocusProbes();
+          emitEditableFocus({ editable: false }, false);
           const nextUrl = ev.params?.frame?.url;
           if (typeof nextUrl === 'string' && /^https?:\/\//i.test(nextUrl)) {
             currentUrl = nextUrl;
@@ -572,6 +659,7 @@ function handleClientSocket(ws, sharedBrowser) {
           clickCount: Math.max(1, Number(msg.clickCount) || 1),
           modifiers,
         }, sessionId);
+        scheduleFocusProbe(true, 45);
       } else if (msg.kind === 'wheel') {
         const { dx, dy } = latchWheelAxes(Number(msg.deltaX) || 0, Number(msg.deltaY) || 0);
         if (dx === 0 && dy === 0) return;
@@ -584,6 +672,15 @@ function handleClientSocket(ws, sharedBrowser) {
           modifiers,
         }, sessionId);
       }
+      return;
+    }
+
+    if (msg.kind === 'blur') {
+      cancelFocusProbes();
+      await cdp.send('Runtime.evaluate', {
+        expression: '(() => { try { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement; if (e && typeof e.blur === "function") e.blur(); } catch {} })()',
+      }, sessionId).catch(() => {});
+      emitEditableFocus({ editable: false }, false);
       return;
     }
 
@@ -615,6 +712,9 @@ function handleClientSocket(ws, sharedBrowser) {
           modifiers,
           autoRepeat: Boolean(msg.repeat),
         }, sessionId);
+        if (key === 'Enter' || key === 'Escape') {
+          scheduleFocusProbe(false, 80);
+        }
       } else {
         await cdp.send('Input.dispatchKeyEvent', {
           type: 'keyUp',
@@ -687,6 +787,7 @@ function handleClientSocket(ws, sharedBrowser) {
     if (disposed) return;
     disposed = true;
     streaming = false;
+    cancelFocusProbes();
     if (pendingAckTimer) {
       clearTimeout(pendingAckTimer);
       pendingAckTimer = null;

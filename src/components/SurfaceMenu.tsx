@@ -36,7 +36,12 @@ import { isAndroidMobileBrowser, isLiveTabCaptureSupported, parseLiveWebsiteUrl 
 import { STICKER_TEX_SIZE } from '../renderer';
 import type { CustomTheme } from '../renderer';
 import { AppContext } from '../state/app-context';
-import { showLiveTabButtons } from '../state/app-settings';
+import {
+  setStickerInteractMode,
+  showLiveTabButtons,
+  stickerInteractMode,
+} from '../state/app-settings';
+import type { StickerInteractMode } from '../state/app-settings';
 import { isMobileViewport } from '../state/picker-prefs';
 import { getStickerInset, loadStickerInset } from '../textures/sticker-inset-loader';
 import type { StickerInsetModule } from '../textures/sticker-inset-loader';
@@ -51,6 +56,28 @@ const BTN_LIVE_MD = `${BTN_BASE} ${BTN_PRESSED} inline-flex items-center justify
 const BTN_LIVE_COLOR_SM =
   'color-pick inline-flex items-center gap-[6px] h-[30px] max-sm:h-[34px] pl-[6px] pr-[8px] max-sm:pl-[7px] max-sm:pr-[10px] border border-line rounded-[8px] bg-surface text-ink text-[0.76rem] max-sm:text-[0.84rem] font-[550] whitespace-nowrap flex-none cursor-pointer transition-[border-color,box-shadow,opacity] duration-150 hover:enabled:border-line-strong aria-[expanded=true]:border-ink aria-[expanded=true]:shadow-[0_0_0_1px_var(--ink)] disabled:opacity-[0.38] disabled:pointer-events-none disabled:cursor-default focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2';
 
+const STICKER_INTERACT_OPTIONS: readonly {
+  readonly mode: StickerInteractMode;
+  readonly label: string;
+  readonly title: string;
+}[] = [
+  {
+    mode: 'sticker',
+    label: 'Sticker',
+    title: 'Touching or clicking stickers interacts with the sticker (seams & background move the cube)',
+  },
+  {
+    mode: 'cube',
+    label: 'Cube',
+    title: 'Ignore sticker interaction so dragging on stickers twists and orbits the cube',
+  },
+  {
+    mode: 'both',
+    label: 'Both',
+    title: 'Send interactions to both the sticker and the cube at the same time',
+  },
+];
+
 export const SurfaceMenu: VoidComponent = () => {
   const { engine, cube, theme } = useContext(AppContext);
   let colorBtnEl: HTMLButtonElement | undefined;
@@ -64,10 +91,7 @@ export const SurfaceMenu: VoidComponent = () => {
   const [liveStatus, setLiveStatus] = createSignal(engine.liveTabHost.getStatus());
   const [liveBridge, setLiveBridge] = createSignal(engine.liveTabHost.bridge.getState());
   const [pendingWebsiteUrl, setPendingWebsiteUrl] = createSignal<{ url: string; host: string } | null>(null);
-  const [remoteTypeOpen, setRemoteTypeOpen] = createSignal(false);
-  const [remoteTypeDraft, setRemoteTypeDraft] = createSignal('');
   const [mobileLiveExpanded, setMobileLiveExpanded] = createSignal(false);
-  let remoteTypeEl: HTMLInputElement | undefined;
   const bridgeProbeTimers: number[] = [];
   const liveAvailable = createMemo(() => liveSupported || liveStatus().remoteAvailable || liveStatus().active);
   const isAndroidBridge = createMemo(() => liveStatus().remoteBackend === 'android-webview');
@@ -151,18 +175,6 @@ export const SurfaceMenu: VoidComponent = () => {
           void engine.liveTabHost.refreshRemoteAvailability();
         }, delay));
       }
-    }
-  };
-
-  const submitRemoteType = (sendEnter: boolean): void => {
-    const text = remoteTypeDraft();
-    if (text) {
-      engine.liveTabHost.sendRemoteText(text);
-      setRemoteTypeDraft('');
-      if (remoteTypeEl) remoteTypeEl.value = '';
-    }
-    if (sendEnter) {
-      engine.liveTabHost.sendRemoteKey('Enter', 'Enter', 13);
     }
   };
 
@@ -272,16 +284,6 @@ export const SurfaceMenu: VoidComponent = () => {
     (active) => {
       if (!active && mobileLiveExpanded()) {
         setMobileLiveExpanded(false);
-      }
-    },
-  );
-
-  createEffect(
-    () => isRemoteLive(),
-    (active) => {
-      if (!active && remoteTypeOpen()) {
-        setRemoteTypeOpen(false);
-        setRemoteTypeDraft('');
       }
     },
   );
@@ -545,7 +547,7 @@ export const SurfaceMenu: VoidComponent = () => {
       class={[
         'menu-view menu-surface flex flex-col flex-nowrap items-stretch gap-[8px] max-sm:w-auto min-w-0 max-w-full',
         liveActive()
-          ? 'w-[min(860px,calc(100vw-54px))]'
+          ? 'w-[min(980px,calc(100vw-54px))]'
           : 'w-[min(450px,calc(100vw-54px))]',
       ]}
     >
@@ -696,24 +698,6 @@ export const SurfaceMenu: VoidComponent = () => {
                   >
                     ↻
                   </button>
-                  <Show when={isRemoteLive()}>
-                    <button
-                      type="button"
-                      id="surface-live-remote-type"
-                      class={BTN_LIVE_MD}
-                      aria-pressed={ariaBool(remoteTypeOpen())}
-                      title="Type text or Enter into a focused input on the streamed site"
-                      onClick={() => {
-                        const next = !remoteTypeOpen();
-                        setRemoteTypeOpen(next);
-                        if (next) {
-                          queueMicrotask(() => remoteTypeEl?.focus());
-                        }
-                      }}
-                    >
-                      Type
-                    </button>
-                  </Show>
                   <Show when={isRemoteLive() && isAndroidBridge()}>
                     <button
                       type="button"
@@ -1208,6 +1192,24 @@ export const SurfaceMenu: VoidComponent = () => {
                 {hs().scheme === 'dark' ? 'Dark' : hs().scheme === 'auto' ? 'Auto' : 'Light'}
               </button>
             </div>
+
+            <div id="surface-html-interact" class="flex items-center gap-[5px] min-w-0 flex-wrap">
+              <span class="text-[0.76rem] font-medium text-muted mr-auto pl-[2px] whitespace-nowrap">Interact</span>
+              <For each={STICKER_INTERACT_OPTIONS}>
+                {(opt) => (
+                  <button
+                    type="button"
+                    id={`surface-interact-${opt.mode}`}
+                    class={BTN_PILL}
+                    aria-pressed={ariaBool(stickerInteractMode() === opt.mode)}
+                    title={opt.title}
+                    onClick={() => setStickerInteractMode(opt.mode)}
+                  >
+                    {opt.label}
+                  </button>
+                )}
+              </For>
+            </div>
           </div>
         )}
       </Show>
@@ -1400,6 +1402,24 @@ export const SurfaceMenu: VoidComponent = () => {
               </div>
             </Show>
 
+            <div id="surface-shader-interact" class="flex items-center gap-[5px] min-w-0 flex-wrap">
+              <span class="text-[0.76rem] font-medium text-muted mr-auto pl-[2px] whitespace-nowrap">Interact</span>
+              <For each={STICKER_INTERACT_OPTIONS}>
+                {(opt) => (
+                  <button
+                    type="button"
+                    id={`surface-interact-${opt.mode}`}
+                    class={BTN_PILL}
+                    aria-pressed={ariaBool(stickerInteractMode() === opt.mode)}
+                    title={opt.title}
+                    onClick={() => setStickerInteractMode(opt.mode)}
+                  >
+                    {opt.label}
+                  </button>
+                )}
+              </For>
+            </div>
+
             <Show when={shaderError()}>
               {(err) => (
                 <div
@@ -1436,63 +1456,6 @@ export const SurfaceMenu: VoidComponent = () => {
         )}
       </Show>
 
-      <Show when={isRemoteLive() && remoteTypeOpen()}>
-        <div
-          id="surface-live-remote-type-bar"
-          class="flex items-center gap-[5px] min-w-0"
-        >
-          <input
-            ref={(el) => { remoteTypeEl = el; }}
-            id="surface-live-remote-type-input"
-            type="text"
-            autocomplete="off"
-            placeholder="Type into focused field…"
-            aria-label="Send text to streamed site"
-            value={remoteTypeDraft()}
-            class="flex-1 min-w-0 h-[32px] px-[9px] rounded-[8px] border border-line bg-well text-ink text-[0.8rem] outline-none focus:bg-surface focus:border-accent"
-            onInput={(e) => setRemoteTypeDraft(e.currentTarget.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                submitRemoteType(true);
-              } else if (e.key === 'Escape') {
-                setRemoteTypeOpen(false);
-              }
-            }}
-          />
-          <button
-            type="button"
-            id="surface-live-remote-type-send"
-            class={BTN_LIVE_MD}
-            title="Send text"
-            onClick={() => submitRemoteType(false)}
-          >
-            Send
-          </button>
-          <button
-            type="button"
-            id="surface-live-remote-type-enter"
-            class={BTN_LIVE_MD}
-            aria-label="Send Enter key"
-            title="Send text and press Enter"
-            onClick={() => submitRemoteType(true)}
-          >
-            ↵
-          </button>
-          <button
-            type="button"
-            id="surface-live-remote-type-backspace"
-            class={BTN_LIVE_MD}
-            aria-label="Send Backspace key"
-            title="Backspace"
-            onClick={() => engine.liveTabHost.sendRemoteKey('Backspace', 'Backspace', 8)}
-          >
-            ⌫
-          </button>
-        </div>
-      </Show>
-
-      <Show when={!(mobileLiveCompact() && isRemoteLive() && remoteTypeOpen())}>
       <div class={['flex items-center gap-[6px] min-w-0', mobileLiveCompact() ? 'flex-nowrap' : 'max-sm:flex-wrap']}>
         <div
           id="surface-input-wrap"
@@ -1668,6 +1631,27 @@ export const SurfaceMenu: VoidComponent = () => {
         </div>
 
         <Show when={liveActive() && !mobileLiveCompact()}>
+          <span class="hidden sm:block w-[1px] h-[18px] bg-line/80 flex-none" aria-hidden="true" />
+          <div
+            id="surface-live-interact-controls"
+            class="flex items-center gap-[4px] flex-none max-sm:order-last max-sm:basis-full max-sm:gap-[5px]"
+          >
+            <span class="text-[0.74rem] font-medium text-muted pr-[2px] whitespace-nowrap max-sm:mr-auto">Interact</span>
+            <For each={STICKER_INTERACT_OPTIONS}>
+              {(opt) => (
+                <button
+                  type="button"
+                  id={`surface-interact-${opt.mode}`}
+                  class={BTN_LIVE_MD}
+                  aria-pressed={ariaBool(stickerInteractMode() === opt.mode)}
+                  title={opt.title}
+                  onClick={() => setStickerInteractMode(opt.mode)}
+                >
+                  {opt.label}
+                </button>
+              )}
+            </For>
+          </div>
           <Show
             when={isRemoteOrCastLive()}
             fallback={
@@ -1860,7 +1844,6 @@ export const SurfaceMenu: VoidComponent = () => {
           </Show>
         </Show>
       </div>
-      </Show>
     </div>
   );
 };

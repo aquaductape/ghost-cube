@@ -163,6 +163,31 @@ public final class BridgeService extends Service implements LocalBridgeServer.Se
                 }
                 updateNotification();
             }
+
+            @Override
+            public void onInputFocusChanged(
+                    boolean editable,
+                    String inputType,
+                    String inputMode,
+                    String enterKeyHint,
+                    boolean multiline,
+                    int seq
+            ) {
+                LocalBridgeServer srv = server;
+                if (srv == null) return;
+                try {
+                    JSONObject obj = new JSONObject();
+                    obj.put("type", "input-focus");
+                    obj.put("editable", editable);
+                    obj.put("inputType", inputType != null ? inputType : "");
+                    obj.put("inputMode", inputMode != null ? inputMode : "");
+                    obj.put("enterKeyHint", enterKeyHint != null ? enterKeyHint : "");
+                    obj.put("multiline", multiline);
+                    obj.put("seq", seq);
+                    srv.broadcastJson(obj);
+                } catch (Throwable ignored) {
+                }
+            }
         });
         webViewHost.ensureInitialized();
     }

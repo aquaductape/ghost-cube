@@ -29,6 +29,7 @@ import {
   isAndroidBrowser,
 } from './remote-browser-client';
 import type { RemoteBrowserBackend, RemoteBrowserInputEvent, RemoteBrowserSession } from './remote-browser-client';
+import { createMobileImeProxy } from './mobile-ime-proxy';
 import {
   DEFAULT_LIVE_TAB_SETTINGS,
   isLiveTabCaptureSupported,
@@ -44,6 +45,11 @@ import type {
   LiveTabTransport,
 } from './live-tab-loader';
 import type { HtmlStickerFit } from '../textures/html-sticker-meta';
+import {
+  getStickerInteractMode,
+  onStickerInteractModeChange,
+  setRemoteKeyboardOpen,
+} from '../state/app-settings';
 
 export {
   DEFAULT_LIVE_TAB_SETTINGS,
@@ -221,7 +227,6 @@ export function attachLiveTabStickerHost(
   let activeDragPointerId: number | null = null;
   let activeDragButton = 0;
   let activeDragKey: string | null = null;
-  const activeTouchIds = new Set<number>();
   let touchGesture: {
     pointerId: number;
     startX: number;
@@ -349,15 +354,27 @@ export function attachLiveTabStickerHost(
       return;
     }
     if (transport === 'cast') {
-      if (event.kind === 'text') return;
+      if (event.kind === 'text' || event.kind === 'blur') return;
       if (state === 'live' && castReceiver && castCanInput) {
         castReceiver.sendInput(event as LiveTabInputEvent);
       }
       return;
     }
-    if (event.kind === 'text') return;
+    if (event.kind === 'text' || event.kind === 'blur') return;
     bridge.sendInput(event as LiveTabInputEvent);
   };
+
+  let lastTouchTapAt = 0;
+  const isMobileKeyboardContext = (): boolean => (
+    (performance.now() - lastTouchTapAt) < 4000
+    || window.innerWidth <= 640
+    || (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches)
+  );
+
+  const mobileImeProxy = createMobileImeProxy({
+    sendInput: (ev) => sendForwardInput(ev),
+    onOpenChange: (open) => setRemoteKeyboardOpen(open),
+  });
 
   const sendWheelNow = (w: {
     u: number;
@@ -527,13 +544,13 @@ export function attachLiveTabStickerHost(
   };
 
   const clearFocus = (): void => {
+    mobileImeProxy.close({ blurRemote: false });
     const hadAny = keyboardFocused || hoveredSticker || activeDragPointerId !== null || activeDragKey !== null || touchGesture !== null;
     keyboardFocused = false;
     hoveredSticker = false;
     activeDragPointerId = null;
     activeDragKey = null;
     touchGesture = null;
-    activeTouchIds.clear();
     if (!hadAny) {
       syncFocusState();
       return;
@@ -1373,6 +1390,14 @@ export function attachLiveTabStickerHost(
         }
         notifyStatus();
       },
+      onInputFocus: (focus) => {
+        if (disposed || remoteSession !== sessionRef) return;
+        if (focus.editable && state === 'live' && getStickerInteractMode() !== 'cube' && isMobileKeyboardContext()) {
+          mobileImeProxy.open(focus);
+        } else if (!focus.editable) {
+          mobileImeProxy.close({ blurRemote: false });
+        }
+      },
       onClose: (reason) => {
         if (disposed || remoteSession !== sessionRef) return;
         const closeErr = reason || null;
@@ -2147,11 +2172,13 @@ export function attachLiveTabStickerHost(
     return mapped ? { u: mapped.u, v: mapped.v } : null;
   };
 
-  const onWindowPointerDown = (event: PointerEvent): void => {
-    if (!isInteractiveReady()) return;
+  const onWindowTouchStart = (event: TouchEvent): void => {
+    const mode = getStickerInteractMode();
+    if (mode === 'cube' || !isInteractiveReady()) return;
 
     const targetEl = event.target instanceof Element ? event.target : null;
     if (isUiTarget(targetEl)) {
+      mobileImeProxy.close({ blurRemote: false });
       if (keyboardFocused) {
         keyboardFocused = false;
         syncFocusState();
@@ -2159,49 +2186,197 @@ export function attachLiveTabStickerHost(
       return;
     }
 
-    if (event.pointerType === 'touch') {
-      activeTouchIds.add(event.pointerId);
-      if (activeTouchIds.size > 1) {
-        // Multi-touch (pinch-zoom / two-finger cube orbit) always belongs to the cube.
-        touchGesture = null;
-        activeDragPointerId = null;
-        activeDragKey = null;
-        clearPendingWheel();
-        return;
+    if (event.touches.length > 1) {
+      // Multi-touch (pinch-zoom / two-finger cube orbit) always belongs to the cube.
+      touchGesture = null;
+      activeDragPointerId = null;
+      activeDragKey = null;
+      clearPendingWheel();
+      return;
+    }
+
+    const touch = event.changedTouches[0] ?? event.touches[0];
+    if (!touch) return;
+
+    const scene = lastScene ?? getScene();
+    if (!scene.liveTab) return;
+    const rect = getStageElement().getBoundingClientRect();
+    const hit = hitTestStickerScene(scene, rect, touch.clientX, touch.clientY);
+    if (!hit) {
+      mobileImeProxy.close({ blurRemote: true });
+      if (keyboardFocused || hoveredSticker) {
+        keyboardFocused = false;
+        hoveredSticker = false;
+        syncFocusState();
       }
-      const scene = lastScene ?? getScene();
-      if (!scene.liveTab) return;
-      const rect = getStageElement().getBoundingClientRect();
-      const hit = hitTestStickerScene(scene, rect, event.clientX, event.clientY);
-      if (!hit) {
-        if (keyboardFocused || hoveredSticker) {
-          keyboardFocused = false;
-          hoveredSticker = false;
-          syncFocusState();
-        }
-        return;
-      }
-      const mapped = mapClientToTabUv(hit, scene, rect, event.clientX, event.clientY);
-      if (!mapped) return;
+      return;
+    }
+    const mapped = mapClientToTabUv(hit, scene, rect, touch.clientX, touch.clientY);
+    if (!mapped) return;
+
+    if (mode === 'sticker') {
       event.preventDefault();
       event.stopImmediatePropagation();
+    }
+    flushPendingWheel();
+    resetWheelAxisLatch();
+    keyboardFocused = true;
+    hoveredSticker = true;
+    activeDragKey = `${hit.pieceIndex}:${hit.faceIndex}`;
+    touchGesture = {
+      pointerId: touch.identifier,
+      startX: touch.clientX,
+      startY: touch.clientY,
+      lastX: touch.clientX,
+      lastY: touch.clientY,
+      startU: mapped.u,
+      startV: mapped.v,
+      scrolled: false,
+      dragKey: activeDragKey,
+    };
+    syncFocusState();
+  };
+
+  const onWindowTouchMove = (event: TouchEvent): void => {
+    if (!touchGesture) return;
+    const mode = getStickerInteractMode();
+    if (mode === 'cube' || !isInteractiveReady()) {
+      touchGesture = null;
+      activeDragKey = null;
+      clearPendingWheel();
+      return;
+    }
+    if (event.touches.length > 1) {
+      touchGesture = null;
+      activeDragKey = null;
+      clearPendingWheel();
+      return;
+    }
+    let touch: Touch | null = null;
+    for (let i = 0; i < event.changedTouches.length; i++) {
+      if (event.changedTouches[i].identifier === touchGesture.pointerId) {
+        touch = event.changedTouches[i];
+        break;
+      }
+    }
+    if (!touch) return;
+    const scene = lastScene ?? getScene();
+    if (!scene.liveTab) return;
+    const rect = getStageElement().getBoundingClientRect();
+
+    if (mode === 'sticker') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+    const travel = Math.hypot(touch.clientX - touchGesture.startX, touch.clientY - touchGesture.startY);
+    if (!touchGesture.scrolled && travel > TOUCH_TAP_SLOP_PX) {
+      touchGesture.scrolled = true;
+    }
+    if (touchGesture.scrolled) {
+      const dx = touch.clientX - touchGesture.lastX;
+      const dy = touch.clientY - touchGesture.lastY;
+      touchGesture.lastX = touch.clientX;
+      touchGesture.lastY = touch.clientY;
+      const uv = resolveActiveDragUv(scene, rect, touch.clientX, touch.clientY)
+        ?? { u: touchGesture.startU, v: touchGesture.startV };
+      enqueueWheelDelta(uv.u, uv.v, -dx * TOUCH_SCROLL_GAIN, -dy * TOUCH_SCROLL_GAIN, {
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+        metaKey: false,
+      });
+    }
+  };
+
+  const onWindowTouchEnd = (event: TouchEvent): void => {
+    if (!touchGesture) return;
+    let matched = false;
+    for (let i = 0; i < event.changedTouches.length; i++) {
+      if (event.changedTouches[i].identifier === touchGesture.pointerId) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) return;
+    const g = touchGesture;
+    touchGesture = null;
+    activeDragKey = null;
+    const mode = getStickerInteractMode();
+    if (mode === 'sticker') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+    if (mode !== 'cube' && !g.scrolled && isInteractiveReady()) {
+      const now = performance.now();
+      lastTouchTapAt = now;
+      if (
+        lastDownButton === 0
+        && now - lastDownTime <= DOUBLE_CLICK_MS
+        && Math.hypot(g.startX - lastDownX, g.startY - lastDownY) <= DOUBLE_CLICK_SLOP_PX * 2
+      ) {
+        clickStreak = Math.min(3, clickStreak + 1);
+      } else {
+        clickStreak = 1;
+      }
+      lastDownTime = now;
+      lastDownX = g.startX;
+      lastDownY = g.startY;
+      lastDownButton = 0;
+      sendForwardInput({
+        kind: 'move',
+        u: g.startU,
+        v: g.startV,
+        button: 0,
+        buttons: 0,
+      });
+      sendForwardInput({
+        kind: 'down',
+        u: g.startU,
+        v: g.startV,
+        button: 0,
+        buttons: 1,
+        clickCount: clickStreak,
+      });
+      sendForwardInput({
+        kind: 'up',
+        u: g.startU,
+        v: g.startV,
+        button: 0,
+        buttons: 0,
+        clickCount: clickStreak,
+      });
+    } else {
       flushPendingWheel();
-      resetWheelAxisLatch();
-      keyboardFocused = true;
-      hoveredSticker = true;
-      activeDragKey = `${hit.pieceIndex}:${hit.faceIndex}`;
-      touchGesture = {
-        pointerId: event.pointerId,
-        startX: event.clientX,
-        startY: event.clientY,
-        lastX: event.clientX,
-        lastY: event.clientY,
-        startU: mapped.u,
-        startV: mapped.v,
-        scrolled: false,
-        dragKey: activeDragKey,
-      };
-      syncFocusState();
+    }
+    hoveredSticker = false;
+    syncFocusState();
+  };
+
+  const onWindowTouchCancel = (event: TouchEvent): void => {
+    if (!touchGesture) return;
+    for (let i = 0; i < event.changedTouches.length; i++) {
+      if (event.changedTouches[i].identifier === touchGesture.pointerId) {
+        touchGesture = null;
+        activeDragKey = null;
+        clearPendingWheel();
+        hoveredSticker = false;
+        syncFocusState();
+        return;
+      }
+    }
+  };
+
+  const onWindowPointerDown = (event: PointerEvent): void => {
+    if (event.pointerType === 'touch') return;
+    const mode = getStickerInteractMode();
+    if (mode === 'cube' || !isInteractiveReady()) return;
+
+    const targetEl = event.target instanceof Element ? event.target : null;
+    if (isUiTarget(targetEl)) {
+      if (keyboardFocused) {
+        keyboardFocused = false;
+        syncFocusState();
+      }
       return;
     }
 
@@ -2227,8 +2402,10 @@ export function attachLiveTabStickerHost(
     const mapped = mapClientToTabUv(hit, scene, rect, event.clientX, event.clientY);
     if (!mapped) return;
 
-    event.preventDefault();
-    event.stopImmediatePropagation();
+    if (mode === 'sticker') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
     flushPendingWheel();
     hoveredSticker = true;
     keyboardFocused = true;
@@ -2267,42 +2444,18 @@ export function attachLiveTabStickerHost(
   };
 
   const onWindowPointerMove = (event: PointerEvent): void => {
-    if (!isInteractiveReady()) return;
+    if (event.pointerType === 'touch') return;
+    const mode = getStickerInteractMode();
+    if (mode === 'cube' || !isInteractiveReady()) return;
     const scene = lastScene ?? getScene();
     if (!scene.liveTab) return;
     const rect = getStageElement().getBoundingClientRect();
 
-    if (touchGesture && touchGesture.pointerId === event.pointerId) {
-      if (activeTouchIds.size > 1) {
-        touchGesture = null;
-        return;
-      }
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      const travel = Math.hypot(event.clientX - touchGesture.startX, event.clientY - touchGesture.startY);
-      if (!touchGesture.scrolled && travel > TOUCH_TAP_SLOP_PX) {
-        touchGesture.scrolled = true;
-      }
-      if (touchGesture.scrolled) {
-        const dx = event.clientX - touchGesture.lastX;
-        const dy = event.clientY - touchGesture.lastY;
-        touchGesture.lastX = event.clientX;
-        touchGesture.lastY = event.clientY;
-        const uv = resolveActiveDragUv(scene, rect, event.clientX, event.clientY)
-          ?? { u: touchGesture.startU, v: touchGesture.startV };
-        enqueueWheelDelta(uv.u, uv.v, -dx * TOUCH_SCROLL_GAIN, -dy * TOUCH_SCROLL_GAIN, {
-          ctrlKey: false,
-          shiftKey: false,
-          altKey: false,
-          metaKey: false,
-        });
-      }
-      return;
-    }
-
     if (activeDragPointerId === event.pointerId) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
+      if (mode === 'sticker') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
       const uv = resolveActiveDragUv(scene, rect, event.clientX, event.clientY);
       if (uv) {
         const now = performance.now();
@@ -2324,8 +2477,8 @@ export function attachLiveTabStickerHost(
       return;
     }
 
-    // Never interfere while dragging the cube body or background, or on touch pointers.
-    if (event.buttons !== 0 || event.pointerType === 'touch') return;
+    // Never interfere while dragging the cube body or background.
+    if (event.buttons !== 0) return;
 
     const overUi = isUiTarget(event.target);
     const hit = overUi ? null : hitTestStickerScene(scene, rect, event.clientX, event.clientY);
@@ -2357,67 +2510,16 @@ export function attachLiveTabStickerHost(
   };
 
   const onWindowPointerUp = (event: PointerEvent): void => {
-    if (event.pointerType === 'touch') {
-      activeTouchIds.delete(event.pointerId);
-    }
-    if (touchGesture && touchGesture.pointerId === event.pointerId) {
-      const g = touchGesture;
-      touchGesture = null;
-      activeDragKey = null;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      if (!g.scrolled && isInteractiveReady()) {
-        const now = performance.now();
-        if (
-          lastDownButton === 0
-          && now - lastDownTime <= DOUBLE_CLICK_MS
-          && Math.hypot(g.startX - lastDownX, g.startY - lastDownY) <= DOUBLE_CLICK_SLOP_PX * 2
-        ) {
-          clickStreak = Math.min(3, clickStreak + 1);
-        } else {
-          clickStreak = 1;
-        }
-        lastDownTime = now;
-        lastDownX = g.startX;
-        lastDownY = g.startY;
-        lastDownButton = 0;
-        sendForwardInput({
-          kind: 'move',
-          u: g.startU,
-          v: g.startV,
-          button: 0,
-          buttons: 0,
-        });
-        sendForwardInput({
-          kind: 'down',
-          u: g.startU,
-          v: g.startV,
-          button: 0,
-          buttons: 1,
-          clickCount: clickStreak,
-        });
-        sendForwardInput({
-          kind: 'up',
-          u: g.startU,
-          v: g.startV,
-          button: 0,
-          buttons: 0,
-          clickCount: clickStreak,
-        });
-      } else {
-        flushPendingWheel();
-      }
-      hoveredSticker = false;
-      syncFocusState();
-      return;
-    }
-
+    if (event.pointerType === 'touch') return;
     if (activeDragPointerId === event.pointerId) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
+      const mode = getStickerInteractMode();
+      if (mode === 'sticker') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
       const scene = lastScene ?? getScene();
       const rect = getStageElement().getBoundingClientRect();
-      if (isInteractiveReady() && scene.liveTab) {
+      if (mode !== 'cube' && isInteractiveReady() && scene.liveTab) {
         const uv = resolveActiveDragUv(scene, rect, event.clientX, event.clientY);
         if (uv) {
           sendForwardInput({
@@ -2436,7 +2538,8 @@ export function attachLiveTabStickerHost(
       }
       activeDragPointerId = null;
       activeDragKey = null;
-      hoveredSticker = !isUiTarget(event.target)
+      hoveredSticker = mode !== 'cube'
+        && !isUiTarget(event.target)
         && Boolean(scene.liveTab)
         && hitTestStickerScene(scene, rect, event.clientX, event.clientY) !== null;
       syncFocusState();
@@ -2444,15 +2547,7 @@ export function attachLiveTabStickerHost(
   };
 
   const onWindowPointerCancel = (event: PointerEvent): void => {
-    if (event.pointerType === 'touch') {
-      activeTouchIds.delete(event.pointerId);
-    }
-    if (touchGesture && touchGesture.pointerId === event.pointerId) {
-      touchGesture = null;
-      activeDragKey = null;
-      clearPendingWheel();
-      syncFocusState();
-    }
+    if (event.pointerType === 'touch') return;
     if (activeDragPointerId === event.pointerId) {
       activeDragPointerId = null;
       activeDragKey = null;
@@ -2461,6 +2556,7 @@ export function attachLiveTabStickerHost(
   };
 
   const onWindowContextMenu = (event: MouseEvent): void => {
+    if (getStickerInteractMode() !== 'sticker') return;
     if (!isInteractiveReady() || isUiTarget(event.target)) return;
     const scene = lastScene ?? getScene();
     if (!scene.liveTab) return;
@@ -2473,7 +2569,8 @@ export function attachLiveTabStickerHost(
   const onWindowWheel = (event: WheelEvent): void => {
     // Behave like HTML stickers: wheel/trackpad over the cube scrolls the live tab (keep
     // Ctrl/Meta pinch-zoom for the cube, and wheel outside the cube orbits/zooms the cube).
-    if (!isInteractiveReady() || event.ctrlKey || event.metaKey || isUiTarget(event.target)) return;
+    const mode = getStickerInteractMode();
+    if (mode === 'cube' || !isInteractiveReady() || event.ctrlKey || event.metaKey || isUiTarget(event.target)) return;
     const scene = lastScene ?? getScene();
     if (!scene.liveTab) return;
     const rect = getStageElement().getBoundingClientRect();
@@ -2484,8 +2581,10 @@ export function attachLiveTabStickerHost(
     const mapped = mapClientToTabUv(refDraw, scene, rect, event.clientX, event.clientY);
     if (!mapped) return;
 
-    event.preventDefault();
-    event.stopImmediatePropagation();
+    if (mode === 'sticker') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
 
     const mult = event.deltaMode === 1 ? 40 : event.deltaMode === 2 ? 400 : 1;
     const dx = event.deltaX * mult;
@@ -2499,6 +2598,7 @@ export function attachLiveTabStickerHost(
   };
 
   const shouldForwardKey = (event: KeyboardEvent): boolean => {
+    if (getStickerInteractMode() === 'cube') return false;
     if (!isKeyRoutingActive()) return false;
     // Keep browser Cmd/Meta shortcuts (Cmd+R, Cmd+L, Cmd+W, DevTools) intact.
     if (event.metaKey) return false;
@@ -2521,8 +2621,10 @@ export function attachLiveTabStickerHost(
       altKey: event.altKey,
       metaKey: event.metaKey,
     });
-    event.stopImmediatePropagation();
-    event.preventDefault();
+    if (getStickerInteractMode() === 'sticker') {
+      event.stopImmediatePropagation();
+      event.preventDefault();
+    }
   };
 
   const onWindowKeyUp = (event: KeyboardEvent): void => {
@@ -2537,7 +2639,9 @@ export function attachLiveTabStickerHost(
       altKey: event.altKey,
       metaKey: event.metaKey,
     });
-    event.stopImmediatePropagation();
+    if (getStickerInteractMode() === 'sticker') {
+      event.stopImmediatePropagation();
+    }
   };
 
   const onWindowBlur = (): void => {
@@ -2545,7 +2649,6 @@ export function attachLiveTabStickerHost(
     activeDragPointerId = null;
     activeDragKey = null;
     touchGesture = null;
-    activeTouchIds.clear();
     hoveredSticker = false;
     syncFocusState();
   };
@@ -2607,9 +2710,20 @@ export function attachLiveTabStickerHost(
     }
   });
 
+  const unsubInteractMode = onStickerInteractModeChange((mode) => {
+    if (mode === 'cube') {
+      clearPendingWheel();
+      clearFocus();
+    }
+  });
+
   // Discover Android loopback bridge / local headless Chromium endpoint in the background.
   void refreshRemoteAvailability();
 
+  window.addEventListener('touchstart', onWindowTouchStart, { capture: true, passive: false });
+  window.addEventListener('touchmove', onWindowTouchMove, { capture: true, passive: false });
+  window.addEventListener('touchend', onWindowTouchEnd, { capture: true, passive: false });
+  window.addEventListener('touchcancel', onWindowTouchCancel, { capture: true, passive: false });
   window.addEventListener('pointerdown', onWindowPointerDown, { capture: true });
   window.addEventListener('pointermove', onWindowPointerMove, { capture: true });
   window.addEventListener('pointerup', onWindowPointerUp, { capture: true });
@@ -2754,8 +2868,14 @@ export function attachLiveTabStickerHost(
     },
     dispose() {
       disposed = true;
+      mobileImeProxy.dispose();
       clearPendingWheel();
       unsubBridge();
+      unsubInteractMode();
+      window.removeEventListener('touchstart', onWindowTouchStart, { capture: true });
+      window.removeEventListener('touchmove', onWindowTouchMove, { capture: true });
+      window.removeEventListener('touchend', onWindowTouchEnd, { capture: true });
+      window.removeEventListener('touchcancel', onWindowTouchCancel, { capture: true });
       window.removeEventListener('pointerdown', onWindowPointerDown, { capture: true });
       window.removeEventListener('pointermove', onWindowPointerMove, { capture: true });
       window.removeEventListener('pointerup', onWindowPointerUp, { capture: true });

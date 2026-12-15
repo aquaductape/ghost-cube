@@ -112,7 +112,7 @@ export function createLiveTabBridge(): LiveTabBridge {
     version: null,
     inputMode: 'cdp',
     cdpAttached: false,
-    squareViewport: false,
+    squareViewport: true,
     squareViewportSize: 900,
     desktopCapture: false,
     boundTab: null,

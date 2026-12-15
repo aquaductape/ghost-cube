@@ -31,6 +31,7 @@ import type { ShaderOverlaySource, ShaderSnapshotInfo, ShaderStickerHost } from 
 import type { ShaderAtlasSlot, ShaderRunnerStatus, ShaderStickerRunner } from './shader-runner';
 import { computePieceGravityFrame } from './sticker-cube-api';
 import type { StickerCubeBridge } from './sticker-cube-api';
+import { getStickerInteractMode, onStickerInteractModeChange } from '../state/app-settings';
 
 export type { ShaderOverlaySource, ShaderSnapshotInfo, ShaderStickerHost };
 
@@ -71,6 +72,7 @@ export function attachShaderStickerHost(
   let keyboardFocused = false;
   let hoveredSticker = false;
   let activeDragPointerId: number | null = null;
+  let activeTouchId: number | null = null;
   let activeDragKey: string | null = null;
 
   const focusListeners = new Set<(focused: boolean) => void>();
@@ -122,10 +124,11 @@ export function attachShaderStickerHost(
   };
 
   const clearFocus = (): void => {
-    const hadAny = keyboardFocused || hoveredSticker || activeDragPointerId !== null || activeDragKey !== null;
+    const hadAny = keyboardFocused || hoveredSticker || activeDragPointerId !== null || activeTouchId !== null || activeDragKey !== null;
     keyboardFocused = false;
     hoveredSticker = false;
     activeDragPointerId = null;
+    activeTouchId = null;
     activeDragKey = null;
     if (!hadAny) return;
     runner?.releaseAllKeys();
@@ -513,8 +516,148 @@ export function attachShaderStickerHost(
     return best;
   };
 
+  const onWindowTouchStart = (event: TouchEvent): void => {
+    const mode = getStickerInteractMode();
+    if (mode === 'cube' || !activeSource || !activeParsed?.usesInteraction || !runner) return;
+
+    const targetEl = event.target instanceof Element ? event.target : null;
+    if (isUiTarget(targetEl)) {
+      if (keyboardFocused) {
+        keyboardFocused = false;
+        runner.releaseAllKeys();
+        syncFocusState();
+      }
+      return;
+    }
+
+    if (event.touches.length > 1) {
+      // Two-finger pinch/orbit always belongs to the cube.
+      if (activeTouchId !== null) {
+        activeTouchId = null;
+        activeDragKey = null;
+        runner.setPointerUp();
+        syncFocusState();
+      }
+      return;
+    }
+
+    const touch = event.changedTouches[0] ?? event.touches[0];
+    if (!touch) return;
+    const scene = lastScene ?? getScene();
+    if (!scene.shader) return;
+    const rect = getStageElement().getBoundingClientRect();
+    const hit = hitTestStickerScene(scene, rect, touch.clientX, touch.clientY);
+
+    if (!hit) {
+      if (keyboardFocused || hoveredSticker) {
+        keyboardFocused = false;
+        hoveredSticker = false;
+        runner.releaseAllKeys();
+        syncFocusState();
+      }
+      return;
+    }
+
+    hoveredSticker = true;
+    if (activeParsed.usesKeyboard) keyboardFocused = true;
+    if (activeParsed.usesMouse) {
+      const mapped = mapClientToShaderCoords(hit, scene, rect, touch.clientX, touch.clientY);
+      if (mapped) {
+        if (mode === 'sticker') {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        }
+        activeTouchId = touch.identifier;
+        activeDragKey = `${hit.pieceIndex}:${hit.faceIndex}`;
+        runner.setPointerDown(mapped.x, mapped.y);
+      }
+    }
+    syncFocusState();
+  };
+
+  const onWindowTouchMove = (event: TouchEvent): void => {
+    if (activeTouchId === null || !runner) return;
+    const mode = getStickerInteractMode();
+    if (mode === 'cube' || !activeSource || !activeParsed?.usesInteraction || event.touches.length > 1) {
+      activeTouchId = null;
+      activeDragKey = null;
+      runner.setPointerUp();
+      syncFocusState();
+      return;
+    }
+    let touch: Touch | null = null;
+    for (let i = 0; i < event.changedTouches.length; i++) {
+      if (event.changedTouches[i].identifier === activeTouchId) {
+        touch = event.changedTouches[i];
+        break;
+      }
+    }
+    if (!touch) return;
+    const scene = lastScene ?? getScene();
+    if (!scene.shader) return;
+    if (mode === 'sticker') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+    const rect = getStageElement().getBoundingClientRect();
+    const dragDraw = findDrawByKey(scene, activeDragKey);
+    if (dragDraw) {
+      const refDraw = findClosestFocusedDraw(scene, dragDraw, rect, touch.clientX, touch.clientY);
+      const mapped = mapClientToShaderCoords(refDraw, scene, rect, touch.clientX, touch.clientY);
+      if (mapped) runner.setPointerMove(mapped.x, mapped.y);
+    }
+  };
+
+  const onWindowTouchEnd = (event: TouchEvent): void => {
+    if (activeTouchId === null || !runner) return;
+    let touch: Touch | null = null;
+    for (let i = 0; i < event.changedTouches.length; i++) {
+      if (event.changedTouches[i].identifier === activeTouchId) {
+        touch = event.changedTouches[i];
+        break;
+      }
+    }
+    if (!touch) return;
+    const mode = getStickerInteractMode();
+    if (mode === 'sticker') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+    const scene = lastScene ?? getScene();
+    const dragDraw = findDrawByKey(scene, activeDragKey);
+    const rect = getStageElement().getBoundingClientRect();
+    if (mode !== 'cube' && dragDraw) {
+      const refDraw = findClosestFocusedDraw(scene, dragDraw, rect, touch.clientX, touch.clientY);
+      const mapped = mapClientToShaderCoords(refDraw, scene, rect, touch.clientX, touch.clientY);
+      if (mapped) runner.setPointerUp(mapped.x, mapped.y);
+      else runner.setPointerUp();
+    } else {
+      runner.setPointerUp();
+    }
+    activeTouchId = null;
+    activeDragKey = null;
+    hoveredSticker = false;
+    syncFocusState();
+  };
+
+  const onWindowTouchCancel = (event: TouchEvent): void => {
+    if (activeTouchId === null) return;
+    for (let i = 0; i < event.changedTouches.length; i++) {
+      if (event.changedTouches[i].identifier === activeTouchId) {
+        activeTouchId = null;
+        activeDragKey = null;
+        hoveredSticker = false;
+        runner?.setPointerUp();
+        syncFocusState();
+        return;
+      }
+    }
+  };
+
   const onWindowPointerDown = (event: PointerEvent): void => {
-    if (!activeSource || !activeParsed?.usesInteraction || !runner) return;
+    if (event.pointerType === 'touch') return;
+    const mode = getStickerInteractMode();
+    if (mode === 'cube' || !activeSource || !activeParsed?.usesInteraction || !runner) return;
 
     const targetEl = event.target instanceof Element ? event.target : null;
     if (isUiTarget(targetEl)) {
@@ -553,8 +696,10 @@ export function attachShaderStickerHost(
     if (activeParsed.usesMouse) {
       const mapped = mapClientToShaderCoords(hit, scene, rect, event.clientX, event.clientY);
       if (mapped) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
+        if (mode === 'sticker') {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        }
         activeDragPointerId = event.pointerId;
         activeDragKey = `${hit.pieceIndex}:${hit.faceIndex}`;
         runner.setPointerDown(mapped.x, mapped.y);
@@ -564,14 +709,18 @@ export function attachShaderStickerHost(
   };
 
   const onWindowPointerMove = (event: PointerEvent): void => {
-    if (!activeSource || !activeParsed?.usesInteraction || !runner) return;
+    if (event.pointerType === 'touch') return;
+    const mode = getStickerInteractMode();
+    if (mode === 'cube' || !activeSource || !activeParsed?.usesInteraction || !runner) return;
     const scene = lastScene ?? getScene();
     if (!scene.shader) return;
     const rect = getStageElement().getBoundingClientRect();
 
     if (activeDragPointerId === event.pointerId) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
+      if (mode === 'sticker') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
       const dragDraw = findDrawByKey(scene, activeDragKey);
       if (dragDraw) {
         const refDraw = findClosestFocusedDraw(scene, dragDraw, rect, event.clientX, event.clientY);
@@ -593,13 +742,17 @@ export function attachShaderStickerHost(
   };
 
   const onWindowPointerUp = (event: PointerEvent): void => {
+    if (event.pointerType === 'touch') return;
     if (activeDragPointerId === event.pointerId && runner) {
-      event.preventDefault();
-      event.stopImmediatePropagation();
+      const mode = getStickerInteractMode();
+      if (mode === 'sticker') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
       const scene = lastScene ?? getScene();
       const dragDraw = findDrawByKey(scene, activeDragKey);
       const rect = getStageElement().getBoundingClientRect();
-      if (dragDraw) {
+      if (mode !== 'cube' && dragDraw) {
         const refDraw = findClosestFocusedDraw(scene, dragDraw, rect, event.clientX, event.clientY);
         const mapped = mapClientToShaderCoords(refDraw, scene, rect, event.clientX, event.clientY);
         if (mapped) runner.setPointerUp(mapped.x, mapped.y);
@@ -609,7 +762,8 @@ export function attachShaderStickerHost(
       }
       activeDragPointerId = null;
       activeDragKey = null;
-      hoveredSticker = !isUiTarget(event.target)
+      hoveredSticker = mode !== 'cube'
+        && !isUiTarget(event.target)
         && Boolean(scene.shader)
         && hitTestStickerScene(scene, rect, event.clientX, event.clientY) !== null;
       syncFocusState();
@@ -617,6 +771,7 @@ export function attachShaderStickerHost(
   };
 
   const onWindowPointerCancel = (event: PointerEvent): void => {
+    if (event.pointerType === 'touch') return;
     if (activeDragPointerId === event.pointerId) {
       activeDragPointerId = null;
       activeDragKey = null;
@@ -626,6 +781,7 @@ export function attachShaderStickerHost(
   };
 
   const shouldForwardKey = (event: KeyboardEvent): boolean => {
+    if (getStickerInteractMode() === 'cube') return false;
     if (!isKeyRoutingActive()) return false;
     // Let browser Cmd/Meta shortcuts (Cmd+R, Cmd+L, Cmd+W, DevTools) work normally.
     if (event.metaKey) return false;
@@ -637,39 +793,55 @@ export function attachShaderStickerHost(
   const onWindowKeyDown = (event: KeyboardEvent): void => {
     if (!shouldForwardKey(event) || !runner) return;
     runner.onKeyDown(event.keyCode, event.repeat);
-    event.stopImmediatePropagation();
-    // Prevent browser/cube defaults for shader keys (Space, Tab, Backspace, Delete, Arrows, Ctrl+Z, Alt+*, etc.).
-    if (
-      event.ctrlKey
-      || event.altKey
-      || event.key === ' '
-      || event.key === 'Tab'
-      || event.key === 'Backspace'
-      || event.key === 'Delete'
-      || event.key === 'Home'
-      || event.key === 'End'
-      || event.key === 'PageUp'
-      || event.key === 'PageDown'
-      || event.key.startsWith('Arrow')
-    ) {
-      event.preventDefault();
+    if (getStickerInteractMode() === 'sticker') {
+      event.stopImmediatePropagation();
+      // Prevent browser/cube defaults for shader keys (Space, Tab, Backspace, Delete, Arrows, Ctrl+Z, Alt+*, etc.).
+      if (
+        event.ctrlKey
+        || event.altKey
+        || event.key === ' '
+        || event.key === 'Tab'
+        || event.key === 'Backspace'
+        || event.key === 'Delete'
+        || event.key === 'Home'
+        || event.key === 'End'
+        || event.key === 'PageUp'
+        || event.key === 'PageDown'
+        || event.key.startsWith('Arrow')
+      ) {
+        event.preventDefault();
+      }
     }
   };
 
   const onWindowKeyUp = (event: KeyboardEvent): void => {
     if (!shouldForwardKey(event) || !runner) return;
     runner.onKeyUp(event.keyCode);
-    event.stopImmediatePropagation();
+    if (getStickerInteractMode() === 'sticker') {
+      event.stopImmediatePropagation();
+    }
   };
 
   const onWindowBlur = (): void => {
     runner?.releaseAllKeys();
     activeDragPointerId = null;
+    activeTouchId = null;
     activeDragKey = null;
     hoveredSticker = false;
     syncFocusState();
   };
 
+  const unsubInteractMode = onStickerInteractModeChange((mode) => {
+    if (mode === 'cube') {
+      activeTouchId = null;
+      clearFocus();
+    }
+  });
+
+  window.addEventListener('touchstart', onWindowTouchStart, { capture: true, passive: false });
+  window.addEventListener('touchmove', onWindowTouchMove, { capture: true, passive: false });
+  window.addEventListener('touchend', onWindowTouchEnd, { capture: true, passive: false });
+  window.addEventListener('touchcancel', onWindowTouchCancel, { capture: true, passive: false });
   window.addEventListener('pointerdown', onWindowPointerDown, { capture: true });
   window.addEventListener('pointermove', onWindowPointerMove, { capture: true });
   window.addEventListener('pointerup', onWindowPointerUp, { capture: true });
@@ -759,6 +931,11 @@ export function attachShaderStickerHost(
       return () => { statusListeners.delete(listener); };
     },
     dispose(): void {
+      unsubInteractMode();
+      window.removeEventListener('touchstart', onWindowTouchStart, { capture: true });
+      window.removeEventListener('touchmove', onWindowTouchMove, { capture: true });
+      window.removeEventListener('touchend', onWindowTouchEnd, { capture: true });
+      window.removeEventListener('touchcancel', onWindowTouchCancel, { capture: true });
       window.removeEventListener('pointerdown', onWindowPointerDown, { capture: true });
       window.removeEventListener('pointermove', onWindowPointerMove, { capture: true });
       window.removeEventListener('pointerup', onWindowPointerUp, { capture: true });

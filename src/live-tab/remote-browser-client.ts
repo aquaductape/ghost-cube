@@ -28,7 +28,17 @@ export function isAndroidBrowser(): boolean {
 
 export type RemoteBrowserInputEvent =
   | LiveTabInputEvent
-  | { readonly kind: 'text'; readonly text: string };
+  | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'blur' };
+
+export interface RemoteEditableFocus {
+  readonly editable: boolean;
+  readonly inputType: string;
+  readonly inputMode: string;
+  readonly enterKeyHint: string;
+  readonly multiline: boolean;
+  readonly seq: number;
+}
 
 export interface RemoteBrowserState {
   readonly connected: boolean;
@@ -164,6 +174,7 @@ export function createRemoteBrowserSession(
   callbacks: {
     onFrame: (bitmap: ImageBitmap) => void;
     onState: (state: RemoteBrowserState) => void;
+    onInputFocus?: (focus: RemoteEditableFocus) => void;
     onClose: (reason?: string) => void;
   },
 ): RemoteBrowserSession {
@@ -212,6 +223,14 @@ export function createRemoteBrowserSession(
     if (closed) return;
     closed = true;
     queuedBuf = null;
+    callbacks.onInputFocus?.({
+      editable: false,
+      inputType: '',
+      inputMode: '',
+      enterKeyHint: '',
+      multiline: false,
+      seq: 0,
+    });
     const cur = ws;
     ws = null;
     if (cur) {
@@ -293,6 +312,15 @@ export function createRemoteBrowserSession(
                 squareSize: typeof msg.squareSize === 'number' && msg.squareSize > 0 ? msg.squareSize : state.squareSize,
                 error: typeof msg.error === 'string' && msg.error ? msg.error : null,
               });
+            } else if (msg.type === 'input-focus') {
+              callbacks.onInputFocus?.({
+                editable: Boolean(msg.editable),
+                inputType: typeof msg.inputType === 'string' ? msg.inputType : '',
+                inputMode: typeof msg.inputMode === 'string' ? msg.inputMode : '',
+                enterKeyHint: typeof msg.enterKeyHint === 'string' ? msg.enterKeyHint : '',
+                multiline: Boolean(msg.multiline),
+                seq: typeof msg.seq === 'number' ? msg.seq : 0,
+              });
             }
           } catch { /* ignore */ }
         }
@@ -313,6 +341,14 @@ export function createRemoteBrowserSession(
           closed = true;
           queuedBuf = null;
           ws = null;
+          callbacks.onInputFocus?.({
+            editable: false,
+            inputType: '',
+            inputMode: '',
+            enterKeyHint: '',
+            multiline: false,
+            seq: 0,
+          });
           callbacks.onClose(state.error ?? undefined);
         }
       });

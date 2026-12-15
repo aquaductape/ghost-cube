@@ -25,6 +25,7 @@ import {
 } from './html-sticker-meta';
 import type { HtmlStickerSettings } from './html-sticker-meta';
 import type { HtmlCubeStateBinder, StickerCubeBridge } from './sticker-cube-api';
+import { getStickerInteractMode, onStickerInteractModeChange } from '../state/app-settings';
 
 export { isHtmlInCanvasSupported };
 export type {
@@ -187,6 +188,32 @@ export function attachHtmlInCanvas(
   let hasLastPointer = false;
   let lastPointerX = 0;
   let lastPointerY = 0;
+  let unsubInteractMode: (() => void) | null = null;
+  let htmlTouchGesture: {
+    id: number;
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
+    hit: HtmlStickerDraw;
+    scrolled: boolean;
+    downDispatched: boolean;
+    targetEl: Element | null;
+    lastFlatX: number;
+    lastFlatY: number;
+  } | null = null;
+  let bothMouseDrag: {
+    pointerId: number;
+    startX: number;
+    startY: number;
+    hit: HtmlStickerDraw;
+    targetEl: Element | null;
+    lastFlatX: number;
+    lastFlatY: number;
+  } | null = null;
+  const UI_IGNORE_SELECTOR = 'nav, .tools, .color-popover, dialog, #shared-html-prompt, #shader-focus-pill, #dev-panel, [role="dialog"]';
+  const TOUCH_TAP_SLOP_PX = 8;
+  const TOUCH_SCROLL_GAIN = 1.25;
   const trustedScriptHtml = new Set<string>();
   const snapshotListeners = new Set<() => void>();
   let snapshotNotifyQueued = false;
@@ -399,6 +426,8 @@ export function attachHtmlInCanvas(
     activeStickerKey = null;
     htmlPointerDragging = false;
     cubePointerDragging = false;
+    htmlTouchGesture = null;
+    bothMouseDrag = null;
     htmlKeyboardFocused = false;
     delete document.documentElement.dataset.htmlStickerFocused;
     lastHtmlScene = null;
@@ -592,11 +621,319 @@ export function attachHtmlInCanvas(
     return null;
   };
 
+  const isUiTarget = (target: EventTarget | null): boolean =>
+    target instanceof Element && Boolean(target.closest(UI_IGNORE_SELECTOR));
+
+  const resolveHtmlElementAt = (
+    hit: HtmlStickerDraw,
+    clientX: number,
+    clientY: number,
+  ): { el: Element; flatX: number; flatY: number } | null => {
+    if (!canvas || !htmlHost || !htmlShadow || !lastHtmlScene || !mountedHtmlViewportEl || !mountedHtmlSettings) {
+      return null;
+    }
+    const rect = canvas.getBoundingClientRect();
+    const det = hit.a * hit.d - hit.b * hit.c;
+    if (!rect.width || !rect.height || Math.abs(det) < 1e-6) return null;
+    const cssX = (clientX - rect.left) * (canvas.clientWidth / rect.width);
+    const cssY = (clientY - rect.top) * (canvas.clientHeight / rect.height);
+    const rx = cssX - lastHtmlScene.originX - hit.e;
+    const ry = cssY - lastHtmlScene.originY - hit.f;
+    const u240 = (hit.d * rx - hit.c * ry) / det;
+    const v240 = (-hit.b * rx + hit.a * ry) / det;
+    const vpScale = mountedHtmlSettings.viewport / STICKER_TEX_SIZE;
+    const vpX = u240 * vpScale;
+    const vpY = v240 * vpScale;
+
+    // Temporarily un-gate shadow pointer-events and flatten the drawable to identity
+    // so both `shadowRoot.elementFromPoint()` and flat bounding-rect checks see the
+    // true unprojected layout & author pointer-events rules.
+    const host = htmlHost;
+    const surface = canvas;
+    const wasHitActive = host.dataset.hitActive === 'true';
+    const prevProjection = htmlProjection;
+    const updateGeom = typeof surface.updateElementGeometry === 'function'
+      ? surface.updateElementGeometry.bind(surface)
+      : null;
+    if (!wasHitActive) host.dataset.hitActive = 'true';
+    if (updateGeom && (!prevProjection || !prevProjection.isIdentity)) {
+      updateGeom(host, { canvasTransform: new DOMMatrix(), preserveHitTestOrder: true });
+    }
+    try {
+      const vpRect = mountedHtmlViewportEl.getBoundingClientRect();
+      if (!vpRect.width || !vpRect.height) return null;
+      const flatX = vpRect.left + (vpX / mountedHtmlSettings.viewport) * vpRect.width;
+      const flatY = vpRect.top + (vpY / mountedHtmlSettings.viewport) * vpRect.height;
+      let el: Element | null = typeof htmlShadow.elementFromPoint === 'function'
+        ? htmlShadow.elementFromPoint(flatX, flatY)
+        : null;
+      if (el === host || el === mountedHtmlViewportEl || el === mountedHtmlScrollEl || el === mountedHtmlRootEl) {
+        el = null;
+      }
+      if (!el) {
+        const root = mountedHtmlRootEl ?? mountedHtmlScrollEl;
+        if (root) {
+          const all = root.querySelectorAll('*');
+          let fallbackVisible: Element | null = null;
+          for (let i = all.length - 1; i >= 0; i--) {
+            const cand = all[i];
+            const cr = cand.getBoundingClientRect();
+            if (cr.width <= 0 || cr.height <= 0) continue;
+            if (flatX >= cr.left && flatX <= cr.right && flatY >= cr.top && flatY <= cr.bottom) {
+              const cs = getComputedStyle(cand);
+              if (cs.visibility === 'hidden' || cs.display === 'none') continue;
+              if (!fallbackVisible) fallbackVisible = cand;
+              if (cs.pointerEvents !== 'none') {
+                el = cand;
+                break;
+              }
+            }
+          }
+          if (!el) el = fallbackVisible ?? root;
+        }
+      }
+      return el ? { el, flatX, flatY } : null;
+    } finally {
+      if (!wasHitActive && htmlHost === host) delete host.dataset.hitActive;
+      if (updateGeom && htmlHost === host && htmlProjection === prevProjection) {
+        if (prevProjection) {
+          updateGeom(host, { canvasTransform: prevProjection, preserveHitTestOrder: true });
+        } else {
+          surface.clearElementGeometry?.(host);
+        }
+      }
+    }
+  };
+
+  const dispatchHtmlPointer = (
+    el: Element,
+    kind: 'down' | 'move' | 'up',
+    flatX: number,
+    flatY: number,
+    pointerType: string,
+  ): void => {
+    const buttons = kind === 'up' ? 0 : 1;
+    const common = {
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+      view: window,
+      clientX: flatX,
+      clientY: flatY,
+      button: 0,
+      buttons,
+    };
+    const pType = kind === 'down' ? 'pointerdown' : kind === 'move' ? 'pointermove' : 'pointerup';
+    const mType = kind === 'down' ? 'mousedown' : kind === 'move' ? 'mousemove' : 'mouseup';
+    try {
+      el.dispatchEvent(new PointerEvent(pType, { ...common, pointerId: 1, pointerType, isPrimary: true }));
+    } catch { /* ignore */ }
+    try {
+      el.dispatchEvent(new MouseEvent(mType, common));
+    } catch { /* ignore */ }
+    markHtmlDirty();
+  };
+
+  const dispatchHtmlTapClick = (el: Element, flatX: number, flatY: number): void => {
+    const focusable = el.closest('input, textarea, select, button, a[href], summary, [tabindex], [contenteditable]');
+    if (focusable instanceof HTMLElement) {
+      try { focusable.focus({ preventScroll: true }); } catch { /* ignore */ }
+    }
+    try {
+      el.dispatchEvent(new MouseEvent('click', {
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+        view: window,
+        clientX: flatX,
+        clientY: flatY,
+        button: 0,
+        detail: 1,
+      }));
+    } catch { /* ignore */ }
+    markHtmlDirty();
+  };
+
+  const onWindowTouchStart = (event: TouchEvent): void => {
+    const imode = getStickerInteractMode();
+    if (imode === 'cube' || !active || !htmlHost || !lastHtmlScene?.html) return;
+    if (isUiTarget(event.target)) {
+      if (htmlKeyboardFocused) {
+        setHtmlKeyboardFocused(false);
+        if (htmlShadow?.activeElement instanceof HTMLElement) htmlShadow.activeElement.blur();
+      }
+      return;
+    }
+    if (event.touches.length > 1) {
+      // Multi-touch (pinch-zoom / two-finger orbit) always belongs to the cube.
+      htmlTouchGesture = null;
+      return;
+    }
+    const touch = event.changedTouches[0] ?? event.touches[0];
+    if (!touch) return;
+    const hit = hitTestHtmlSticker(touch.clientX, touch.clientY);
+    if (!hit) {
+      htmlTouchGesture = null;
+      setHtmlKeyboardFocused(false);
+      if (htmlShadow?.activeElement instanceof HTMLElement) htmlShadow.activeElement.blur();
+      syncHtmlHitState(null, lastHtmlScene);
+      return;
+    }
+
+    if (imode === 'sticker') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+    setHtmlKeyboardFocused(true);
+    if (imode === 'both') syncHtmlHitState(null, lastHtmlScene);
+    const resolved = resolveHtmlElementAt(hit, touch.clientX, touch.clientY);
+    const scrollEnabled = Boolean(mountedHtmlSettings?.scroll && mountedHtmlScrollEl);
+    if (!scrollEnabled && resolved) {
+      dispatchHtmlPointer(resolved.el, 'down', resolved.flatX, resolved.flatY, 'touch');
+    }
+    htmlTouchGesture = {
+      id: touch.identifier,
+      startX: touch.clientX,
+      startY: touch.clientY,
+      lastX: touch.clientX,
+      lastY: touch.clientY,
+      hit,
+      scrolled: false,
+      downDispatched: !scrollEnabled && Boolean(resolved),
+      targetEl: resolved?.el ?? null,
+      lastFlatX: resolved?.flatX ?? 0,
+      lastFlatY: resolved?.flatY ?? 0,
+    };
+  };
+
+  const onWindowTouchMove = (event: TouchEvent): void => {
+    if (!htmlTouchGesture) return;
+    const imode = getStickerInteractMode();
+    if (imode === 'cube' || !active || !htmlHost || !lastHtmlScene?.html || event.touches.length > 1) {
+      htmlTouchGesture = null;
+      return;
+    }
+    let touch: Touch | null = null;
+    for (let i = 0; i < event.changedTouches.length; i++) {
+      if (event.changedTouches[i].identifier === htmlTouchGesture.id) {
+        touch = event.changedTouches[i];
+        break;
+      }
+    }
+    if (!touch) return;
+    if (imode === 'sticker') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+
+    const g = htmlTouchGesture;
+    const scrollEnabled = Boolean(mountedHtmlSettings?.scroll && mountedHtmlScrollEl);
+    const travel = Math.hypot(touch.clientX - g.startX, touch.clientY - g.startY);
+    if (scrollEnabled) {
+      if (!g.scrolled && travel > TOUCH_TAP_SLOP_PX) g.scrolled = true;
+      if (g.scrolled && mountedHtmlSettings) {
+        const vpScale = (mountedHtmlSettings.viewport / STICKER_TEX_SIZE) * TOUCH_SCROLL_GAIN;
+        const dx = -(touch.clientX - g.lastX) * vpScale;
+        const dy = -(touch.clientY - g.lastY) * vpScale;
+        g.lastX = touch.clientX;
+        g.lastY = touch.clientY;
+        const target = resolveStickerScrollTarget(g.hit, touch.clientX, touch.clientY, dx, dy);
+        if (target) {
+          if (suspendedSnapEl && suspendedSnapEl !== target) restoreSuspendedSnap();
+          if (suspendedSnapEl === target) {
+            clearTimeout(suspendedSnapTimer);
+            suspendedSnapTimer = window.setTimeout(restoreSuspendedSnap, 180);
+          } else if (getComputedStyle(target).scrollSnapType !== 'none') {
+            suspendedSnapEl = target;
+            suspendedSnapPrev = target.style.scrollSnapType;
+            target.style.scrollSnapType = 'none';
+            suspendedSnapTimer = window.setTimeout(restoreSuspendedSnap, 180);
+          }
+          target.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+          markHtmlDirty();
+        }
+      }
+    } else {
+      const liveHit = hitTestHtmlSticker(touch.clientX, touch.clientY) ?? g.hit;
+      const resolved = resolveHtmlElementAt(liveHit, touch.clientX, touch.clientY);
+      const targetEl = g.targetEl ?? resolved?.el ?? null;
+      if (resolved) {
+        g.lastFlatX = resolved.flatX;
+        g.lastFlatY = resolved.flatY;
+      }
+      if (targetEl) {
+        dispatchHtmlPointer(targetEl, 'move', g.lastFlatX, g.lastFlatY, 'touch');
+      }
+    }
+  };
+
+  const onWindowTouchEnd = (event: TouchEvent): void => {
+    if (!htmlTouchGesture) return;
+    let touch: Touch | null = null;
+    for (let i = 0; i < event.changedTouches.length; i++) {
+      if (event.changedTouches[i].identifier === htmlTouchGesture.id) {
+        touch = event.changedTouches[i];
+        break;
+      }
+    }
+    if (!touch) return;
+    const g = htmlTouchGesture;
+    htmlTouchGesture = null;
+    const imode = getStickerInteractMode();
+    if (imode === 'sticker') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+    if (imode === 'cube' || !active || !htmlHost || !lastHtmlScene?.html) return;
+    const travel = Math.hypot(touch.clientX - g.startX, touch.clientY - g.startY);
+    const resolved = resolveHtmlElementAt(g.hit, touch.clientX, touch.clientY);
+    const targetEl = g.targetEl ?? resolved?.el ?? null;
+    const fx = resolved?.flatX ?? g.lastFlatX;
+    const fy = resolved?.flatY ?? g.lastFlatY;
+    if (!g.scrolled && targetEl) {
+      if (!g.downDispatched) {
+        dispatchHtmlPointer(targetEl, 'down', fx, fy, 'touch');
+      }
+      dispatchHtmlPointer(targetEl, 'up', fx, fy, 'touch');
+      if (travel <= TOUCH_TAP_SLOP_PX * 1.5) {
+        dispatchHtmlTapClick(targetEl, fx, fy);
+      }
+    } else if (g.downDispatched && targetEl) {
+      dispatchHtmlPointer(targetEl, 'up', fx, fy, 'touch');
+    }
+  };
+
+  const onWindowTouchCancel = (event: TouchEvent): void => {
+    if (!htmlTouchGesture) return;
+    for (let i = 0; i < event.changedTouches.length; i++) {
+      if (event.changedTouches[i].identifier === htmlTouchGesture.id) {
+        htmlTouchGesture = null;
+        return;
+      }
+    }
+  };
+
   const onCanvasPointerMove = (event: PointerEvent): void => {
+    if (event.pointerType === 'touch') return;
     hasLastPointer = true;
     lastPointerX = event.clientX;
     lastPointerY = event.clientY;
     if (!htmlHost || !lastHtmlScene || !lastHtmlScene.html) return;
+    const imode = getStickerInteractMode();
+    if (imode !== 'sticker') {
+      syncHtmlHitState(null, lastHtmlScene);
+      if (imode === 'both' && bothMouseDrag && bothMouseDrag.pointerId === event.pointerId) {
+        const liveHit = hitTestHtmlSticker(event.clientX, event.clientY) ?? bothMouseDrag.hit;
+        const resolved = resolveHtmlElementAt(liveHit, event.clientX, event.clientY);
+        const targetEl = bothMouseDrag.targetEl ?? resolved?.el ?? null;
+        if (resolved) {
+          bothMouseDrag.lastFlatX = resolved.flatX;
+          bothMouseDrag.lastFlatY = resolved.flatY;
+        }
+        if (targetEl) dispatchHtmlPointer(targetEl, 'move', bothMouseDrag.lastFlatX, bothMouseDrag.lastFlatY, event.pointerType || 'mouse');
+      }
+      return;
+    }
     // Never mutate hit-testing mid-drag:
     // - If drag started on an HTML sticker, keep hitActive on across black seams until pointerup.
     // - If drag started on the black cube body / background, keep hitActive OFF so the cube drag
@@ -610,14 +947,21 @@ export function attachHtmlInCanvas(
   };
 
   const onCanvasPointerDown = (event: PointerEvent): void => {
+    if (event.pointerType === 'touch') return;
     hasLastPointer = true;
     lastPointerX = event.clientX;
     lastPointerY = event.clientY;
     if (!htmlHost || !lastHtmlScene || !lastHtmlScene.html) return;
+    const imode = getStickerInteractMode();
+    if (imode === 'cube') {
+      syncHtmlHitState(null, lastHtmlScene);
+      return;
+    }
     const hit = hitTestHtmlSticker(event.clientX, event.clientY);
     if (!hit) {
       htmlPointerDragging = false;
       cubePointerDragging = true;
+      bothMouseDrag = null;
       setHtmlKeyboardFocused(false);
       if (htmlShadow?.activeElement instanceof HTMLElement) {
         htmlShadow.activeElement.blur();
@@ -629,6 +973,28 @@ export function attachHtmlInCanvas(
       }
       return;
     }
+    if (imode === 'both') {
+      // Keep `#cube-html-sticker` out of native hit-testing so the cube receives the drag,
+      // and mirror pointer events into the HTML sticker simultaneously.
+      syncHtmlHitState(null, lastHtmlScene);
+      setHtmlKeyboardFocused(true);
+      if (event.button === 0) {
+        const resolved = resolveHtmlElementAt(hit, event.clientX, event.clientY);
+        if (resolved) {
+          dispatchHtmlPointer(resolved.el, 'down', resolved.flatX, resolved.flatY, event.pointerType || 'mouse');
+          bothMouseDrag = {
+            pointerId: event.pointerId,
+            startX: event.clientX,
+            startY: event.clientY,
+            hit,
+            targetEl: resolved.el,
+            lastFlatX: resolved.flatX,
+            lastFlatY: resolved.flatY,
+          };
+        }
+      }
+      return;
+    }
     cubePointerDragging = event.target !== htmlHost;
     htmlPointerDragging = event.target === htmlHost;
     setHtmlKeyboardFocused(true);
@@ -636,13 +1002,31 @@ export function attachHtmlInCanvas(
   };
 
   const onWindowPointerUp = (event: PointerEvent): void => {
+    if (event.pointerType === 'touch') return;
     hasLastPointer = true;
     lastPointerX = event.clientX;
     lastPointerY = event.clientY;
+    if (bothMouseDrag && bothMouseDrag.pointerId === event.pointerId) {
+      const b = bothMouseDrag;
+      bothMouseDrag = null;
+      if (getStickerInteractMode() === 'both' && b.targetEl) {
+        const resolved = resolveHtmlElementAt(b.hit, event.clientX, event.clientY);
+        const fx = resolved?.flatX ?? b.lastFlatX;
+        const fy = resolved?.flatY ?? b.lastFlatY;
+        dispatchHtmlPointer(b.targetEl, 'up', fx, fy, event.pointerType || 'mouse');
+        if (Math.hypot(event.clientX - b.startX, event.clientY - b.startY) <= 6) {
+          dispatchHtmlTapClick(b.targetEl, fx, fy);
+        }
+      }
+    }
     if (!htmlPointerDragging && !cubePointerDragging) return;
     htmlPointerDragging = false;
     cubePointerDragging = false;
     if (!htmlHost || !lastHtmlScene || !lastHtmlScene.html) return;
+    if (getStickerInteractMode() !== 'sticker') {
+      syncHtmlHitState(null, lastHtmlScene);
+      return;
+    }
     const hit = hitTestHtmlSticker(event.clientX, event.clientY);
     syncHtmlHitState(hit, lastHtmlScene);
   };
@@ -670,6 +1054,8 @@ export function attachHtmlInCanvas(
   };
 
   const onWindowKeyDown = (event: KeyboardEvent): void => {
+    const imode = getStickerInteractMode();
+    if (imode === 'cube') return;
     if (!active || !htmlHost || !lastHtmlScene?.html) return;
     if (event.metaKey || event.ctrlKey || event.altKey) return;
 
@@ -760,8 +1146,10 @@ export function attachHtmlInCanvas(
       target.scrollBy({ left: dx, top: dy, behavior: 'instant' });
     }
 
-    event.preventDefault();
-    event.stopImmediatePropagation();
+    if (imode === 'sticker') {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
     markHtmlDirty();
   };
 
@@ -875,6 +1263,8 @@ export function attachHtmlInCanvas(
   };
 
   const onCanvasWheel = (event: WheelEvent): void => {
+    const imode = getStickerInteractMode();
+    if (imode === 'cube') return;
     if (!mountedHtmlSettings?.scroll || !mountedHtmlScrollEl || event.ctrlKey || event.metaKey) return;
     const hit = hitTestHtmlSticker(event.clientX, event.clientY);
     if (!hit && !isOverCubeBody(event.clientX, event.clientY)) return;
@@ -906,8 +1296,10 @@ export function attachHtmlInCanvas(
     // Use `behavior: 'instant'` so CSS `html { scroll-behavior: smooth }` doesn't
     // restart a slow eased scroll animation on every wheel/trackpad tick.
     target.scrollBy({ left: dx, top: dy, behavior: 'instant' });
-    event.preventDefault();
-    event.stopPropagation();
+    if (imode === 'sticker') {
+      event.preventDefault();
+      event.stopPropagation();
+    }
     markHtmlDirty();
   };
 
@@ -1045,7 +1437,7 @@ export function attachHtmlInCanvas(
     // Keep the native interaction target strictly synced to the sticker under the pointer
     // (re-evaluating on cube motion so black body seams sliding under a stationary cursor
     // never leave `#cube-html-sticker` armed over the cube body, while leaving active drags untouched).
-    if (cubePointerDragging) {
+    if (getStickerInteractMode() !== 'sticker' || cubePointerDragging) {
       syncHtmlHitState(null, scene);
     } else if (!htmlPointerDragging && hasLastPointer) {
       const liveHit = hitTestHtmlSticker(lastPointerX, lastPointerY);
@@ -1180,10 +1572,25 @@ export function attachHtmlInCanvas(
     nextCanvas.addEventListener('pointerdown', onCanvasPointerDown, { capture: true });
     nextCanvas.addEventListener('pointerleave', onWindowPointerLeave);
     nextCanvas.addEventListener('wheel', onCanvasWheel, { capture: true, passive: false });
+    window.addEventListener('touchstart', onWindowTouchStart, { capture: true, passive: false });
+    window.addEventListener('touchmove', onWindowTouchMove, { capture: true, passive: false });
+    window.addEventListener('touchend', onWindowTouchEnd, { capture: true, passive: false });
+    window.addEventListener('touchcancel', onWindowTouchCancel, { capture: true, passive: false });
     window.addEventListener('pointerup', onWindowPointerUp, { capture: true });
     window.addEventListener('pointercancel', onWindowPointerUp, { capture: true });
     window.addEventListener('pointerdown', onWindowPointerDownOutside, { capture: true });
     window.addEventListener('keydown', onWindowKeyDown, { capture: true });
+    unsubInteractMode = onStickerInteractModeChange((imode) => {
+      htmlTouchGesture = null;
+      bothMouseDrag = null;
+      if (imode !== 'sticker' && lastHtmlScene) {
+        syncHtmlHitState(null, lastHtmlScene);
+      }
+      if (imode === 'cube') {
+        setHtmlKeyboardFocused(false);
+        if (htmlShadow?.activeElement instanceof HTMLElement) htmlShadow.activeElement.blur();
+      }
+    });
     syncSize();
 
     ro = new ResizeObserver(([entry]) => {
@@ -1221,6 +1628,12 @@ export function attachHtmlInCanvas(
     canvas.removeEventListener('pointerdown', onCanvasPointerDown, { capture: true });
     canvas.removeEventListener('pointerleave', onWindowPointerLeave);
     canvas.removeEventListener('wheel', onCanvasWheel, { capture: true });
+    unsubInteractMode?.();
+    unsubInteractMode = null;
+    window.removeEventListener('touchstart', onWindowTouchStart, { capture: true });
+    window.removeEventListener('touchmove', onWindowTouchMove, { capture: true });
+    window.removeEventListener('touchend', onWindowTouchEnd, { capture: true });
+    window.removeEventListener('touchcancel', onWindowTouchCancel, { capture: true });
     window.removeEventListener('pointerup', onWindowPointerUp, { capture: true });
     window.removeEventListener('pointercancel', onWindowPointerUp, { capture: true });
     window.removeEventListener('pointerdown', onWindowPointerDownOutside, { capture: true });

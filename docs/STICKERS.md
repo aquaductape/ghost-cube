@@ -88,7 +88,7 @@ When Chrome's `#canvas-draw-element` (HTML-in-Canvas) flag is enabled, the cube 
   - `scheme` (`light` | `dark` | `auto`): Base color scheme.
   - `reset` (`0` | `1`): Applies `box-sizing: border-box` and root margin reset.
 - **Isolation & Sharpness:** Mounted inside a Shadow DOM with CSS selector/unit rewriting and a scoped JS proxy (`src/textures/html-sticker-compat.ts`). Rendered via Chrome's `ctx.drawElementImage()` into quantized high-DPI offscreen snapshot buckets (`512` → `2560 px`) so small text stays Retina-sharp when zooming in.
-- **Input routing:** Pointer clicks, drags, wheel scrolls, and keyboard events over a sticker inverse-project through that sticker's `a..f` matrix into the live DOM (keyboard events like Arrow keys and Spacebar don't scroll the host page). Dragging the cube body orbits or twists the cube without triggering sticker clicks.
+- **Input routing:** Pointer clicks, drags, wheel scrolls, keyboard events, and single-finger mobile touches over a sticker inverse-project through that sticker's `a..f` matrix into the live DOM (keyboard events like Arrow keys and Spacebar don't scroll the host page; single-finger mobile swipes scroll when `scroll=1` or drag/click controls directly). Dragging the black cube body/seams, background, or using 2-finger pinch/orbit always controls the cube (configurable via **Interact**: `Sticker` / `Cube` / `Both`).
 - **Security:** Shared links containing HTML `<script>` or `on*` handlers are statically scanned in an inert `<template>` (`inspectHtmlStickerScripts`) and require explicit user approval (`SharedHtmlPrompt.tsx`) before running.
 
 ### 6. WebGL2 GLSL / Shadertoy Stickers
@@ -110,7 +110,7 @@ When Chrome's `#canvas-draw-element` (HTML-in-Canvas) flag is enabled, the cube 
 - **Gravity (`gravity`, `mixed`, `tilt`):**
   - Anchors world-down gravity to the cube's starting home view (`tilt` defaults to `31°`, adjustable from `-90°` to `90°`), so rotating the cube tilts liquids/scenes in real time.
   - **Mixed pieces (`mixed`):** Controls whether scrambled cubies adjust their shader gravity individually or keep their face-local gravity.
-- **Interaction:** Behaves like HTML stickers — pointer coords inverse-project into `iMouse`, keyboard events populate the `256×3` keyboard texture when focused, and dragging the cube body orbits/twists normally. Shared links need no XSS prompt because shaders execute purely on the GPU.
+- **Interaction:** Behaves like HTML stickers on both desktop and mobile — mouse and single-finger touch coords inverse-project into `iMouse`, keyboard events populate the `256×3` keyboard texture when focused, and dragging the black cube body/seams, background, or 2-finger pinch/orbit controls the cube normally (configurable via **Interact**: `Sticker` / `Cube` / `Both`). Shared links need no XSS prompt because shaders execute purely on the GPU.
 
 ### 7. Live Tab & Website Stickers
 Streams a live interactive web page directly onto the cube (`src/live-tab/`, `src/cast/`, `extension/`):
@@ -118,7 +118,7 @@ Streams a live interactive web page directly onto the cube (`src/live-tab/`, `sr
 - **Desktop Chrome (Tab Capture + Extension Bridge):**
   - Click **Live tab** to pick any open tab, or paste a website URL to switch the button to **Open Tab** (the **Ghost Cube Live Tab Bridge** extension opens the URL at index 0, animates a high-contrast blinking frame around its favicon + `▶`/`▷` title prefix so you can spot it immediately in Chrome's tab picker, binds it, and returns focus to Ghost Cube).
   - **Input forwarding modes:**
-    - **CDP (default):** Uses `chrome.debugger` (`Input.dispatch*` with `isTrusted: true`) for real hover, clicks, drags, typing, maps/WebGL, and **Square 1:1** (`900×900` CDP viewport override that temporarily restores widescreen if you click into the tab and snaps back to square when you leave).
+    - **CDP (default):** Uses `chrome.debugger` (`Input.dispatch*` with `isTrusted: true`) for real hover, clicks, drags, typing, maps/WebGL, and **Square 1:1** enabled by default (`900×900` CDP viewport override that temporarily restores widescreen if you click into the tab and snaps back to square when you leave).
     - **DOM:** Uses a lightweight `chrome.scripting` agent (`extension/target-dom-agent.js`) with no Chrome debugging banner.
   - **Scroll-axis latching:** Mirrors native macOS/iOS trackpad axis latching across client, extension, and remote server so vertical scrolling over horizontal `scroll-snap` carousels doesn't lock up.
 - **Mobile Chrome — 1-Way QR P2P Cast (zero backend):**
@@ -128,12 +128,12 @@ Streams a live interactive web page directly onto the cube (`src/live-tab/`, `sr
 - **Mobile Chrome — Companion Android Bridge (`android-bridge/`):**
   - Sideloaded Android Foreground Service app (`./android-bridge/build-apk.sh`, `adb install -r`) that hosts a hardware-accelerated Chromium `WebView` inside a private `VirtualDisplay` + `Presentation` (`240 dpi` / `1.5×`) backed by an `ImageReader`, so GPU layers, scrolling, animations, WebGL, and video keep rendering while **Mobile Chrome** stays in the foreground (no root, no Accessibility service, no overlay permission).
   - Serves `http://127.0.0.1:17420/__remote-browser/status` and `ws://127.0.0.1:17420/__remote-browser` with CORS + `Access-Control-Allow-Private-Network: true` so both `https://aquaductape.github.io/ghost-cube/` and `http://localhost:5173/` auto-discover and connect directly over loopback (re-probed automatically on `visibilitychange`/`focus`).
-  - Includes a persistent notification (`Sign in` / `Stop`), **Ghost Bridge** Quick Settings tile, `ghostcube-bridge://start|stop|signin` deep links (`Start Bridge` / `Sign in` buttons in Stickers), mobile **Type** bar (`Send` / `↵` / `⌫`), and full-screen interactive `WebView` reparenting with persistent cookies.
+  - Includes a persistent notification (`Sign in` / `Stop`), **Ghost Bridge** Quick Settings tile, `ghostcube-bridge://start|stop|signin` deep links (`Start Bridge` / `Sign in` buttons in Stickers), automatic soft-keyboard opening (via focus detection + hidden IME proxy in `src/live-tab/mobile-ime-proxy.ts`) that auto-hides the bottom menu while typing into any selected input field on the sticker, and full-screen interactive `WebView` reparenting with persistent cookies.
 - **Mobile Chrome — Local Remote Browser (optional):**
-  - `scripts/remote-browser-server.mjs` runs a local headless Chromium CDP server over WebSocket (`src/live-tab/remote-browser-client.ts`) for standalone mobile browsing over LAN or `adb`.
-- **Display controls:** `Apply to` (`Per face` / `Whole cube`), `Fit` (`Sticker edge` / `Body`), `Aspect` (`Cover` / `Contain` / `Stretch`), `Edge` (`Auto` / `Folded` / `Color`), `Viewport` (`Auto` / `Square`), plus `Switch`, `Freeze`, `Stop`, `←`/`↻` navigation, and remote `Type`/`Sign in`.
+  - `scripts/remote-browser-server.mjs` runs a local headless Chromium CDP server over WebSocket (`src/live-tab/remote-browser-client.ts`) for standalone mobile browsing over LAN or `adb` (with the same automatic soft-keyboard focus detection).
+- **Display controls:** `Apply to` (`Per face` / `Whole cube`), `Fit` (`Sticker edge` / `Body`), `Aspect` (`Cover` / `Contain` / `Stretch`), `Edge` (`Auto` / `Folded` / `Color`), `Viewport` (`Square` on by default), plus `Switch`, `Freeze`, `Stop`, `←`/`↻` navigation, and Android `Sign in`.
   - **Visibility toggle:** The **Live tab** / **Start Bridge** buttons in Stickers are hidden by default (`false`) and can be enabled under **Help → Settings → Show "Live tab" / "Start Bridge"** (joining a `#cast=` QR link or pasting a website URL still works).
-  - **Mobile compact mode:** On mobile viewports (`< 640px`), an active Live Tab menu collapses to **3 compact rows** (status + `More`/`Less` expand toggle, playback/nav actions, and URL/Type bar) so the cube stays unobstructed; tapping **More** expands `Color`, `Align faces`, `Edge`, `Apply`, `Fit`, `Aspect`, and `Viewport`.
+  - **Mobile compact mode:** On mobile viewports (`< 640px`), an active Live Tab menu collapses to **3 compact rows** (status + `More`/`Less` expand toggle, playback/nav actions, and URL/paste bar) so the cube stays unobstructed; tapping **More** expands `Color`, `Align faces`, `Edge`, `Apply`, `Fit`, `Aspect`, `Interact`, and `Viewport`. Single-finger touch taps and drags on visible stickers forward clicks and wheel scrolls (matching desktop behavior), tapping an editable field automatically opens the native soft keyboard and hides the bottom menu until dismissed, while seams, background, and 2-finger pinch/orbit remain cube gestures.
 
 ---
 
@@ -147,6 +147,10 @@ All sticker types share core surface options stored in `CustomTheme` (`src/rende
   - **Folded (`'folded'`):** Wraps the sticker pattern/video/shader seamlessly over the beveled sticker edge.
   - **Color (`#rrggbb[aa]`):** Custom solid or translucent edge accent.
 - **Logo decals (`logo`, `logoColor`, `logoFilmColor`, `logoOutline`):** Vector Meffert's / Adam decals composited cleanly on top of every sticker type (including HTML, Shaders, and Live Tabs).
+- **Interact mode (`Sticker` / `Cube` / `Both`, `src/state/app-settings.ts`):** Shown in the Stickers menu for interactive sticker types (**HTML**, **GLSL Shaders**, and **Live Tab**) on both desktop and mobile:
+  - **Sticker (default):** Touching, clicking, scrolling, or typing on stickers interacts with the sticker while black cube seams/body, empty background, and 2-finger pinch/orbit move the cube.
+  - **Cube:** Ignores sticker input completely so gestures anywhere on stickers twist, orbit, or zoom the cube.
+  - **Both:** Routes touches, clicks, drags, wheel scrolls, and keys to both the sticker and the cube simultaneously.
 
 ---
 

@@ -141,6 +141,17 @@ public final class LocalBridgeServer {
         }
     }
 
+    /** Push an arbitrary JSON control message (e.g. input-focus) to all connected WS clients. */
+    public void broadcastJson(JSONObject payload) {
+        if (payload == null || clients.isEmpty()) {
+            return;
+        }
+        String raw = payload.toString();
+        for (WsClient client : clients) {
+            client.enqueueText(raw);
+        }
+    }
+
     public int getStreamingClientCount() {
         int count = 0;
         for (WsClient client : clients) {

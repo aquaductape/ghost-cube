@@ -4,6 +4,7 @@
 import { Match, Switch, createMemo, onSettled, useContext } from 'solid-js';
 import type { VoidComponent } from 'solid-js';
 import { AppContext } from '../state/app-context';
+import { remoteKeyboardOpen } from '../state/app-settings';
 import { isMobileViewport, mobileTooltipPlacement } from '../state/picker-prefs';
 import { ColorsMenu } from './ColorsMenu';
 import { LogoMenu } from './LogoMenu';
@@ -20,9 +21,12 @@ export const BottomNav: VoidComponent = () => {
     theme.activePopover()?.kind === 'color'
   ));
 
+  const hiddenForRemoteKeyboard = createMemo(() => remoteKeyboardOpen());
+  const navHidden = createMemo(() => coveredByBottomPopover() || hiddenForRemoteKeyboard());
+
   onSettled(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || hiddenForRemoteKeyboard()) return;
       // Popovers listen in capture phase and stopImmediatePropagation when open.
       const view = theme.menuView();
       if (view === 'pins' || view === 'surface' || view === 'logo') {
@@ -42,10 +46,10 @@ export const BottomNav: VoidComponent = () => {
       aria-label="Puzzle controls"
       data-view={theme.menuView()}
       data-navigated={theme.navDirection() ?? undefined}
-      inert={cube.controlsHeld() || coveredByBottomPopover() || undefined}
+      inert={cube.controlsHeld() || navHidden() || undefined}
       class={[
-        'fixed left-1/2 bottom-[18px] -translate-x-1/2 w-max max-w-[calc(100vw-24px)] px-[14px] py-[9px] border border-line rounded-[14px] bg-panel backdrop-blur-[14px] shadow-[0_10px_30px_rgb(0_0_0/0.14)] max-sm:left-[8px] max-sm:right-[8px] max-sm:bottom-[8px] max-sm:translate-x-0 max-sm:w-auto max-sm:max-w-none max-sm:p-[8px]',
-        { 'invisible pointer-events-none': coveredByBottomPopover() },
+        'fixed left-1/2 bottom-[18px] -translate-x-1/2 w-max max-w-[calc(100vw-24px)] px-[14px] py-[9px] border border-line rounded-[14px] bg-panel backdrop-blur-[14px] shadow-[0_10px_30px_rgb(0_0_0/0.14)] max-sm:left-[8px] max-sm:right-[8px] max-sm:bottom-[8px] max-sm:translate-x-0 max-sm:w-auto max-sm:max-w-none max-sm:p-[8px] transition-[opacity,translate] duration-150',
+        { 'opacity-0 invisible pointer-events-none translate-y-[12px]': navHidden() },
       ]}
     >
       <Switch>

@@ -12,6 +12,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.InputType;
 import android.util.Log;
 import android.view.Display;
 import android.view.Gravity;
@@ -19,7 +20,10 @@ import android.view.Surface;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.JsPromptResult;
 import android.webkit.JsResult;
 import android.webkit.WebChromeClient;
@@ -48,6 +52,7 @@ public final class VirtualWebViewHost {
     public interface StateCallback {
         void onMetadataChanged(String url, String title, int width, int height, boolean squareViewport, int squareSize);
         void onError(String message);
+        void onInputFocusChanged(boolean editable, String inputType, String inputMode, String enterKeyHint, boolean multiline, int seq);
     }
 
     private final Context serviceContext;
@@ -76,6 +81,58 @@ public final class VirtualWebViewHost {
     private int vpHeight = BridgeState.DEFAULT_SQUARE_SIZE;
     private String currentUrl = "";
     private String currentTitle = "Android WebView";
+
+    private boolean editableFocused = false;
+    private String editableInputType = "";
+    private String editableInputMode = "";
+    private String editableEnterKeyHint = "";
+    private boolean editableMultiline = false;
+    private int editableFocusSeq = 0;
+    private int focusProbeToken = 0;
+
+    private static final String INSPECT_EDITABLE_EXPR =
+            "(() => {"
+            + "try {"
+            + "let el = document.activeElement;"
+            + "while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;"
+            + "if (!el) return { editable: false };"
+            + "const tag = (el.tagName || '').toLowerCase();"
+            + "const ce = Boolean(el.isContentEditable);"
+            + "const skip = { button:1, submit:1, reset:1, checkbox:1, radio:1, range:1, color:1, file:1, image:1, hidden:1 };"
+            + "const type = tag === 'input' ? String(el.type || 'text').toLowerCase() : '';"
+            + "const editable = ce || tag === 'textarea' || (tag === 'input' && !skip[type] && !el.disabled && !el.readOnly);"
+            + "if (!editable) return { editable: false };"
+            + "return {"
+            + "  editable: true,"
+            + "  inputType: type || (tag === 'textarea' ? 'textarea' : 'text'),"
+            + "  inputMode: el.getAttribute('inputmode') || '',"
+            + "  enterKeyHint: el.getAttribute('enterkeyhint') || '',"
+            + "  multiline: tag === 'textarea' || ce"
+            + "};"
+            + "} catch (e) { return { editable: false }; }"
+            + "})()";
+
+    private static final String INSTALL_FOCUS_OBSERVER_JS =
+            "(() => {"
+            + "if (window.__gcFocusInstalled) return;"
+            + "window.__gcFocusInstalled = true;"
+            + "let blurTimer = 0;"
+            + "const report = () => {"
+            + "  const b = window.__ghostCubeBridge;"
+            + "  if (!b || typeof b.onFocusChanged !== 'function') return;"
+            + "  const info = " + INSPECT_EDITABLE_EXPR + ";"
+            + "  if (info && info.editable) {"
+            + "    b.onFocusChanged(true, info.inputType || 'text', info.inputMode || '', info.enterKeyHint || '', Boolean(info.multiline));"
+            + "  } else {"
+            + "    b.onFocusChanged(false, '', '', '', false);"
+            + "  }"
+            + "};"
+            + "document.addEventListener('focusin', () => { clearTimeout(blurTimer); report(); }, true);"
+            + "document.addEventListener('focusout', () => { clearTimeout(blurTimer); blurTimer = setTimeout(report, 35); }, true);"
+            + "})();";
+
+    private static final String PROBE_EDITABLE_JSON_JS =
+            "JSON.stringify(" + INSPECT_EDITABLE_EXPR + ")";
 
     // Gentle repaint nudge right after navigation/resize so static pages always emit a fresh frame.
     private final Runnable repaintNudge = () -> {
@@ -238,6 +295,8 @@ public final class VirtualWebViewHost {
         cookies.setAcceptCookie(true);
         cookies.setAcceptThirdPartyCookies(wv, true);
 
+        wv.addJavascriptInterface(new FocusBridge(), "__ghostCubeBridge");
+
         wv.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
@@ -253,6 +312,8 @@ public final class VirtualWebViewHost {
 
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                focusProbeToken++;
+                emitInputFocus(false, "", "", "", false, false);
                 if (isHttpUrl(url)) {
                     currentUrl = url;
                     String host = extractHost(url);
@@ -274,6 +335,7 @@ public final class VirtualWebViewHost {
                 } else if (isHttpUrl(currentUrl)) {
                     currentTitle = extractHost(currentUrl);
                 }
+                installFocusObserver(view);
                 notifyMetadata();
                 scheduleRepaintNudges();
                 CookieManager.getInstance().flush();
@@ -434,8 +496,197 @@ public final class VirtualWebViewHost {
     public void dispatchInput(JSONObject msg) {
         mainHandler.post(() -> {
             if (released || !initialized || webView == null || attachedToActivity) return;
+            String kind = msg != null ? msg.optString("kind", "") : "";
+            if ("blur".equals(kind)) {
+                focusProbeToken++;
+                try {
+                    webView.evaluateJavascript(
+                            "(() => { try { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement; if (e && typeof e.blur === 'function') e.blur(); } catch (_) {} })()",
+                            null
+                    );
+                } catch (Throwable ignored) {
+                }
+                emitInputFocus(false, "", "", "", false, false);
+                return;
+            }
             inputInjector.dispatch(webView, msg, vpWidth, vpHeight);
+            if ("up".equals(kind)) {
+                scheduleTapFocusProbe();
+            } else if ("keydown".equals(kind)) {
+                String key = msg != null ? msg.optString("key", "") : "";
+                if ("Enter".equals(key) || "Escape".equals(key)) {
+                    scheduleKeyFocusProbe();
+                }
+            }
         });
+    }
+
+    private void installFocusObserver(WebView view) {
+        if (released || view == null) return;
+        try {
+            view.evaluateJavascript(INSTALL_FOCUS_OBSERVER_JS, null);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void scheduleTapFocusProbe() {
+        final int token = ++focusProbeToken;
+        mainHandler.postDelayed(() -> {
+            if (released || attachedToActivity || webView == null || token != focusProbeToken) return;
+            probeActiveEditable(token, true, true);
+        }, 55L);
+    }
+
+    private void scheduleKeyFocusProbe() {
+        final int token = ++focusProbeToken;
+        mainHandler.postDelayed(() -> {
+            if (released || attachedToActivity || webView == null || token != focusProbeToken) return;
+            probeActiveEditable(token, false, false);
+        }, 85L);
+    }
+
+    private void probeActiveEditable(int token, boolean fromTap, boolean allowFollowUp) {
+        if (released || attachedToActivity || webView == null || token != focusProbeToken) return;
+
+        // Native Chromium IME probe works even when the focused <input> is inside a cross-origin <iframe>.
+        boolean nativeEditable = false;
+        String nativeType = "text";
+        boolean nativeMultiline = false;
+        try {
+            EditorInfo ei = new EditorInfo();
+            InputConnection ic = webView.onCreateInputConnection(ei);
+            int cls = ei.inputType & InputType.TYPE_MASK_CLASS;
+            int var = ei.inputType & InputType.TYPE_MASK_VARIATION;
+            if (ic != null && cls != InputType.TYPE_NULL) {
+                nativeEditable = true;
+                if (cls == InputType.TYPE_CLASS_NUMBER) {
+                    nativeType = "number";
+                } else if (cls == InputType.TYPE_CLASS_PHONE) {
+                    nativeType = "tel";
+                } else if (var == InputType.TYPE_TEXT_VARIATION_PASSWORD
+                        || var == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+                        || var == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD) {
+                    nativeType = "password";
+                } else if (var == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+                        || var == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS) {
+                    nativeType = "email";
+                } else if (var == InputType.TYPE_TEXT_VARIATION_URI) {
+                    nativeType = "url";
+                }
+                nativeMultiline = (ei.inputType & InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0;
+            }
+        } catch (Throwable ignored) {
+        }
+
+        final boolean fNativeEditable = nativeEditable;
+        final String fNativeType = nativeType;
+        final boolean fNativeMultiline = nativeMultiline;
+
+        try {
+            webView.evaluateJavascript(PROBE_EDITABLE_JSON_JS, raw -> {
+                if (released || attachedToActivity || webView == null || token != focusProbeToken) return;
+                boolean jsEditable = false;
+                String jsType = "";
+                String jsMode = "";
+                String jsHint = "";
+                boolean jsMulti = false;
+                if (raw != null && !"null".equals(raw)) {
+                    try {
+                        // evaluateJavascript wraps string return values in JSON quotes.
+                        String jsonStr = raw;
+                        if (jsonStr.length() >= 2 && jsonStr.charAt(0) == '"' && jsonStr.charAt(jsonStr.length() - 1) == '"') {
+                            jsonStr = new JSONObject("{\"v\":" + jsonStr + "}").optString("v", "");
+                        }
+                        if (!jsonStr.isEmpty()) {
+                            JSONObject info = new JSONObject(jsonStr);
+                            jsEditable = info.optBoolean("editable", false);
+                            jsType = info.optString("inputType", "");
+                            jsMode = info.optString("inputMode", "");
+                            jsHint = info.optString("enterKeyHint", "");
+                            jsMulti = info.optBoolean("multiline", false);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+
+                if (jsEditable) {
+                    emitInputFocus(true, jsType.isEmpty() ? "text" : jsType, jsMode, jsHint, jsMulti, fromTap);
+                } else if (fNativeEditable) {
+                    emitInputFocus(true, fNativeType, "", "", fNativeMultiline, fromTap);
+                } else {
+                    emitInputFocus(false, "", "", "", false, false);
+                    if (allowFollowUp) {
+                        // Some sites (YouTube/Wikipedia/storefronts) open & focus a search input on click asynchronously.
+                        mainHandler.postDelayed(() -> {
+                            if (released || attachedToActivity || webView == null || token != focusProbeToken) return;
+                            probeActiveEditable(token, true, false);
+                        }, 130L);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+            if (fNativeEditable) {
+                emitInputFocus(true, fNativeType, "", "", fNativeMultiline, fromTap);
+            }
+        }
+    }
+
+    private void emitInputFocus(
+            boolean editable,
+            String inputType,
+            String inputMode,
+            String enterKeyHint,
+            boolean multiline,
+            boolean forceBump
+    ) {
+        String normType = editable ? (inputType != null ? inputType : "text") : "";
+        String normMode = editable ? (inputMode != null ? inputMode : "") : "";
+        String normHint = editable ? (enterKeyHint != null ? enterKeyHint : "") : "";
+        boolean normMulti = editable && multiline;
+
+        boolean changed = (editable != editableFocused)
+                || !normType.equals(editableInputType)
+                || !normMode.equals(editableInputMode)
+                || !normHint.equals(editableEnterKeyHint)
+                || (normMulti != editableMultiline);
+
+        if (!changed && !(editable && forceBump)) {
+            return;
+        }
+
+        editableFocused = editable;
+        editableInputType = normType;
+        editableInputMode = normMode;
+        editableEnterKeyHint = normHint;
+        editableMultiline = normMulti;
+        editableFocusSeq++;
+
+        if (stateCallback != null) {
+            stateCallback.onInputFocusChanged(
+                    editableFocused,
+                    editableInputType,
+                    editableInputMode,
+                    editableEnterKeyHint,
+                    editableMultiline,
+                    editableFocusSeq
+            );
+        }
+    }
+
+    private final class FocusBridge {
+        @JavascriptInterface
+        public void onFocusChanged(
+                boolean editable,
+                String inputType,
+                String inputMode,
+                String enterKeyHint,
+                boolean multiline
+        ) {
+            mainHandler.post(() -> {
+                if (released || attachedToActivity) return;
+                emitInputFocus(editable, inputType, inputMode, enterKeyHint, multiline, false);
+            });
+        }
     }
 
     /**
@@ -460,6 +711,8 @@ public final class VirtualWebViewHost {
             detachWebViewFromParent();
             frameTransport.setActive(false);
             inputInjector.reset();
+            focusProbeToken++;
+            emitInputFocus(false, "", "", "", false, false);
 
             webViewContext.setBaseContext(activity);
             webView.setVirtualPresentationMode(false);

@@ -4,7 +4,7 @@
 //   - 'dom' mode: chrome.scripting content agent (no Chrome debugging banner)
 //   - 'cdp' mode: chrome.debugger CDP Input.dispatch* (full native isTrusted:true fidelity)
 
-const VERSION = '0.4.2';
+const VERSION = '0.4.3';
 const MODE_STORAGE_KEY = 'ghost-live-input-mode-v2';
 const CAST_APP_URL_KEY = 'ghost-cast-app-url-v1';
 const DEFAULT_CAST_APP_URL = 'https://aquaductape.github.io/ghost-cube/';
@@ -41,7 +41,7 @@ let boundTabId = null;
 let streamingActive = false;
 let cdpAttachedTabId = null;
 let cdpAttaching = null;
-let squareViewport = false;
+let squareViewport = true;
 let squareViewportSize = SQUARE_VIEWPORT_DEFAULT_SIZE;
 let squareAppliedTabId = null;
 let squareAppliedSize = 0;
@@ -656,6 +656,9 @@ async function handleActiveHighlightTabUpdate(tabId, changeInfo) {
 chrome.storage.local.get([MODE_STORAGE_KEY]).then((res) => {
   if (res[MODE_STORAGE_KEY] === 'dom' || res[MODE_STORAGE_KEY] === 'cdp') {
     inputMode = res[MODE_STORAGE_KEY];
+    if (inputMode === 'dom' && !streamingActive) {
+      squareViewport = false;
+    }
   }
 }).catch(() => {});
 

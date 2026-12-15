@@ -8,7 +8,7 @@
   let castHost = null;
   let activeMeta = {
     label: 'Desktop tab',
-    squareViewport: false,
+    squareViewport: true,
     squareSize: 900,
     canInput: true,
     canSquare: true,
