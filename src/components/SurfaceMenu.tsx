@@ -50,6 +50,8 @@ import { CheckIcon, ChevronDownIcon, ChevronLeftIcon, CloseIcon, ExternalLinkIco
 import { BTN_BASE, BTN_COLOR_PICK, BTN_ICON, BTN_PILL, BTN_PRESSED, ariaBool } from '../ui/styles';
 
 import { LazyInsetGradientForm } from './editors/lazy-editors';
+import { LiveSourceDialog } from './LiveSourceDialog';
+import type { LiveSourceDialogRequest } from './LiveSourceDialog';
 
 const BTN_LIVE_SM = `${BTN_BASE} ${BTN_PRESSED} inline-flex items-center justify-center h-[30px] max-sm:h-[34px] px-[8px] max-sm:px-[11px] text-[0.76rem] max-sm:text-[0.84rem] font-[550] whitespace-nowrap flex-none`;
 const BTN_LIVE_MD = `${BTN_BASE} ${BTN_PRESSED} inline-flex items-center justify-center h-[34px] px-[9px] max-sm:px-[8px] text-[0.78rem] max-sm:text-[0.78rem] font-[550] whitespace-nowrap flex-none`;
@@ -91,9 +93,12 @@ export const SurfaceMenu: VoidComponent = () => {
   const [liveStatus, setLiveStatus] = createSignal(engine.liveTabHost.getStatus());
   const [liveBridge, setLiveBridge] = createSignal(engine.liveTabHost.bridge.getState());
   const [pendingWebsiteUrl, setPendingWebsiteUrl] = createSignal<{ url: string; host: string } | null>(null);
+  const [sourceDialog, setSourceDialog] = createSignal<LiveSourceDialogRequest | null>(null);
+  const [startingSource, setStartingSource] = createSignal<'remote' | 'capture' | null>(null);
   const [mobileLiveExpanded, setMobileLiveExpanded] = createSignal(false);
   const bridgeProbeTimers: number[] = [];
   const liveAvailable = createMemo(() => liveSupported || liveStatus().remoteAvailable || liveStatus().active);
+  const canChooseLiveSource = createMemo(() => liveSupported && liveStatus().remoteAvailable);
   const isAndroidBridge = createMemo(() => liveStatus().remoteBackend === 'android-webview');
 
   const isStickers = createMemo(() => theme.surfaceTarget() === 'stickers');
@@ -140,22 +145,98 @@ export const SurfaceMenu: VoidComponent = () => {
 
   const startLiveTab = async (): Promise<void> => {
     setInvalidInput(false);
-    const ok = await engine.liveTabHost.start();
-    if (ok) {
-      setPendingWebsiteUrl(null);
-      cube.say('Live tab active.');
+    setStartingSource(liveSupported ? 'capture' : 'remote');
+    try {
+      const ok = await engine.liveTabHost.start();
+      if (ok) {
+        setPendingWebsiteUrl(null);
+        if (pasteEl && document.activeElement === pasteEl) pasteEl.blur();
+        cube.say('Live tab active.');
+      }
+    } finally {
+      setStartingSource(null);
     }
   };
 
-  const openWebsiteTab = async (site: { url: string; host: string }): Promise<void> => {
+  const startRemoteTab = async (site?: { readonly url: string; readonly host: string } | null): Promise<void> => {
     setInvalidInput(false);
-    const ok = await engine.liveTabHost.startFromUrl(site.url);
-    if (ok) {
-      setPendingWebsiteUrl(null);
-      setLocalDraft('');
-      if (pasteEl) pasteEl.value = '';
-      cube.say(`Live tab: ${site.host}`);
+    setStartingSource('remote');
+    try {
+      const ok = await engine.liveTabHost.startRemote(site?.url);
+      if (ok) {
+        setPendingWebsiteUrl(null);
+        if (site) {
+          setLocalDraft('');
+          if (pasteEl) {
+            pasteEl.value = '';
+            if (document.activeElement === pasteEl) pasteEl.blur();
+          }
+          cube.say(`Remote browser: ${site.host}`);
+        } else {
+          if (pasteEl && document.activeElement === pasteEl) pasteEl.blur();
+          cube.say('Remote browser active.');
+        }
+      }
+    } finally {
+      setStartingSource(null);
     }
+  };
+
+  const openWebsiteTab = async (
+    site: { readonly url: string; readonly host: string },
+    opts?: { forceCapture?: boolean },
+  ): Promise<void> => {
+    setInvalidInput(false);
+    if (opts?.forceCapture && liveStatus().transport === 'remote') {
+      engine.liveTabHost.stop();
+    }
+    setStartingSource(opts?.forceCapture || (liveSupported && !isRemoteLive()) ? 'capture' : 'remote');
+    try {
+      const ok = await engine.liveTabHost.startFromUrl(site.url);
+      if (ok) {
+        setPendingWebsiteUrl(null);
+        setLocalDraft('');
+        if (pasteEl) {
+          pasteEl.value = '';
+          if (document.activeElement === pasteEl) pasteEl.blur();
+        }
+        cube.say(`Live tab: ${site.host}`);
+      }
+    } finally {
+      setStartingSource(null);
+    }
+  };
+
+  const requestStartLiveTab = (): void => {
+    if (canChooseLiveSource()) {
+      setSourceDialog({ site: null });
+      return;
+    }
+    void startLiveTab();
+  };
+
+  const requestOpenWebsiteTab = (site: { url: string; host: string }): void => {
+    if (!liveActive() && canChooseLiveSource()) {
+      setSourceDialog({ site });
+      return;
+    }
+    void openWebsiteTab(site);
+  };
+
+  const handleSelectLiveSource = (
+    source: 'remote' | 'capture',
+    site: { readonly url: string; readonly host: string } | null,
+  ): void => {
+    setSourceDialog(null);
+    if (source === 'remote') {
+      void startRemoteTab(site);
+      return;
+    }
+    if (site) {
+      void openWebsiteTab(site, { forceCapture: true });
+      return;
+    }
+    void startLiveTab();
   };
 
   const clearBridgeProbeTimers = (): void => {
@@ -273,7 +354,7 @@ export const SurfaceMenu: VoidComponent = () => {
     ({ stickers, wantLive }) => {
       if (stickers && wantLive) {
         void engine.liveTabHost.preload().then(() => {
-          if (!liveSupported) void engine.liveTabHost.refreshRemoteAvailability();
+          void engine.liveTabHost.refreshRemoteAvailability();
         });
       }
     },
@@ -282,7 +363,7 @@ export const SurfaceMenu: VoidComponent = () => {
   createEffect(
     () => liveActive(),
     (active) => {
-      if (!active && mobileLiveExpanded()) {
+      if (!active) {
         setMobileLiveExpanded(false);
       }
     },
@@ -639,8 +720,12 @@ export const SurfaceMenu: VoidComponent = () => {
                       type="button"
                       id="surface-live-tab-switch"
                       class={BTN_LIVE_MD}
-                      title="Pick a different browser tab, window, or screen"
-                      onClick={() => void startLiveTab()}
+                      title={
+                        canChooseLiveSource()
+                          ? 'Choose live source (Remote browser or Browser tab)'
+                          : 'Pick a different browser tab, window, or screen'
+                      }
+                      onClick={() => requestStartLiveTab()}
                     >
                       Switch
                     </button>
@@ -698,6 +783,17 @@ export const SurfaceMenu: VoidComponent = () => {
                   >
                     ↻
                   </button>
+                  <Show when={isRemoteLive() && liveSupported && !isAndroidBridge()}>
+                    <button
+                      type="button"
+                      id="surface-live-tab-switch"
+                      class={BTN_LIVE_MD}
+                      title="Switch live source (Remote browser or Browser tab)"
+                      onClick={() => requestStartLiveTab()}
+                    >
+                      Switch
+                    </button>
+                  </Show>
                   <Show when={isRemoteLive() && isAndroidBridge()}>
                     <button
                       type="button"
@@ -1614,7 +1710,7 @@ export const SurfaceMenu: VoidComponent = () => {
                 const site = isStickers() ? parseLiveWebsiteUrl(val) : null;
                 if (site) {
                   setPendingWebsiteUrl(site);
-                  void openWebsiteTab(site);
+                  requestOpenWebsiteTab(site);
                   return;
                 }
                 applySurfaceCode(val, { commit: true });
@@ -1813,11 +1909,13 @@ export const SurfaceMenu: VoidComponent = () => {
                 title={
                   liveActive()
                     ? 'Stop live tab capture'
-                    : liveSupported
-                      ? 'Stream a live browser tab onto stickers'
-                      : isAndroidBridge()
-                        ? 'Stream a live website from the local Android Bridge (127.0.0.1:17420)'
-                        : 'Stream a live website from the local headless browser server'
+                    : canChooseLiveSource()
+                      ? 'Choose live source: Remote browser (no banners) or Browser tab'
+                      : liveSupported
+                        ? 'Stream a live browser tab onto stickers'
+                        : isAndroidBridge()
+                          ? 'Stream a live website from the local Android Bridge (127.0.0.1:17420)'
+                          : 'Stream a live website from the local headless browser server'
                 }
                 class={[
                   'inline-flex items-center justify-center gap-[5px] flex-none h-[34px] px-[10px] border rounded-[8px] bg-well text-ink text-[0.78rem] font-medium whitespace-nowrap cursor-pointer transition-[border-color,background-color,box-shadow] duration-150 hover:bg-surface hover:border-line-strong focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 disabled:opacity-60 disabled:cursor-wait',
@@ -1830,7 +1928,7 @@ export const SurfaceMenu: VoidComponent = () => {
                     engine.liveTabHost.stop();
                     cube.say('Live tab stopped.');
                   } else {
-                    void startLiveTab();
+                    requestStartLiveTab();
                   }
                 }}
               >
@@ -1849,7 +1947,7 @@ export const SurfaceMenu: VoidComponent = () => {
                 </Show>
                 <span>
                   <Show when={liveStatus().state === 'starting'} fallback={liveActive() ? 'Live' : 'Live tab'}>
-                    {liveSupported ? 'Picking' : 'Opening'}<span class="animated-ellipsis" aria-hidden="true"><span>.</span><span>.</span><span>.</span></span>
+                    {startingSource() === 'remote' || !liveSupported ? 'Opening' : 'Picking'}<span class="animated-ellipsis" aria-hidden="true"><span>.</span><span>.</span><span>.</span></span>
                   </Show>
                 </span>
               </button>
@@ -1863,17 +1961,19 @@ export const SurfaceMenu: VoidComponent = () => {
                 title={
                   isRemoteLive()
                     ? `Navigate remote tab to ${site().host}`
-                    : !liveSupported
-                      ? (isAndroidBridge()
-                        ? `Stream ${site().host} via local Android Bridge`
-                        : `Stream ${site().host} via local remote browser server`)
-                      : liveActive() && liveBridge().connected && liveBridge().boundTab
-                        ? `Navigate live tab to ${site().host}`
-                        : `Open ${site().host}, bind input, and pick tab to capture`
+                    : !liveActive() && canChooseLiveSource()
+                      ? `Choose source to open ${site().host} (Remote browser or Browser tab)`
+                      : !liveSupported
+                        ? (isAndroidBridge()
+                          ? `Stream ${site().host} via local Android Bridge`
+                          : `Stream ${site().host} via local remote browser server`)
+                        : liveActive() && liveBridge().connected && liveBridge().boundTab
+                          ? `Navigate live tab to ${site().host}`
+                          : `Open ${site().host}, bind input, and pick tab to capture`
                 }
                 class="inline-flex items-center justify-center gap-[5px] flex-none h-[34px] px-[10px] border border-accent/65 rounded-[8px] bg-surface text-ink text-[0.78rem] font-medium whitespace-nowrap cursor-pointer shadow-[0_0_0_1px_color-mix(in_srgb,var(--accent)_25%,transparent)] transition-[border-color,background-color,box-shadow] duration-150 hover:border-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 disabled:opacity-60 disabled:cursor-wait"
                 onPointerDown={(e) => e.preventDefault()}
-                onClick={() => void openWebsiteTab(site())}
+                onClick={() => requestOpenWebsiteTab(site())}
               >
                 <ExternalLinkIcon class="w-[13px] h-[13px] flex-none text-accent" />
                 <span>
@@ -1886,6 +1986,13 @@ export const SurfaceMenu: VoidComponent = () => {
           </Show>
         </Show>
       </div>
+
+      <LiveSourceDialog
+        request={sourceDialog()}
+        activeTransport={liveActive() ? liveStatus().transport : null}
+        onSelect={handleSelectLiveSource}
+        onClose={() => setSourceDialog(null)}
+      />
     </div>
   );
 };

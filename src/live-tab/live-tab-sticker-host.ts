@@ -130,6 +130,28 @@ type TrackSettingsExt = MediaTrackSettings & {
   displaySurface?: string;
 };
 
+interface MediaStreamTrackProcessorExt {
+  readonly readable: ReadableStream<VideoFrame>;
+}
+
+type MediaStreamTrackProcessorCtor = new (options: {
+  track: MediaStreamTrack;
+  maxBufferSize?: number;
+}) => MediaStreamTrackProcessorExt;
+
+function getTrackProcessorCtor(): MediaStreamTrackProcessorCtor | null {
+  const ctor = (globalThis as unknown as { MediaStreamTrackProcessor?: MediaStreamTrackProcessorCtor })
+    .MediaStreamTrackProcessor;
+  return typeof ctor === 'function' ? ctor : null;
+}
+
+function getVideoFrameDims(frame: VideoFrame): { w: number; h: number } {
+  return {
+    w: frame.displayWidth || frame.codedWidth || 0,
+    h: frame.displayHeight || frame.codedHeight || 0,
+  };
+}
+
 function describeCaptureTrack(track: MediaStreamTrack | undefined): string {
   if (!track) return 'Live tab';
   const rawLabel = (track.label || '').trim();
@@ -206,6 +228,18 @@ export function attachLiveTabStickerHost(
   let stream: MediaStream | null = null;
   let videoTrack: MediaStreamTrack | null = null;
   let video: HTMLVideoElement | null = null;
+  // Direct WebCodecs/Insertable-Streams frame reader (Chrome 94+): pulls GPU-backed
+  // `VideoFrame`s straight from the `MediaStreamTrack` with `maxBufferSize: 1`,
+  // bypassing `<video>` / `WebMediaPlayerMSCompositor` / detached-video 250ms idle
+  // timers so scroll wakeups after >=1s of stillness paint on the very first frame.
+  let trackReader: ReadableStreamDefaultReader<VideoFrame> | null = null;
+  let trackPumpGen = 0;
+  let liveFrame: VideoFrame | null = null;
+  let lastVisibleAt = 0;
+  let pendingHiddenPaint = false;
+  let lastPaintedSquare = false;
+  let lastStreamFrameW = 0;
+  let lastStreamFrameH = 0;
   let freezeCanvas: HTMLCanvasElement | null = null;
   let freezeCtx: CanvasRenderingContext2D | null = null;
   let vfcHandle: number | null = null;
@@ -376,6 +410,32 @@ export function attachLiveTabStickerHost(
     altKey: boolean;
     metaKey: boolean;
   } | null = null;
+
+  const stealHostFocus = (): void => {
+    const active = document.activeElement;
+    if (
+      active instanceof Element
+      && (active.id === 'live-tab-ime-input' || active.id === 'live-tab-ime-textarea')
+    ) {
+      return;
+    }
+    const stage = getStageElement();
+    if (active === stage) return;
+    if (
+      (active instanceof HTMLElement || active instanceof SVGElement)
+      && active !== document.body
+      && active !== document.documentElement
+    ) {
+      try { active.blur(); } catch { /* ignore */ }
+    }
+    // Move DOM focus onto the non-editable cube stage (`tabindex="-1"`) rather than
+    // leaving `document.activeElement === document.body`, so Chromium/WebView never
+    // snaps focus back to a previously active `<textarea>` on the next keystroke.
+    if (stage instanceof HTMLElement || stage instanceof SVGElement) {
+      if (!stage.hasAttribute('tabindex')) stage.setAttribute('tabindex', '-1');
+      try { stage.focus({ preventScroll: true }); } catch { /* ignore */ }
+    }
+  };
 
   const sendForwardInput = (event: RemoteBrowserInputEvent): void => {
     if (transport === 'remote') {
@@ -659,6 +719,29 @@ export function attachLiveTabStickerHost(
     return isHostCanvasActive() && hostCanvas ? hostCanvas : svg;
   };
 
+  const stopTrackPump = (): void => {
+    trackPumpGen++;
+    const reader = trackReader;
+    trackReader = null;
+    if (reader) {
+      void reader.cancel().catch(() => {});
+    }
+    const prev = liveFrame;
+    liveFrame = null;
+    if (prev) {
+      try { prev.close(); } catch { /* ignore */ }
+    }
+  };
+
+  const attachHiddenVideoElement = (el: HTMLVideoElement): void => {
+    // Keep fallback `<video>` attached to the DOM (1×1 visually invisible) so
+    // browsers keep it in the active compositor tree instead of throttling rVFC.
+    el.setAttribute('aria-hidden', 'true');
+    el.tabIndex = -1;
+    el.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0.001;pointer-events:none;z-index:-1;';
+    try { document.body?.appendChild(el); } catch { /* ignore */ }
+  };
+
   const cancelFramePump = (): void => {
     if (vfcHandle !== null && video?.cancelVideoFrameCallback) {
       try { video.cancelVideoFrameCallback(vfcHandle); } catch { /* ignore */ }
@@ -691,11 +774,19 @@ export function attachLiveTabStickerHost(
     if (castSquareCheckRetries >= 2) return;
     castSquareCheckTimer = window.setTimeout(() => {
       castSquareCheckTimer = 0;
-      if (disposed || transport !== 'cast' || state !== 'live' || !remoteSquareViewport || !castCanSquare || !castReceiver || !video) {
+      if (
+        disposed
+        || transport !== 'cast'
+        || state !== 'live'
+        || !remoteSquareViewport
+        || !castCanSquare
+        || !castReceiver
+        || (!video && !liveFrame && !trackReader)
+      ) {
         return;
       }
-      const vw = video.videoWidth;
-      const vh = video.videoHeight;
+      const vw = videoW || video?.videoWidth || 0;
+      const vh = videoH || video?.videoHeight || 0;
       if (vw > 0 && vh > 0 && Math.abs(vw - vh) > Math.max(vw, vh) * 0.06) {
         castSquareCheckRetries++;
         castReceiver.setSquareViewport(true, remoteSquareSize, true);
@@ -782,10 +873,12 @@ export function attachLiveTabStickerHost(
     return maxUseful;
   };
 
+  const isRoughlySquare = (w: number, h: number): boolean => (
+    w > 0 && h > 0 && Math.abs(w - h) <= Math.max(w, h) * 0.06
+  );
+
   const ensureRawStage = (
     src: CanvasImageSource,
-    srcW: number,
-    srcH: number,
     targetW: number,
     targetH: number,
     seq: number,
@@ -813,7 +906,7 @@ export function attachLiveTabStickerHost(
     rawStageCtx.setTransform(1, 0, 0, 1, 0, 0);
     rawStageCtx.imageSmoothingEnabled = true;
     rawStageCtx.imageSmoothingQuality = 'high';
-    rawStageCtx.drawImage(src, 0, 0, srcW, srcH, 0, 0, rw, rh);
+    rawStageCtx.drawImage(src, 0, 0, rw, rh);
     rawStageSeq = seq;
     rawStagePaused = isPaused;
     rawStageW = rw;
@@ -866,7 +959,7 @@ export function attachLiveTabStickerHost(
       const scale = Math.min(1, targetFacePx / cellMax);
       const tileInnerW = Math.max(16, Math.round(cellSrcW * scale));
       const tileInnerH = Math.max(16, Math.round(cellSrcH * scale));
-      const raw = ensureRawStage(src, srcW, srcH, tileInnerW * 3, tileInnerH * 2, seq, isPaused);
+      const raw = ensureRawStage(src, tileInnerW * 3, tileInnerH * 2, seq, isPaused);
       if (!raw) return null;
 
       const padX = Math.max(2, Math.round(tileInnerW * (VIDEO_EDGE_BLEED / STICKER_TEX_SIZE)));
@@ -938,9 +1031,9 @@ export function attachLiveTabStickerHost(
       if (letterboxed) {
         stageCtx.fillStyle = '#16181f';
         stageCtx.fillRect(0, 0, totalSize, totalSize);
-        stageCtx.drawImage(src, 0, 0, srcW, srcH, dx, dy, dw, dh);
+        stageCtx.drawImage(src, dx, dy, dw, dh);
       } else {
-        stageCtx.drawImage(src, 0, 0, srcW, srcH, dx, dy, dw, dh);
+        stageCtx.drawImage(src, dx, dy, dw, dh);
         const ix0 = Math.max(0, Math.ceil(dx));
         const ix1 = Math.min(totalSize, Math.floor(dx + dw));
         const iy0 = Math.max(0, Math.ceil(dy));
@@ -1092,6 +1185,17 @@ export function attachLiveTabStickerHost(
       const prepared = ensurePreparedBlit(remoteFrame, remoteFrame.width, remoteFrame.height, videoFrameSeq, false);
       return makeOverlaySource(remoteFrame, remoteFrame.width, remoteFrame.height, prepared);
     }
+    if ((state === 'live' || state === 'paused') && liveFrame) {
+      const { w, h } = getVideoFrameDims(liveFrame);
+      if (w > 0 && h > 0) {
+        const prepared = ensurePreparedBlit(liveFrame, w, h, videoFrameSeq, false);
+        return makeOverlaySource(prepared ? prepared.canvas : liveFrame, w, h, prepared);
+      }
+    }
+    if (state === 'live' && freezeCanvas && freezeCanvas.width > 0 && freezeCanvas.height > 0) {
+      const prepared = ensurePreparedBlit(freezeCanvas, freezeCanvas.width, freezeCanvas.height, freezeFrameSeq, true);
+      return makeOverlaySource(freezeCanvas, freezeCanvas.width, freezeCanvas.height, prepared);
+    }
     if (
       (state === 'live' || state === 'paused')
       && video
@@ -1166,6 +1270,130 @@ export function attachLiveTabStickerHost(
     }
   };
 
+  const startTrackPumpLoop = (
+    reader: ReadableStreamDefaultReader<VideoFrame>,
+    track: MediaStreamTrack,
+    pendingFirstRead: Promise<ReadableStreamReadResult<VideoFrame>> | null = null,
+  ): void => {
+    const gen = ++trackPumpGen;
+    trackReader = reader;
+    void (async () => {
+      let nextPromise = pendingFirstRead;
+      try {
+        while (!disposed && gen === trackPumpGen && videoTrack === track && trackReader === reader) {
+          const result = await (nextPromise ?? reader.read());
+          nextPromise = null;
+          const frame = result.value;
+          if (result.done || !frame) break;
+          if (disposed || gen !== trackPumpGen || videoTrack !== track || trackReader !== reader) {
+            try { frame.close(); } catch { /* ignore */ }
+            break;
+          }
+          if (state === 'paused') {
+            try { frame.close(); } catch { /* ignore */ }
+            continue;
+          }
+          const { w, h } = getVideoFrameDims(frame);
+          if (w <= 0 || h <= 0) {
+            try { frame.close(); } catch { /* ignore */ }
+            continue;
+          }
+          lastStreamFrameW = w;
+          lastStreamFrameH = h;
+          const hidden = document.visibilityState === 'hidden';
+          const frameIsSquare = isRoughlySquare(w, h);
+          const squareExpected = transport === 'capture'
+            && displaySurface === 'browser'
+            && bridge.getState().squareViewport
+            && lastPaintedSquare;
+          const inReturnGrace = !hidden && lastVisibleAt > 0 && (performance.now() - lastVisibleAt) < 450;
+          if (squareExpected && !frameIsSquare && (hidden || inReturnGrace)) {
+            // Skip transient widescreen frames emitted while visiting the captured tab or
+            // during the ~90-150ms Square 1:1 re-apply window upon returning to Ghost Cube.
+            try { frame.close(); } catch { /* ignore */ }
+            continue;
+          }
+          const prev = liveFrame;
+          liveFrame = frame;
+          if (prev) {
+            try { prev.close(); } catch { /* ignore */ }
+          }
+          if (freezeCanvas) {
+            freezeCanvas = null;
+            freezeCtx = null;
+          }
+          videoFrameSeq++;
+          if (w !== videoW || h !== videoH) {
+            videoW = w;
+            videoH = h;
+            notifyStatus();
+          }
+          if (hidden) {
+            pendingHiddenPaint = true;
+            continue;
+          }
+          pendingHiddenPaint = false;
+          lastPaintedSquare = frameIsSquare;
+          paintOverlayOrHost(true);
+          notifySnapshot();
+        }
+      } catch {
+        // Stream ended or canceled during stop/switch.
+      } finally {
+        if (trackReader === reader) {
+          trackReader = null;
+        }
+      }
+    })();
+  };
+
+  const openTrackFrameReader = async (
+    track: MediaStreamTrack,
+    firstFrameTimeoutMs: number,
+  ): Promise<{
+    reader: ReadableStreamDefaultReader<VideoFrame>;
+    initialFrame: VideoFrame | null;
+    pendingFirstRead: Promise<ReadableStreamReadResult<VideoFrame>> | null;
+  } | null> => {
+    const Processor = getTrackProcessorCtor();
+    if (!Processor) return null;
+    let reader: ReadableStreamDefaultReader<VideoFrame>;
+    try {
+      const processor = new Processor({ track, maxBufferSize: 1 });
+      reader = processor.readable.getReader();
+    } catch {
+      return null;
+    }
+
+    const firstRead = reader.read();
+    let timer = 0;
+    const outcome = await Promise.race([
+      firstRead.then(
+        (res) => ({ kind: 'read' as const, res }),
+        () => ({ kind: 'err' as const }),
+      ),
+      new Promise<{ kind: 'timeout' }>((resolve) => {
+        timer = window.setTimeout(() => resolve({ kind: 'timeout' }), firstFrameTimeoutMs);
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+
+    if (outcome.kind === 'err') {
+      void reader.cancel().catch(() => {});
+      return null;
+    }
+    if (outcome.kind === 'read') {
+      if (outcome.res.done || !outcome.res.value) {
+        void reader.cancel().catch(() => {});
+        return null;
+      }
+      return { reader, initialFrame: outcome.res.value, pendingFirstRead: null };
+    }
+    // Timed out waiting for the first frame (e.g. blank/throttled tab): keep the exact
+    // in-flight read promise so the pump loop picks up the first frame the moment it arrives.
+    return { reader, initialFrame: null, pendingFirstRead: firstRead };
+  };
+
   const scheduleFramePump = (): void => {
     cancelFramePump();
     if (state !== 'live' || !video) return;
@@ -1181,7 +1409,9 @@ export function attachLiveTabStickerHost(
             videoH = vid.videoHeight;
             notifyStatus();
           }
-          paintOverlayOrHost(true);
+          // rVFC already runs inside the presentation step — paint fallback overlay
+          // directly instead of queuing an extra rAF frame of latency.
+          paintOverlayOrHost(false);
           notifySnapshot();
         }
         if (state === 'live' && video === vid) {
@@ -1200,7 +1430,7 @@ export function attachLiveTabStickerHost(
             videoH = vid.videoHeight;
             notifyStatus();
           }
-          paintOverlayOrHost(true);
+          paintOverlayOrHost(false);
           notifySnapshot();
         }
         if (state === 'live' && video === vid) {
@@ -1310,6 +1540,7 @@ export function attachLiveTabStickerHost(
 
   const releaseCurrentStream = (): void => {
     cancelFramePump();
+    stopTrackPump();
     resetStagingCache();
     if (remoteSession) {
       const sess = remoteSession;
@@ -1348,10 +1579,15 @@ export function attachLiveTabStickerHost(
       video.removeEventListener('resize', onVideoResize);
       try { video.pause(); } catch { /* ignore */ }
       video.srcObject = null;
+      try { video.remove(); } catch { /* ignore */ }
       video = null;
     }
     freezeCanvas = null;
     freezeCtx = null;
+    pendingHiddenPaint = false;
+    lastPaintedSquare = false;
+    lastStreamFrameW = 0;
+    lastStreamFrameH = 0;
   };
 
   const stop = (): void => {
@@ -1420,49 +1656,68 @@ export function attachLiveTabStickerHost(
     }
 
     // Notify extension immediately so it can bind the captured tab, attach CDP, and return focus
-    // to Ghost Cube before waiting on video.play() (which can stall in a backgrounded tab).
+    // to Ghost Cube before waiting on the first frame (which can stall in a backgrounded tab).
     const surface = (nextTrack.getSettings?.() as TrackSettingsExt | undefined)?.displaySurface;
     bridge.notifyCaptureStarted(nextTrack.label || '', surface, knownBoundTabId);
 
-    const nextVideo = document.createElement('video');
-    nextVideo.muted = true;
-    nextVideo.playsInline = true;
-    nextVideo.autoplay = true;
-    nextVideo.srcObject = nextStream;
+    // Prefer direct MediaStreamTrackProcessor (`VideoFrame` stream) in Chrome to bypass
+    // `<video>` / `WebMediaPlayerMSCompositor` idle throttling on scroll wakeups; fall
+    // back to a DOM-attached hidden `<video>` in Safari/Firefox.
+    const direct = await openTrackFrameReader(nextTrack, 1200);
+    let nextVideo: HTMLVideoElement | null = null;
+    if (!direct) {
+      nextVideo = document.createElement('video');
+      nextVideo.muted = true;
+      nextVideo.playsInline = true;
+      nextVideo.autoplay = true;
+      attachHiddenVideoElement(nextVideo);
+      nextVideo.srcObject = nextStream;
 
-    try {
-      await nextVideo.play();
-    } catch {
-      // Wait for metadata if play() rejected before the first frame arrived.
-    }
+      try {
+        await nextVideo.play();
+      } catch {
+        // Wait for metadata if play() rejected before the first frame arrived.
+      }
 
-    if (nextVideo.readyState < 2 || nextVideo.videoWidth <= 0) {
-      await new Promise<void>((resolve) => {
-        let done = false;
-        const finish = (): void => {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          nextVideo.removeEventListener('loadeddata', finish);
-          nextVideo.removeEventListener('loadedmetadata', finish);
-          nextVideo.removeEventListener('playing', finish);
-          resolve();
-        };
-        const timer = window.setTimeout(finish, 1200);
-        nextVideo.addEventListener('loadeddata', finish, { once: true });
-        nextVideo.addEventListener('loadedmetadata', finish, { once: true });
-        nextVideo.addEventListener('playing', finish, { once: true });
-      });
+      if (nextVideo.readyState < 2 || nextVideo.videoWidth <= 0) {
+        const vidEl = nextVideo;
+        await new Promise<void>((resolve) => {
+          let done = false;
+          const finish = (): void => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            vidEl.removeEventListener('loadeddata', finish);
+            vidEl.removeEventListener('loadedmetadata', finish);
+            vidEl.removeEventListener('playing', finish);
+            resolve();
+          };
+          const timer = window.setTimeout(finish, 1200);
+          vidEl.addEventListener('loadeddata', finish, { once: true });
+          vidEl.addEventListener('loadedmetadata', finish, { once: true });
+          vidEl.addEventListener('playing', finish, { once: true });
+        });
+      }
     }
 
     if (seq !== startSeq || nextTrack.readyState === 'ended') {
       if (state !== 'live' && state !== 'paused') {
         bridge.setStreaming(false);
       }
+      if (direct) {
+        if (direct.initialFrame) {
+          try { direct.initialFrame.close(); } catch { /* ignore */ }
+        }
+        void direct.reader.cancel().catch(() => {});
+      }
       for (const t of nextStream.getTracks()) {
         try { t.stop(); } catch { /* ignore */ }
       }
-      nextVideo.srcObject = null;
+      if (nextVideo) {
+        try { nextVideo.pause(); } catch { /* ignore */ }
+        nextVideo.srcObject = null;
+        try { nextVideo.remove(); } catch { /* ignore */ }
+      }
       return false;
     }
 
@@ -1474,9 +1729,21 @@ export function attachLiveTabStickerHost(
     stream = nextStream;
     videoTrack = nextTrack;
     video = nextVideo;
-    videoW = nextVideo.videoWidth;
-    videoH = nextVideo.videoHeight;
+    if (direct) {
+      liveFrame = direct.initialFrame;
+      const dims = direct.initialFrame ? getVideoFrameDims(direct.initialFrame) : { w: 0, h: 0 };
+      const st = nextTrack.getSettings?.();
+      videoW = dims.w || (typeof st?.width === 'number' ? st.width : 0);
+      videoH = dims.h || (typeof st?.height === 'number' ? st.height : 0);
+    } else if (nextVideo) {
+      videoW = nextVideo.videoWidth;
+      videoH = nextVideo.videoHeight;
+    }
     videoFrameSeq++;
+    lastStreamFrameW = videoW;
+    lastStreamFrameH = videoH;
+    lastPaintedSquare = isRoughlySquare(videoW, videoH);
+    pendingHiddenPaint = false;
     displaySurface = surface ?? null;
     label = describeCaptureTrack(nextTrack);
     error = null;
@@ -1484,7 +1751,9 @@ export function attachLiveTabStickerHost(
 
     nextTrack.addEventListener('ended', handleTrackEnded, { once: true });
     nextStream.addEventListener('inactive', handleTrackEnded, { once: true });
-    nextVideo.addEventListener('resize', onVideoResize);
+    if (nextVideo) {
+      nextVideo.addEventListener('resize', onVideoResize);
+    }
 
     if (castHost) {
       castHost.replaceStream(nextStream);
@@ -1493,7 +1762,11 @@ export function attachLiveTabStickerHost(
 
     onActiveChange(true, settings.fit);
     notifyStatus();
-    scheduleFramePump();
+    if (direct) {
+      startTrackPumpLoop(direct.reader, nextTrack, direct.pendingFirstRead);
+    } else {
+      scheduleFramePump();
+    }
     paintOverlayOrHost();
     notifySnapshot(true);
     return true;
@@ -1599,8 +1872,15 @@ export function attachLiveTabStickerHost(
       },
       onInputFocus: (focus) => {
         if (disposed || remoteSession !== sessionRef) return;
-        if (focus.editable && state === 'live' && getStickerInteractMode() !== 'cube' && isMobileKeyboardContext()) {
-          mobileImeProxy.open(focus);
+        if (focus.editable && state === 'live' && getStickerInteractMode() !== 'cube') {
+          stealHostFocus();
+          if (!keyboardFocused) {
+            keyboardFocused = true;
+            syncFocusState();
+          }
+          if (isMobileKeyboardContext()) {
+            mobileImeProxy.open(focus);
+          }
         } else if (!focus.editable) {
           mobileImeProxy.close({ blurRemote: false });
         }
@@ -1672,50 +1952,76 @@ export function attachLiveTabStickerHost(
     const nextTrack = remoteStream.getVideoTracks()[0];
     if (!nextTrack || expectedSeq !== startSeq || disposed) return;
 
-    const nextVideo = document.createElement('video');
-    nextVideo.muted = true;
-    nextVideo.playsInline = true;
-    nextVideo.autoplay = true;
-    nextVideo.srcObject = remoteStream;
+    const direct = await openTrackFrameReader(nextTrack, 4000);
+    let nextVideo: HTMLVideoElement | null = null;
+    if (!direct) {
+      nextVideo = document.createElement('video');
+      nextVideo.muted = true;
+      nextVideo.playsInline = true;
+      nextVideo.autoplay = true;
+      attachHiddenVideoElement(nextVideo);
+      nextVideo.srcObject = remoteStream;
 
-    try {
-      await nextVideo.play();
-    } catch { /* wait for metadata/playing */ }
+      try {
+        await nextVideo.play();
+      } catch { /* wait for metadata/playing */ }
 
-    if (nextVideo.readyState < 2 || nextVideo.videoWidth <= 0) {
-      await new Promise<void>((resolve) => {
-        let done = false;
-        const finish = (): void => {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          nextVideo.removeEventListener('loadeddata', finish);
-          nextVideo.removeEventListener('loadedmetadata', finish);
-          nextVideo.removeEventListener('playing', finish);
-          resolve();
-        };
-        const timer = window.setTimeout(finish, 4000);
-        nextVideo.addEventListener('loadeddata', finish, { once: true });
-        nextVideo.addEventListener('loadedmetadata', finish, { once: true });
-        nextVideo.addEventListener('playing', finish, { once: true });
-      });
+      if (nextVideo.readyState < 2 || nextVideo.videoWidth <= 0) {
+        const vidEl = nextVideo;
+        await new Promise<void>((resolve) => {
+          let done = false;
+          const finish = (): void => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            vidEl.removeEventListener('loadeddata', finish);
+            vidEl.removeEventListener('loadedmetadata', finish);
+            vidEl.removeEventListener('playing', finish);
+            resolve();
+          };
+          const timer = window.setTimeout(finish, 4000);
+          vidEl.addEventListener('loadeddata', finish, { once: true });
+          vidEl.addEventListener('loadedmetadata', finish, { once: true });
+          vidEl.addEventListener('playing', finish, { once: true });
+        });
+      }
     }
 
     if (expectedSeq !== startSeq || disposed || !castReceiver) {
-      nextVideo.srcObject = null;
+      if (direct) {
+        if (direct.initialFrame) {
+          try { direct.initialFrame.close(); } catch { /* ignore */ }
+        }
+        void direct.reader.cancel().catch(() => {});
+      }
+      if (nextVideo) {
+        try { nextVideo.pause(); } catch { /* ignore */ }
+        nextVideo.srcObject = null;
+        try { nextVideo.remove(); } catch { /* ignore */ }
+      }
       return;
     }
 
+    stopTrackPump();
     if (video) {
       video.removeEventListener('resize', onVideoResize);
       try { video.pause(); } catch { /* ignore */ }
       video.srcObject = null;
+      try { video.remove(); } catch { /* ignore */ }
     }
     stream = remoteStream;
     videoTrack = nextTrack;
     video = nextVideo;
-    videoW = nextVideo.videoWidth;
-    videoH = nextVideo.videoHeight;
+    if (direct) {
+      liveFrame = direct.initialFrame;
+      const dims = direct.initialFrame ? getVideoFrameDims(direct.initialFrame) : { w: 0, h: 0 };
+      const st = nextTrack.getSettings?.();
+      videoW = dims.w || (typeof st?.width === 'number' ? st.width : 0);
+      videoH = dims.h || (typeof st?.height === 'number' ? st.height : 0);
+    } else if (nextVideo) {
+      videoW = nextVideo.videoWidth;
+      videoH = nextVideo.videoHeight;
+    }
     videoFrameSeq++;
     transport = 'cast';
     if (!label) label = 'Live cast';
@@ -1723,10 +2029,16 @@ export function attachLiveTabStickerHost(
     errorDetails = null;
     state = 'live';
 
-    nextVideo.addEventListener('resize', onVideoResize);
+    if (nextVideo) {
+      nextVideo.addEventListener('resize', onVideoResize);
+    }
     onActiveChange(true, settings.fit);
     notifyStatus();
-    scheduleFramePump();
+    if (direct) {
+      startTrackPumpLoop(direct.reader, nextTrack, direct.pendingFirstRead);
+    } else {
+      scheduleFramePump();
+    }
     paintOverlayOrHost();
     notifySnapshot(true);
     castSquareCheckRetries = 0;
@@ -1936,8 +2248,15 @@ export function attachLiveTabStickerHost(
             });
           }
           mergeEditableFocusRect(focus);
-          if (focus.editable && state === 'live' && getStickerInteractMode() !== 'cube' && isMobileKeyboardContext()) {
-            mobileImeProxy.open(focus);
+          if (focus.editable && state === 'live' && getStickerInteractMode() !== 'cube') {
+            stealHostFocus();
+            if (!keyboardFocused) {
+              keyboardFocused = true;
+              syncFocusState();
+            }
+            if (isMobileKeyboardContext()) {
+              mobileImeProxy.open(focus);
+            }
           } else if (!focus.editable) {
             mobileImeProxy.close({ blurRemote: false });
           }
@@ -2321,6 +2640,43 @@ export function attachLiveTabStickerHost(
       }
       return;
     }
+    if (trackReader || liveFrame) {
+      if (state === 'live') {
+        clearPendingWheel();
+        clearFocus();
+        if (liveFrame) {
+          const { w, h } = getVideoFrameDims(liveFrame);
+          if (w > 0 && h > 0) {
+            if (!freezeCanvas) {
+              freezeCanvas = document.createElement('canvas');
+              freezeCtx = freezeCanvas.getContext('2d');
+            }
+            if (freezeCanvas && freezeCtx) {
+              freezeCanvas.width = w;
+              freezeCanvas.height = h;
+              freezeCtx.drawImage(liveFrame, 0, 0, w, h);
+              freezeFrameSeq++;
+            }
+          }
+          try { liveFrame.close(); } catch { /* ignore */ }
+          liveFrame = null;
+        }
+        state = 'paused';
+        if (transport === 'capture') bridge.setStreaming(false);
+        notifyStatus();
+        paintOverlayOrHost();
+        notifySnapshot(true);
+      } else if (state === 'paused') {
+        // Keep freezeCanvas as a seamless bridge on static tabs until the next VideoFrame arrives.
+        videoFrameSeq++;
+        state = 'live';
+        if (transport === 'capture') bridge.setStreaming(true);
+        notifyStatus();
+        paintOverlayOrHost();
+        notifySnapshot(true);
+      }
+      return;
+    }
     if (!video) return;
     if (state === 'live') {
       clearPendingWheel();
@@ -2688,6 +3044,8 @@ export function attachLiveTabStickerHost(
       // Open the mobile IME proxy synchronously inside touchend so iOS Safari (which blocks
       // async input.focus() from WebRTC DataChannel callbacks) raises the soft keyboard.
       mobileImeProxy.open(syncEditable, { fromGesture: true });
+    } else if (isTap) {
+      stealHostFocus();
     }
     if (mode === 'sticker') {
       if (!(syncEditable && isAppleTouchDevice())) {
@@ -2842,6 +3200,10 @@ export function attachLiveTabStickerHost(
       event.preventDefault();
       event.stopImmediatePropagation();
     }
+    // Since preventDefault() above (and controls.ts in 'both' mode) suppresses native
+    // focus changes on pointerdown, explicitly steal focus onto the cube stage so
+    // typing and keyboard navigation immediately route into the clicked live tab element.
+    stealHostFocus();
     flushPendingWheel();
     hoveredSticker = true;
     keyboardFocused = true;
@@ -3090,7 +3452,7 @@ export function attachLiveTabStickerHost(
   };
 
   const maybeAutoRefreshRemote = (): void => {
-    if (disposed || isLiveTabCaptureSupported()) return;
+    if (disposed) return;
     if (transport === 'remote' && (state === 'live' || state === 'paused')) return;
     const now = performance.now();
     if (now - lastAutoRemoteProbeAt < 750) return;
@@ -3102,14 +3464,34 @@ export function attachLiveTabStickerHost(
     maybeAutoRefreshRemote();
   };
 
+  const onDocumentFocusIn = (event: FocusEvent): void => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    if (target.id === 'live-tab-ime-input' || target.id === 'live-tab-ime-textarea') return;
+    if (!isUiTarget(target) || !target.closest(TEXT_INPUT_SELECTOR)) return;
+    if (keyboardFocused) {
+      keyboardFocused = false;
+      syncFocusState();
+    }
+    if (isInteractiveReady()) {
+      sendForwardInput({ kind: 'blur' });
+    }
+  };
+
   // Safety net: if Ghost Cube returns to the foreground while CDP Square viewport is enabled
   // and Chrome's tab capturer is still emitting a widescreen surface (e.g. after visiting the
   // captured tab), ask the extension to bounce the CDP override once so the stream snaps 1:1.
   // On Mobile Chrome, also re-probe the companion Android bridge when returning from the app/tile.
   const onDocumentVisibilityChange = (): void => {
     if (document.visibilityState !== 'visible') return;
+    lastVisibleAt = performance.now();
     maybeAutoRefreshRemote();
-    if (state !== 'live' || !video) return;
+    if (pendingHiddenPaint && state === 'live') {
+      pendingHiddenPaint = false;
+      paintOverlayOrHost(true);
+      notifySnapshot(true);
+    }
+    if (state !== 'live' || (!video && !liveFrame && !trackReader)) return;
     const bs = bridge.getState();
     if (!bs.connected || !bs.boundTab || !bs.squareViewport) return;
     if (squareResyncCheckTimer) {
@@ -3118,11 +3500,11 @@ export function attachLiveTabStickerHost(
     }
     squareResyncCheckTimer = window.setTimeout(() => {
       squareResyncCheckTimer = 0;
-      if (document.visibilityState !== 'visible' || state !== 'live' || !video) return;
+      if (document.visibilityState !== 'visible' || state !== 'live' || (!video && !liveFrame && !trackReader)) return;
       const cur = bridge.getState();
       if (!cur.connected || !cur.boundTab || !cur.squareViewport) return;
-      const vw = video.videoWidth;
-      const vh = video.videoHeight;
+      const vw = lastStreamFrameW || videoW || video?.videoWidth || 0;
+      const vh = lastStreamFrameH || videoH || video?.videoHeight || 0;
       if (vw > 0 && vh > 0 && Math.abs(vw - vh) > Math.max(vw, vh) * 0.05) {
         const now = performance.now();
         if (now - lastSquareResyncAt > 1500) {
@@ -3147,6 +3529,13 @@ export function attachLiveTabStickerHost(
   });
 
   const unsubBridgeFocus = bridge.onInputFocus((focus) => {
+    if (focus.editable && state === 'live' && getStickerInteractMode() !== 'cube') {
+      stealHostFocus();
+      if (!keyboardFocused) {
+        keyboardFocused = true;
+        syncFocusState();
+      }
+    }
     if (castHost) {
       castHost.sendInputFocus(focus);
     }
@@ -3185,6 +3574,7 @@ export function attachLiveTabStickerHost(
   window.addEventListener('keyup', onWindowKeyUp, { capture: true });
   window.addEventListener('blur', onWindowBlur);
   window.addEventListener('focus', onWindowFocus);
+  document.addEventListener('focusin', onDocumentFocusIn, { capture: true });
   document.addEventListener('visibilitychange', onDocumentVisibilityChange);
 
   const syncScene = (): void => {
@@ -3270,6 +3660,46 @@ export function attachLiveTabStickerHost(
           fit: settings.fit,
         };
       }
+      if ((state === 'live' || state === 'paused') && liveFrame) {
+        const { w, h } = getVideoFrameDims(liveFrame);
+        if (w > 0 && h > 0) {
+          if (rawStageCanvas && rawStageSeq === videoFrameSeq && !rawStagePaused && rawStageW > 0 && rawStageH > 0) {
+            return {
+              source: rawStageCanvas,
+              width: rawStageW,
+              height: rawStageH,
+              aspect: settings.aspect,
+              mapping: settings.mapping,
+              fit: settings.fit,
+            };
+          }
+          const maxSide = Math.max(w, h, 1);
+          const s = Math.min(1, SNAPSHOT_PREVIEW_MAX / maxSide);
+          const pw = Math.max(1, Math.round(w * s));
+          const ph = Math.max(1, Math.round(h * s));
+          const staged = ensureRawStage(liveFrame, pw, ph, videoFrameSeq, false);
+          if (staged) {
+            return {
+              source: staged,
+              width: staged.width,
+              height: staged.height,
+              aspect: settings.aspect,
+              mapping: settings.mapping,
+              fit: settings.fit,
+            };
+          }
+        }
+      }
+      if (state === 'live' && freezeCanvas && freezeCanvas.width > 0 && freezeCanvas.height > 0) {
+        return {
+          source: freezeCanvas,
+          width: freezeCanvas.width,
+          height: freezeCanvas.height,
+          aspect: settings.aspect,
+          mapping: settings.mapping,
+          fit: settings.fit,
+        };
+      }
       if (
         (state === 'live' || state === 'paused')
         && video
@@ -3291,7 +3721,7 @@ export function attachLiveTabStickerHost(
         const s = Math.min(1, SNAPSHOT_PREVIEW_MAX / maxSide);
         const pw = Math.max(1, Math.round(video.videoWidth * s));
         const ph = Math.max(1, Math.round(video.videoHeight * s));
-        const staged = ensureRawStage(video, video.videoWidth, video.videoHeight, pw, ph, videoFrameSeq, false);
+        const staged = ensureRawStage(video, pw, ph, videoFrameSeq, false);
         if (staged) {
           return {
             source: staged,
@@ -3342,6 +3772,7 @@ export function attachLiveTabStickerHost(
       window.removeEventListener('keyup', onWindowKeyUp, { capture: true });
       window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('focus', onWindowFocus);
+      document.removeEventListener('focusin', onDocumentFocusIn, { capture: true });
       document.removeEventListener('visibilitychange', onDocumentVisibilityChange);
       stop();
       statusListeners.clear();

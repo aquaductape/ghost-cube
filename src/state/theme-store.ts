@@ -10,7 +10,7 @@ import { installLazyColorConsole } from '../console/console-loader';
 import type { MainSlots, MenuView } from '../console/color-console';
 import { isHtmlMarkup, loadCssToSvg, onCssToSvgLoaded } from '../textures/css-svg-loader';
 import { resetFavicon, setFavicon } from '../textures/favicon';
-import { customFavicon } from './app-settings';
+import { customFavicon, getCustomFavicon } from './app-settings';
 import { inspectHtmlStickerScripts, stripHtmlStickerMeta } from '../textures/html-sticker-meta';
 import type { HtmlStickerScriptSummary } from '../textures/html-sticker-meta';
 import { isShaderMarkup } from '../textures/shader-sticker';
@@ -433,9 +433,9 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
     try { localStorage.setItem(MAIN_COLORS_KEY, JSON.stringify(slotsNow)); } catch { /* not remembered */ }
   };
 
-  const refreshFavicon = (immediate = true): void => {
+  const refreshFavicon = (immediate = true, enabled = getCustomFavicon()): void => {
     clearTimeout(faviconTimer);
-    if (!customFavicon()) {
+    if (!enabled) {
       resetFavicon();
       return;
     }
@@ -443,7 +443,7 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
     if (immediate) setFavicon(cube.puzzle, themeNow, customNow, sizes);
     else {
       faviconTimer = window.setTimeout(() => {
-        if (!customFavicon()) resetFavicon();
+        if (!getCustomFavicon()) resetFavicon();
         else setFavicon(cube.puzzle, themeNow, customNow, sizes);
       }, 120);
     }
@@ -452,7 +452,7 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
   createEffect(
     () => customFavicon(),
     (enabled) => {
-      if (enabled) refreshFavicon(true);
+      if (enabled) refreshFavicon(true, true);
       else {
         clearTimeout(faviconTimer);
         resetFavicon();

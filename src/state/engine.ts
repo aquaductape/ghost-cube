@@ -29,8 +29,8 @@ import type { LiveTabStickerHost } from '../live-tab/live-tab-loader';
 import type { StickerCubeBridge } from '../textures/sticker-cube-api';
 import { Story } from '../sequences/story';
 import {
-  htmlInCanvasEnabled,
-  roundedBevels as roundedBevelsPref,
+  getHtmlInCanvasPref,
+  getRoundedBevelsPref,
   setHtmlInCanvasPref,
   setRoundedBevelsPref,
 } from './app-settings';
@@ -115,8 +115,8 @@ export function getOrCreateEngine(): GhostEngine {
   };
   let shaderHostRef: ShaderStickerHost | null = null;
   let liveTabHostRef: LiveTabStickerHost | null = null;
-  const initialHicMode: HtmlInCanvasMode = htmlInCanvasEnabled() ? 'always' : 'off';
-  const initialRoundedBevels = roundedBevelsPref();
+  const initialHicMode: HtmlInCanvasMode = getHtmlInCanvasPref() ? 'always' : 'off';
+  const initialRoundedBevels = getRoundedBevelsPref();
   let hicCapTimer: number | undefined;
   const holdHicBoot = isHtmlInCanvasSupported() && initialHicMode !== 'off';
   const releaseHicBoot = (): void => {

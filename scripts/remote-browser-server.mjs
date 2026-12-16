@@ -7,7 +7,7 @@
 //     npm run remote-browser
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import { networkInterfaces, platform, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -24,7 +24,16 @@ const VIEWPORT_MIN = 360;
 const VIEWPORT_MAX = 1440;
 const IDLE_SHUTDOWN_MS = 30_000;
 const MAX_WS_BACKPRESSURE_BYTES = 512 * 1024;
-const JPEG_QUALITY = 80;
+const JPEG_QUALITY_LOOPBACK = 88;
+const JPEG_QUALITY_LAN = 75;
+const SETTLE_PNG_DELAY_MS = 180;
+const MAX_IN_FLIGHT_WHEELS = 3;
+const WHEEL_MIN_INTERVAL_MS = 14;
+
+function isLoopbackAddress(addr) {
+  if (typeof addr !== 'string') return false;
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
 
 function findChromeBinary() {
   if (process.env.CHROME_PATH && existsSync(process.env.CHROME_PATH)) {
@@ -190,6 +199,8 @@ class SharedHeadlessBrowser {
       throw new Error('Google Chrome / Chromium not found. Set CHROME_PATH env var.');
     }
     const dir = mkdtempSync(join(tmpdir(), 'ghost-remote-browser-'));
+    const cacheDir = join(tmpdir(), 'ghost-remote-browser-cache');
+    try { mkdirSync(cacheDir, { recursive: true }); } catch { /* ignore */ }
     this.userDataDir = dir;
     const proc = spawn(bin, [
       '--headless=new',
@@ -201,7 +212,9 @@ class SharedHeadlessBrowser {
       '--autoplay-policy=no-user-gesture-required',
       '--remote-debugging-port=0',
       `--user-data-dir=${dir}`,
-      '--window-size=1280,900',
+      `--disk-cache-dir=${cacheDir}`,
+      '--window-size=1800,1800',
+      '--force-device-scale-factor=2',
       'about:blank',
     ], { stdio: ['ignore', 'pipe', 'pipe'] });
     this.proc = proc;
@@ -283,7 +296,8 @@ function cdpButtonName(button) {
   return 'left';
 }
 
-function handleClientSocket(ws, sharedBrowser) {
+function handleClientSocket(ws, sharedBrowser, req = null) {
+  const isLoopback = isLoopbackAddress(req?.socket?.remoteAddress);
   let disposed = false;
   let cdp = null;
   let targetId = null;
@@ -295,16 +309,299 @@ function handleClientSocket(ws, sharedBrowser) {
 
   let squareViewport = true;
   let squareSize = DEFAULT_SQUARE_SIZE;
+  let streamDpr = isLoopback ? 2 : 1;
   let vpWidth = DEFAULT_SQUARE_SIZE;
   let vpHeight = DEFAULT_SQUARE_SIZE;
   let currentUrl = DEFAULT_URL;
   let currentTitle = 'Remote tab';
   let streaming = false;
+  let screencastVisible = true;
+  let lastBringToFrontAt = 0;
 
-  // Input coalescing queue (zero post-scroll tail, matching extension/background.js)
+  // Hybrid crisp-on-settle: streams 60fps Retina JPEG while moving/animating, then
+  // emits one lossless PNG via Page.captureScreenshot once motion settles so zoomed-in
+  // text is pixel-perfect RGB with zero chroma subsampling.
+  let frameCounter = 0;
+  let settlePngTimer = null;
+  let settlePngInFlight = false;
+
+  const cancelSettlePng = () => {
+    if (settlePngTimer) {
+      clearTimeout(settlePngTimer);
+      settlePngTimer = null;
+    }
+  };
+
+  const emitSettlePng = async () => {
+    if (
+      disposed
+      || !streaming
+      || antiLockActive
+      || antiLockProbing
+      || settlePngInFlight
+      || !cdp
+      || !sessionId
+      || ws.readyState !== WebSocket.OPEN
+      || ws.bufferedAmount > 0
+    ) {
+      return;
+    }
+    settlePngInFlight = true;
+    const snapCounter = frameCounter;
+    try {
+      const res = await cdp.send('Page.captureScreenshot', {
+        format: 'png',
+        optimizeForSpeed: true,
+      }, sessionId);
+      if (
+        disposed
+        || !streaming
+        || snapCounter !== frameCounter
+        || ws.readyState !== WebSocket.OPEN
+        || typeof res?.data !== 'string'
+      ) {
+        return;
+      }
+      const buf = Buffer.from(res.data, 'base64');
+      ws.send(buf, { binary: true });
+    } catch {
+      // Ignore during navigation/close.
+    } finally {
+      settlePngInFlight = false;
+    }
+  };
+
+  const scheduleSettlePng = () => {
+    cancelSettlePng();
+    if (disposed || !streaming || antiLockActive || antiLockProbing || !cdp || !sessionId) return;
+    settlePngTimer = setTimeout(() => {
+      settlePngTimer = null;
+      void emitSettlePng();
+    }, SETTLE_PNG_DELAY_MS);
+  };
+
+  // Adaptive anti-lock for Chromium's Viz `AnimatedContentSampler` inside
+  // `Page.startScreencast` (`DevToolsVideoConsumer` -> `FrameSinkVideoCapturerImpl`).
+  // On pages with a continuous sub-region animation (>= ~5fps for >= 1s), Viz can lock
+  // onto that rect and drop ~250ms of frames when scrolling starts. We arm a 5-region
+  // invisible tile-separated pulse only while continuous frames are detected (before
+  // the 1000ms lock-in window) and automatically disarm via a brief idle probe when
+  // the page becomes static so static pages consume zero idle JPEG/WebSocket bandwidth.
+  const ANTI_LOCK_START_EXPR = `(() => {
+    const V = 2;
+    if (window.__ghostAntiLockActive && window.__ghostAntiLockVersion === V) return;
+    if (typeof window.__ghostStopCaptureAntiLock === 'function') window.__ghostStopCaptureAntiLock();
+    window.__ghostAntiLockActive = true;
+    window.__ghostAntiLockVersion = V;
+    let root = null;
+    let pairs = null;
+    let step = 0;
+    let tickCount = 0;
+    let raf = 0;
+    const ensureMounted = () => {
+      if (root && root.isConnected) return true;
+      const host = document.documentElement || document.body;
+      if (!host) return false;
+      root = document.createElement('div');
+      root.id = '__ghost-anti-lock';
+      root.setAttribute('aria-hidden', 'true');
+      root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;contain:layout style;';
+      const specs = [
+        ['left:0;top:0;', 'left:65%;bottom:0;'],
+        ['left:35%;top:0;', 'right:0;bottom:0;'],
+        ['left:0;top:0;', 'right:0;top:65%;'],
+        ['left:0;top:35%;', 'right:0;bottom:0;'],
+        ['left:0;top:0;', 'right:0;bottom:0;'],
+      ];
+      const baseCss = 'position:fixed;width:1px;height:1px;pointer-events:none;background:rgba(255,255,255,0.005);';
+      pairs = specs.map(([posA, posB]) => {
+        const a = document.createElement('div');
+        const b = document.createElement('div');
+        a.style.cssText = baseCss + posA;
+        b.style.cssText = baseCss + posB;
+        root.append(a, b);
+        return [a, b, false];
+      });
+      host.appendChild(root);
+      return true;
+    };
+    const tick = () => {
+      if (!window.__ghostAntiLockActive) return;
+      if (ensureMounted() && pairs && (tickCount++ % 3) !== 0) {
+        const pair = pairs[step];
+        pair[2] = !pair[2];
+        const col = pair[2] ? 'rgba(0,0,0,0.005)' : 'rgba(255,255,255,0.005)';
+        pair[0].style.backgroundColor = col;
+        pair[1].style.backgroundColor = col;
+        step = (step + 1) % pairs.length;
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    window.__ghostStopCaptureAntiLock = () => {
+      window.__ghostAntiLockActive = false;
+      delete window.__ghostAntiLockVersion;
+      if (raf) cancelAnimationFrame(raf);
+      raf = 0;
+      try { if (root) root.remove(); } catch {}
+      root = null;
+      pairs = null;
+      delete window.__ghostStopCaptureAntiLock;
+    };
+  })()`;
+  const ANTI_LOCK_STOP_EXPR = `(() => {
+    if (typeof window.__ghostStopCaptureAntiLock === 'function') {
+      window.__ghostStopCaptureAntiLock();
+    } else {
+      window.__ghostAntiLockActive = false;
+      delete window.__ghostAntiLockVersion;
+      const el = document.getElementById('__ghost-anti-lock');
+      if (el) el.remove();
+    }
+  })()`;
+
+  let antiLockActive = false;
+  let antiLockProbing = false;
+  let antiLockProbeStartedAt = 0;
+  let antiLockProbeFrames = 0;
+  let antiLockProbeLastFrameAt = 0;
+  let antiLockProbeTimer = null;
+  let antiLockProbeEndTimer = null;
+  let lastInputAt = 0;
+  let lastNavigatedAt = 0;
+  let lastObservedFrameAt = 0;
+  let fastBurstStartAt = 0;
+  let consecutiveFastFrames = 0;
+
+  const clearAntiLockTimers = () => {
+    if (antiLockProbeTimer) {
+      clearTimeout(antiLockProbeTimer);
+      antiLockProbeTimer = null;
+    }
+    if (antiLockProbeEndTimer) {
+      clearTimeout(antiLockProbeEndTimer);
+      antiLockProbeEndTimer = null;
+    }
+  };
+
+  const stopAntiLock = (sendEval = true) => {
+    clearAntiLockTimers();
+    const wasRunning = antiLockActive || antiLockProbing;
+    antiLockActive = false;
+    antiLockProbing = false;
+    antiLockProbeFrames = 0;
+    antiLockProbeLastFrameAt = 0;
+    lastObservedFrameAt = 0;
+    fastBurstStartAt = 0;
+    consecutiveFastFrames = 0;
+    if (sendEval && wasRunning && cdp && sessionId && !disposed) {
+      void cdp.send('Runtime.evaluate', { expression: ANTI_LOCK_STOP_EXPR }, sessionId).catch(() => {});
+    }
+  };
+
+  const scheduleAntiLockIdleProbe = (delayMs = 4000) => {
+    if (antiLockProbeTimer) {
+      clearTimeout(antiLockProbeTimer);
+      antiLockProbeTimer = null;
+    }
+    if (!antiLockActive || !streaming || disposed) return;
+    antiLockProbeTimer = setTimeout(() => {
+      antiLockProbeTimer = null;
+      if (!antiLockActive || !streaming || disposed || !cdp || !sessionId) return;
+      if (Date.now() - lastInputAt < 1000) {
+        scheduleAntiLockIdleProbe(1200);
+        return;
+      }
+      antiLockActive = false;
+      antiLockProbing = true;
+      antiLockProbeStartedAt = Date.now();
+      antiLockProbeFrames = 0;
+      antiLockProbeLastFrameAt = 0;
+      void cdp.send('Runtime.evaluate', { expression: ANTI_LOCK_STOP_EXPR }, sessionId).catch(() => {});
+      antiLockProbeEndTimer = setTimeout(() => {
+        antiLockProbeEndTimer = null;
+        if (!antiLockProbing || disposed) return;
+        const hadSingle = antiLockProbeFrames === 1 && antiLockProbeLastFrameAt > 0;
+        antiLockProbing = false;
+        antiLockProbeFrames = 0;
+        // Preserve a single probe frame so slow 4.5-7fps animations still re-arm
+        // before Chromium's 1000ms lock-in window; static pages stay at 0 idle frames.
+        lastObservedFrameAt = hadSingle ? antiLockProbeLastFrameAt : 0;
+        fastBurstStartAt = hadSingle ? antiLockProbeLastFrameAt : 0;
+        consecutiveFastFrames = hadSingle ? 1 : 0;
+        antiLockProbeLastFrameAt = 0;
+        if (!hadSingle) {
+          scheduleSettlePng();
+        }
+      }, 330);
+    }, delayMs);
+  };
+
+  const startAntiLock = (probeDelayMs = 1800) => {
+    if (disposed || !streaming || !cdp || !sessionId) return;
+    cancelSettlePng();
+    clearAntiLockTimers();
+    antiLockProbing = false;
+    antiLockProbeFrames = 0;
+    antiLockProbeLastFrameAt = 0;
+    lastObservedFrameAt = 0;
+    fastBurstStartAt = 0;
+    consecutiveFastFrames = 0;
+    antiLockActive = true;
+    void cdp.send('Runtime.evaluate', { expression: ANTI_LOCK_START_EXPR }, sessionId).catch(() => {});
+    scheduleAntiLockIdleProbe(probeDelayMs);
+  };
+
+  const observeScreencastFrameForAntiLock = () => {
+    if (!streaming || disposed) return;
+    const now = Date.now();
+    if (antiLockProbing) {
+      if (now - antiLockProbeStartedAt < 70) return;
+      antiLockProbeFrames++;
+      antiLockProbeLastFrameAt = now;
+      if (antiLockProbeFrames >= 2) {
+        // Page is still actively animating -> re-arm immediately (~105ms total probe).
+        startAntiLock(4000);
+      }
+      return;
+    }
+    if (antiLockActive) return;
+    // Ignore initial navigation paints and user-input-driven scroll frames so static
+    // pages never false-arm anti-lock and settle cleanly to a lossless PNG.
+    if (now - lastInputAt < 450 || now - lastNavigatedAt < 450) {
+      lastObservedFrameAt = 0;
+      fastBurstStartAt = 0;
+      consecutiveFastFrames = 0;
+      return;
+    }
+    // Mirror Chromium's kNonAnimatingThresholdMillis (250ms): require >=4 consecutive
+    // <250ms gaps spanning >=500ms so any >4fps animation arms well before Chromium's
+    // 1000ms lock-in without false-triggering on page loads or brief transitions.
+    if (lastObservedFrameAt > 0 && now - lastObservedFrameAt < 250) {
+      if (consecutiveFastFrames === 0) fastBurstStartAt = lastObservedFrameAt;
+      consecutiveFastFrames++;
+    } else {
+      fastBurstStartAt = now;
+      consecutiveFastFrames = 0;
+    }
+    lastObservedFrameAt = now;
+    if (consecutiveFastFrames >= 4 && now - fastBurstStartAt >= 500) {
+      startAntiLock(1800);
+    }
+  };
+
+  // Input coalescing queue with pipelined 60Hz `mouseWheel` dispatch:
+  // CDP `Input.dispatchMouseEvent { type: 'mouseWheel' }` resolves after ~34ms (2 vsyncs)
+  // during continuous scrolls, so awaiting each wheel serially caps scrolling at 30Hz
+  // (move-freeze-move stutter + ~350ms trailing desync). Pipelining up to 3 in-flight
+  // wheels paced at 14ms delivers locked 60Hz scrolling with zero desync tail while
+  // draining in-flight wheels before any discrete click/key to keep exact ordering.
   let inputBusy = false;
   let pendingMove = null;
   let pendingWheel = null;
+  let lastWheelDispatchedAt = 0;
+  let wheelFlushTimer = null;
+  const inFlightWheelPromises = new Set();
   const inputQueue = [];
 
   const sendJson = (payload) => {
@@ -346,10 +643,10 @@ function handleClientSocket(ws, sharedBrowser) {
         ackPendingSessionId = null;
         ackFrame(toAck);
       } else {
-        pendingAckTimer = setTimeout(poll, 25);
+        pendingAckTimer = setTimeout(poll, 8);
       }
     };
-    pendingAckTimer = setTimeout(poll, 25);
+    pendingAckTimer = setTimeout(poll, 8);
   };
 
   let focusSeq = 0;
@@ -455,13 +752,18 @@ function handleClientSocket(ws, sharedBrowser) {
 
   const applyViewportAndScreencast = async () => {
     if (!cdp || !sessionId || disposed) return;
+    frameCounter++;
+    cancelSettlePng();
     vpWidth = squareViewport ? squareSize : WIDE_WIDTH;
     vpHeight = squareViewport ? squareSize : WIDE_HEIGHT;
+    const scale = isLoopback ? streamDpr : 1;
+    const maxW = Math.round(vpWidth * scale);
+    const maxH = Math.round(vpHeight * scale);
     try {
       await cdp.send('Emulation.setDeviceMetricsOverride', {
         width: vpWidth,
         height: vpHeight,
-        deviceScaleFactor: 1,
+        deviceScaleFactor: scale,
         mobile: false,
       }, sessionId);
     } catch { /* ignore */ }
@@ -474,9 +776,9 @@ function handleClientSocket(ws, sharedBrowser) {
     try {
       await cdp.send('Page.startScreencast', {
         format: 'jpeg',
-        quality: JPEG_QUALITY,
-        maxWidth: vpWidth,
-        maxHeight: vpHeight,
+        quality: isLoopback ? JPEG_QUALITY_LOOPBACK : JPEG_QUALITY_LAN,
+        maxWidth: maxW,
+        maxHeight: maxH,
         everyNthFrame: 1,
       }, sessionId);
       screencasting = true;
@@ -491,6 +793,10 @@ function handleClientSocket(ws, sharedBrowser) {
     const rawSize = Number(opts.size);
     if (Number.isFinite(rawSize) && rawSize > 0) {
       squareSize = Math.round(Math.min(VIEWPORT_MAX, Math.max(VIEWPORT_MIN, rawSize)));
+    }
+    const rawDpr = Number(opts.dpr);
+    if (isLoopback && Number.isFinite(rawDpr) && rawDpr > 0) {
+      streamDpr = Math.min(2, Math.max(1, Math.round(rawDpr * 2) / 2));
     }
     currentUrl = startUrl;
     try {
@@ -509,26 +815,53 @@ function handleClientSocket(ws, sharedBrowser) {
     }
 
     if (!targetId || !sessionId) {
-      const created = await cdp.send('Target.createTarget', { url: 'about:blank' });
+      let created;
+      try {
+        created = await cdp.send('Target.createTarget', { url: 'about:blank', newWindow: true });
+      } catch {
+        created = await cdp.send('Target.createTarget', { url: 'about:blank' });
+      }
       targetId = created.targetId;
       const attached = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
       sessionId = attached.sessionId;
       await cdp.send('Page.enable', {}, sessionId);
       await cdp.send('Runtime.enable', {}, sessionId);
+      await cdp.send('Inspector.enable', {}, sessionId).catch(() => {});
 
       unsubEvents = cdp.onEvent((ev) => {
         if (disposed || ev.sessionId !== sessionId) return;
         if (ev.method === 'Page.screencastFrame') {
           const params = ev.params;
           if (!params || typeof params.data !== 'string') return;
+          frameCounter++;
+          observeScreencastFrameForAntiLock();
+          scheduleSettlePng();
           if (ws.readyState === WebSocket.OPEN && streaming) {
             try {
               const buf = Buffer.from(params.data, 'base64');
-              ws.send(buf, { binary: true });
-            } catch { /* ignore */ }
+              ws.send(buf, { binary: true }, () => {
+                scheduleAck(params.sessionId);
+              });
+              return;
+            } catch { /* fall through to immediate ack */ }
           }
-          scheduleAck(params.sessionId);
+          ackFrame(params.sessionId);
+        } else if (ev.method === 'Page.screencastVisibilityChanged') {
+          screencastVisible = Boolean(ev.params?.visible);
+          if (!screencastVisible && streaming && cdp && sessionId && !disposed) {
+            const now = Date.now();
+            if (now - lastBringToFrontAt > 250) {
+              lastBringToFrontAt = now;
+              void cdp.send('Page.bringToFront', {}, sessionId).catch(() => {});
+            }
+          }
+        } else if (ev.method === 'Inspector.targetCrashed') {
+          sendState({ error: 'Remote page crashed — click Reload to recover.' });
         } else if (ev.method === 'Page.frameNavigated' && !ev.params?.frame?.parentId) {
+          frameCounter++;
+          lastNavigatedAt = Date.now();
+          cancelSettlePng();
+          stopAntiLock(false);
           cancelFocusProbes();
           emitEditableFocus({ editable: false }, false);
           const nextUrl = ev.params?.frame?.url;
@@ -539,85 +872,118 @@ function handleClientSocket(ws, sharedBrowser) {
           }
         } else if (ev.method === 'Page.navigatedWithinDocument' || ev.method === 'Page.loadEventFired') {
           void refreshMetadata();
+          scheduleSettlePng();
         }
       });
     }
 
     streaming = true;
+    lastNavigatedAt = Date.now();
     await applyViewportAndScreencast();
     await cdp.send('Page.navigate', { url: startUrl }, sessionId);
     sendState();
     setTimeout(() => void refreshMetadata(), 700);
   };
 
-  let wheelAxisLatch = null;
-  let wheelAxisAt = 0;
-  let wheelAccX = 0;
-  let wheelAccY = 0;
-  let wheelBufX = 0;
-  let wheelBufY = 0;
-  let wheelOppAcc = 0;
-  const latchWheelAxes = (rawDx, rawDy) => {
-    const now = Date.now();
-    if (now - wheelAxisAt > 160) {
-      wheelAxisLatch = null;
-      wheelAccX = 0;
-      wheelAccY = 0;
-      wheelBufX = 0;
-      wheelBufY = 0;
-      wheelOppAcc = 0;
+  // Smart hybrid wheel helper: CDP `Input.dispatchMouseEvent { type: 'mouseWheel' }`
+  // sends unphased discrete wheel events (`kPhaseNone`) that serialize inside Chromium's
+  // `MouseWheelEventQueue` and stall 2-5 frames whenever lazy sections decode/init on
+  // cold loads (e.g. stripe.com). On standard scrollable documents, dispatching a real
+  // `WheelEvent` + instant `scrollBy` on the hit scrollable container bypasses that queue
+  // (~10x fewer stalls) while seamlessly falling back to native CDP `mouseWheel` for
+  // modifier combos, `<canvas>` / WebGL apps, cross-origin `<iframe>`s, and non-scrollable
+  // full-viewport web apps (maps/design tools).
+  const HYBRID_WHEEL_INSTALL_EXPR = `window.__ghostFastWheel || (window.__ghostFastWheel = (x, y, dx, dy) => {
+    try {
+      let doc = document;
+      let cx = x;
+      let cy = y;
+      let el = doc.elementFromPoint(cx, cy);
+      for (let d = 0; d < 8 && el; d++) {
+        if (el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function') {
+          const inner = el.shadowRoot.elementFromPoint(cx, cy);
+          if (!inner || inner === el) break;
+          el = inner;
+          continue;
+        }
+        if (el.tagName === 'IFRAME') {
+          try {
+            const innerDoc = el.contentDocument;
+            if (!innerDoc) return false;
+            const r = el.getBoundingClientRect();
+            cx -= r.left;
+            cy -= r.top;
+            const inner = innerDoc.elementFromPoint(cx, cy);
+            if (!inner) return false;
+            doc = innerDoc;
+            el = inner;
+            continue;
+          } catch {
+            return false;
+          }
+        }
+        break;
+      }
+      if (!el) el = doc.scrollingElement || doc.documentElement || doc.body;
+      if (!el || el.tagName === 'IFRAME' || el.tagName === 'OBJECT' || el.tagName === 'EMBED') {
+        return false;
+      }
+      const root = doc.scrollingElement || doc.documentElement;
+      if (el.tagName === 'CANVAS' && (!root || (root.scrollHeight <= root.clientHeight + 1 && root.scrollWidth <= root.clientWidth + 1))) {
+        return false;
+      }
+      const win = doc.defaultView || window;
+      const ev = new win.WheelEvent('wheel', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        view: win,
+        clientX: cx,
+        clientY: cy,
+        deltaX: dx,
+        deltaY: dy,
+        deltaMode: 0,
+      });
+      el.dispatchEvent(ev);
+      if (ev.defaultPrevented) return true;
+
+      let remX = dx;
+      let remY = dy;
+      let moved = false;
+      let cur = el;
+      while (cur && cur !== root && (remX !== 0 || remY !== 0)) {
+        const st = win.getComputedStyle(cur);
+        const canY = remY !== 0
+          && (st.overflowY === 'auto' || st.overflowY === 'scroll' || st.overflowY === 'overlay')
+          && cur.scrollHeight > cur.clientHeight + 1;
+        const canX = remX !== 0
+          && (st.overflowX === 'auto' || st.overflowX === 'scroll' || st.overflowX === 'overlay')
+          && cur.scrollWidth > cur.clientWidth + 1;
+        if (canY || canX) {
+          const oy = cur.scrollTop;
+          const ox = cur.scrollLeft;
+          cur.scrollBy({ left: canX ? remX : 0, top: canY ? remY : 0, behavior: 'instant' });
+          if (canY && cur.scrollTop !== oy) { remY = 0; moved = true; }
+          if (canX && cur.scrollLeft !== ox) { remX = 0; moved = true; }
+          if (canY && (st.overscrollBehaviorY === 'contain' || st.overscrollBehaviorY === 'none')) remY = 0;
+          if (canX && (st.overscrollBehaviorX === 'contain' || st.overscrollBehaviorX === 'none')) remX = 0;
+        }
+        cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+      }
+
+      if (root && (remX !== 0 || remY !== 0)) {
+        const rootScrollableY = remY !== 0 && root.scrollHeight > root.clientHeight + 1;
+        const rootScrollableX = remX !== 0 && root.scrollWidth > root.clientWidth + 1;
+        if (rootScrollableY || rootScrollableX) {
+          root.scrollBy({ left: rootScrollableX ? remX : 0, top: rootScrollableY ? remY : 0, behavior: 'instant' });
+          return true;
+        }
+      }
+      return moved;
+    } catch {
+      return false;
     }
-    wheelAxisAt = now;
-    const ax = Math.abs(rawDx);
-    const ay = Math.abs(rawDy);
-    if (ax === 0 && ay === 0) return { dx: 0, dy: 0 };
-    if (wheelAxisLatch === null) {
-      wheelAccX += ax;
-      wheelAccY += ay;
-      wheelBufX += rawDx;
-      wheelBufY += rawDy;
-      if (Math.max(wheelAccX, wheelAccY) >= 4) {
-        if (wheelAccY >= wheelAccX * 1.5) wheelAxisLatch = 'y';
-        else if (wheelAccX >= wheelAccY * 1.5) wheelAxisLatch = 'x';
-        else if ((wheelAccX >= 8 && wheelAccY >= 8) || Math.max(wheelAccX, wheelAccY) >= 10) {
-          wheelAxisLatch = 'free';
-        }
-      }
-      if (wheelAxisLatch === null) {
-        return { dx: 0, dy: 0 };
-      }
-      const bx = wheelBufX;
-      const by = wheelBufY;
-      wheelBufX = 0;
-      wheelBufY = 0;
-      if (wheelAxisLatch === 'y') return { dx: 0, dy: by };
-      if (wheelAxisLatch === 'x') return { dx: bx, dy: 0 };
-      return { dx: bx, dy: by };
-    } else if (wheelAxisLatch === 'y') {
-      if (ax > ay * 2) {
-        wheelOppAcc += ax;
-        if (wheelOppAcc >= 10) {
-          wheelAxisLatch = 'x';
-          wheelOppAcc = 0;
-        }
-      } else {
-        wheelOppAcc = 0;
-      }
-    } else if (wheelAxisLatch === 'x') {
-      if (ay > ax * 2) {
-        wheelOppAcc += ay;
-        if (wheelOppAcc >= 10) {
-          wheelAxisLatch = 'y';
-          wheelOppAcc = 0;
-        }
-      } else {
-        wheelOppAcc = 0;
-      }
-    }
-    if (wheelAxisLatch === 'y') return { dx: 0, dy: rawDy };
-    if (wheelAxisLatch === 'x') return { dx: rawDx, dy: 0 };
-    return { dx: rawDx, dy: rawDy };
-  };
+  })`;
 
   const dispatchInputEvent = async (msg) => {
     if (!cdp || !sessionId || disposed) return;
@@ -661,8 +1027,26 @@ function handleClientSocket(ws, sharedBrowser) {
         }, sessionId);
         scheduleFocusProbe(true, 45);
       } else if (msg.kind === 'wheel') {
-        const { dx, dy } = latchWheelAxes(Number(msg.deltaX) || 0, Number(msg.deltaY) || 0);
+        const dx = Number(msg.deltaX) || 0;
+        const dy = Number(msg.deltaY) || 0;
         if (dx === 0 && dy === 0) return;
+        if (modifiers === 0) {
+          try {
+            let res = await cdp.send('Runtime.evaluate', {
+              expression: `typeof window.__ghostFastWheel==='function'?window.__ghostFastWheel(${x},${y},${dx},${dy}):null`,
+              returnByValue: true,
+            }, sessionId);
+            if (res?.result?.value === null) {
+              res = await cdp.send('Runtime.evaluate', {
+                expression: `(${HYBRID_WHEEL_INSTALL_EXPR})(${x}, ${y}, ${dx}, ${dy})`,
+                returnByValue: true,
+              }, sessionId);
+            }
+            if (res?.result?.value === true) return;
+          } catch {
+            // Fall through to native CDP mouseWheel during navigation/detached frame.
+          }
+        }
         await cdp.send('Input.dispatchMouseEvent', {
           type: 'mouseWheel',
           x,
@@ -701,19 +1085,22 @@ function handleClientSocket(ws, sharedBrowser) {
           if (key === 'Enter') text = '\r';
           else if (key.length === 1) text = key;
         }
+        // Omit `nativeVirtualKeyCode`: `vk` is a Windows VK code (`event.keyCode`), not
+        // an OS hardware scancode — passing `16` (Shift) as `nativeVirtualKeyCode` on
+        // macOS triggers Chrome's Help accelerator (`chrome://settings/help`), stealing
+        // tab visibility and freezing the screencast.
         await cdp.send('Input.dispatchKeyEvent', {
           type: text ? 'keyDown' : 'rawKeyDown',
           key,
           code,
           windowsVirtualKeyCode: vk,
-          nativeVirtualKeyCode: vk,
           text: text || undefined,
           unmodifiedText: text || undefined,
           modifiers,
           autoRepeat: Boolean(msg.repeat),
         }, sessionId);
-        if (key === 'Enter' || key === 'Escape') {
-          scheduleFocusProbe(false, 80);
+        if (key === 'Enter' || key === 'Escape' || key === 'Tab') {
+          scheduleFocusProbe(false, 60);
         }
       } else {
         await cdp.send('Input.dispatchKeyEvent', {
@@ -721,11 +1108,30 @@ function handleClientSocket(ws, sharedBrowser) {
           key,
           code,
           windowsVirtualKeyCode: vk,
-          nativeVirtualKeyCode: vk,
           modifiers,
         }, sessionId);
       }
     }
+  };
+
+  const dispatchWheelPipelined = (msg) => {
+    lastWheelDispatchedAt = Date.now();
+    const p = dispatchInputEvent(msg).catch(() => {});
+    inFlightWheelPromises.add(p);
+    void p.finally(() => {
+      inFlightWheelPromises.delete(p);
+      if (!disposed && (pendingWheel !== null || inputQueue.length > 0 || pendingMove !== null)) {
+        void pumpInput();
+      }
+    });
+  };
+
+  const scheduleWheelFlush = (delayMs) => {
+    if (wheelFlushTimer) return;
+    wheelFlushTimer = setTimeout(() => {
+      wheelFlushTimer = null;
+      if (!disposed) void pumpInput();
+    }, Math.max(1, delayMs));
   };
 
   const pumpInput = async () => {
@@ -733,25 +1139,52 @@ function handleClientSocket(ws, sharedBrowser) {
     inputBusy = true;
     try {
       while (!disposed && (inputQueue.length > 0 || pendingWheel !== null || pendingMove !== null)) {
-        let next = null;
         if (inputQueue.length > 0) {
           if (pendingWheel !== null) {
-            next = pendingWheel;
+            if (wheelFlushTimer) {
+              clearTimeout(wheelFlushTimer);
+              wheelFlushTimer = null;
+            }
+            const w = pendingWheel;
             pendingWheel = null;
-          } else if (pendingMove !== null && (inputQueue[0].kind === 'down' || inputQueue[0].kind === 'up')) {
-            next = pendingMove;
-            pendingMove = null;
-          } else {
-            next = inputQueue.shift();
+            dispatchWheelPipelined(w);
+            continue;
           }
-        } else if (pendingWheel !== null) {
-          next = pendingWheel;
+          if (inFlightWheelPromises.size > 0) {
+            await Promise.allSettled([...inFlightWheelPromises]);
+            continue;
+          }
+          const next = (pendingMove !== null && (inputQueue[0].kind === 'down' || inputQueue[0].kind === 'up'))
+            ? (() => { const m = pendingMove; pendingMove = null; return m; })()
+            : inputQueue.shift();
+          if (next) {
+            await dispatchInputEvent(next).catch(() => {});
+          }
+          continue;
+        }
+
+        if (pendingWheel !== null) {
+          if (inFlightWheelPromises.size >= MAX_IN_FLIGHT_WHEELS) {
+            break;
+          }
+          const elapsed = Date.now() - lastWheelDispatchedAt;
+          if (elapsed < WHEEL_MIN_INTERVAL_MS) {
+            scheduleWheelFlush(WHEEL_MIN_INTERVAL_MS - elapsed);
+            break;
+          }
+          if (wheelFlushTimer) {
+            clearTimeout(wheelFlushTimer);
+            wheelFlushTimer = null;
+          }
+          const w = pendingWheel;
           pendingWheel = null;
           pendingMove = null;
-        } else {
-          next = pendingMove;
-          pendingMove = null;
+          dispatchWheelPipelined(w);
+          continue;
         }
+
+        const next = pendingMove;
+        pendingMove = null;
         if (next) {
           await dispatchInputEvent(next).catch(() => {});
         }
@@ -762,6 +1195,9 @@ function handleClientSocket(ws, sharedBrowser) {
   };
 
   const enqueueInput = (msg) => {
+    lastInputAt = Date.now();
+    frameCounter++;
+    cancelSettlePng();
     if (msg.kind === 'move') {
       pendingMove = msg;
     } else if (msg.kind === 'wheel') {
@@ -787,11 +1223,18 @@ function handleClientSocket(ws, sharedBrowser) {
     if (disposed) return;
     disposed = true;
     streaming = false;
+    cancelSettlePng();
+    stopAntiLock(false);
     cancelFocusProbes();
     if (pendingAckTimer) {
       clearTimeout(pendingAckTimer);
       pendingAckTimer = null;
     }
+    if (wheelFlushTimer) {
+      clearTimeout(wheelFlushTimer);
+      wheelFlushTimer = null;
+    }
+    inFlightWheelPromises.clear();
     ackPendingSessionId = null;
     pendingMove = null;
     pendingWheel = null;
@@ -839,6 +1282,9 @@ function handleClientSocket(ws, sharedBrowser) {
               if (msg.action === 'goto' && msg.url) await startSession({ url: msg.url });
               break;
             }
+            if (!screencastVisible && streaming) {
+              await cdp.send('Page.bringToFront', {}, sessionId).catch(() => {});
+            }
             if (msg.action === 'goto') {
               const url = normalizeHttpUrl(msg.url);
               if (url) {
@@ -875,6 +1321,8 @@ function handleClientSocket(ws, sharedBrowser) {
 
           case 'pause': {
             streaming = false;
+            cancelSettlePng();
+            stopAntiLock(true);
             if (cdp && sessionId && screencasting) {
               await cdp.send('Page.stopScreencast', {}, sessionId).catch(() => {});
               screencasting = false;
@@ -978,6 +1426,60 @@ export function attachRemoteBrowserToServer(
     chromeFound: Boolean(findChromeBinary()),
   });
 
+  const standalonePort = Number(process.env.REMOTE_BROWSER_PORT || 5174);
+  const probeStandaloneRemote = (reqHostHeader) => new Promise((resolve) => {
+    const addr = httpServer.address();
+    if (addr && typeof addr === 'object' && addr.port === standalonePort) {
+      resolve(null);
+      return;
+    }
+    const probeReq = http.get(
+      { host: '127.0.0.1', port: standalonePort, path: REMOTE_STATUS_PATH, timeout: 140 },
+      (probeRes) => {
+        if (probeRes.statusCode !== 200) {
+          probeRes.resume();
+          resolve(null);
+          return;
+        }
+        let body = '';
+        probeRes.setEncoding('utf8');
+        probeRes.on('data', (chunk) => { body += chunk; });
+        probeRes.on('end', () => {
+          try {
+            const parsed = JSON.parse(body);
+            if (!parsed?.ok) {
+              resolve(null);
+              return;
+            }
+            const wsPath = typeof parsed.wsPath === 'string' && parsed.wsPath.startsWith('/')
+              ? parsed.wsPath
+              : REMOTE_WS_PATH;
+            let hostname = 'localhost';
+            if (typeof reqHostHeader === 'string' && reqHostHeader.trim()) {
+              try {
+                hostname = new URL(`http://${reqHostHeader.trim()}`).hostname || 'localhost';
+              } catch { /* fallback to localhost */ }
+            }
+            const hostPart = hostname.includes(':') ? `[${hostname}]` : hostname;
+            resolve(JSON.stringify({
+              ok: true,
+              wsPath,
+              wsUrl: `ws://${hostPart}:${standalonePort}${wsPath}`,
+              chromeFound: Boolean(parsed.chromeFound ?? true),
+            }));
+          } catch {
+            resolve(null);
+          }
+        });
+      },
+    );
+    probeReq.on('timeout', () => {
+      probeReq.destroy();
+      resolve(null);
+    });
+    probeReq.on('error', () => resolve(null));
+  });
+
   const castStatusPayload = () => JSON.stringify({
     ok: true,
     wsPath: CAST_SIGNAL_WS_PATH,
@@ -987,12 +1489,19 @@ export function attachRemoteBrowserToServer(
   if (typeof mountMiddleware === 'function') {
     mountMiddleware((req, res, next) => {
       const path = (req.url || '').split('?')[0];
-      if (enableRemoteBrowser && path === REMOTE_STATUS_PATH) {
-        res.statusCode = 200;
+      if (path === REMOTE_STATUS_PATH) {
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader('Access-Control-Allow-Origin', '*');
-        res.end(statusPayload());
+        if (enableRemoteBrowser) {
+          res.statusCode = 200;
+          res.end(statusPayload());
+          return;
+        }
+        void probeStandaloneRemote(req.headers.host).then((payload) => {
+          res.statusCode = 200;
+          res.end(payload ?? JSON.stringify({ ok: false }));
+        });
         return;
       }
       if (path === CAST_SIGNAL_STATUS_PATH) {
@@ -1012,7 +1521,7 @@ export function attachRemoteBrowserToServer(
     const path = rawUrl.split('?')[0];
     if (enableRemoteBrowser && wss && sharedBrowser && path === REMOTE_WS_PATH) {
       wss.handleUpgrade(req, socket, head, (ws) => {
-        handleClientSocket(ws, sharedBrowser);
+        handleClientSocket(ws, sharedBrowser, req);
       });
       return;
     }

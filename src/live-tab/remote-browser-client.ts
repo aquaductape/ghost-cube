@@ -124,10 +124,14 @@ async function probeRemoteStatus(
     const data = await res.json() as {
       ok?: boolean;
       wsPath?: string;
+      wsUrl?: string;
       backend?: string;
       capabilities?: { castHost?: boolean };
     };
     if (!data?.ok) return null;
+    const explicitWsUrl = typeof data.wsUrl === 'string' && /^wss?:\/\//i.test(data.wsUrl)
+      ? data.wsUrl
+      : null;
     const wsPath = typeof data.wsPath === 'string' && data.wsPath.startsWith('/')
       ? data.wsPath
       : '/__remote-browser';
@@ -135,7 +139,7 @@ async function probeRemoteStatus(
       ? 'android-webview'
       : 'remote-browser';
     return {
-      wsUrl: `${wsOrigin}${wsPath}`,
+      wsUrl: explicitWsUrl ?? `${wsOrigin}${wsPath}`,
       backend,
       castHost: Boolean(data.capabilities?.castHost),
     };
@@ -273,6 +277,21 @@ export async function acceptAndroidBridgeManualAnswer(answer: string): Promise<b
   return Boolean(data?.ok);
 }
 
+function sniffImageMime(buf: ArrayBuffer): string {
+  const b = new Uint8Array(buf, 0, Math.min(12, buf.byteLength));
+  if (b.length >= 4 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) {
+    return 'image/png';
+  }
+  if (
+    b.length >= 12
+    && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46
+    && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  return 'image/jpeg';
+}
+
 export function createRemoteBrowserSession(
   wsUrl: string,
   callbacks: {
@@ -305,7 +324,7 @@ export function createRemoteBrowserSession(
     const buf = queuedBuf;
     queuedBuf = null;
     decoding = true;
-    const blob = new Blob([buf], { type: 'image/jpeg' });
+    const blob = new Blob([buf], { type: sniffImageMime(buf) });
     createImageBitmap(blob).then(
       (bitmap) => {
         decoding = false;
@@ -385,8 +404,12 @@ export function createRemoteBrowserSession(
           return;
         }
         emitState({ connected: true, error: null });
+        const dpr = typeof window !== 'undefined'
+          ? Math.min(2, Math.max(1, window.devicePixelRatio || 1))
+          : 1;
         sendJson({
           type: 'start',
+          dpr,
           ...(url ? { url } : {}),
           ...(typeof options?.square === 'boolean' ? { square: options.square } : {}),
           ...(typeof options?.size === 'number' ? { size: options.size } : {}),

@@ -277,17 +277,21 @@ function shellFacets(half: Vec3): Facet[] {
   return facets;
 }
 
-// Which edges of a face run along an edge of the shell, rather than a cut?
-function shellEdges(facet: Facet, shellNormals: readonly Vec3[], shellHalf: Vec3, origin: Vec3): boolean[] {
+// For each edge of a face, return the neighbouring shell face index (0..5) it
+// lies on, or -1 if the edge lies along an internal cut.
+function edgeNeighborShells(facet: Facet, shellNormals: readonly Vec3[], shellHalf: Vec3, origin: Vec3): number[] {
   const { verts } = facet;
   return verts.map((a, i) => {
     const b = verts[(i + 1) % verts.length];
     const ao = sub(a, origin), bo = sub(b, origin);
-    return shellNormals.some((n, s) => {
-      if (s === facet.shell) return false;
+    for (let s = 0; s < shellNormals.length; s++) {
+      if (s === facet.shell) continue;
       const h = shellHalf[s >> 1];
-      return Math.abs(dot(n, ao) - h) < 1e-6 && Math.abs(dot(n, bo) - h) < 1e-6;
-    });
+      if (Math.abs(dot(shellNormals[s], ao) - h) < 1e-6 && Math.abs(dot(shellNormals[s], bo) - h) < 1e-6) {
+        return s;
+      }
+    }
+    return -1;
   });
 }
 
@@ -486,11 +490,20 @@ function bevelledFace(facet: Facet, onShellEdge: readonly boolean[], { chrome }:
 }
 
 // The plastic plate on a face. Along cuts it stops short, leaving a groove
-// between pieces. Along the shell's own edges it runs on past the edge by its
-// own thickness, so that the plates of two faces meet in a solid corner.
-function plateOutline(facet: Facet, onShellEdge: readonly boolean[], { plate }: GhostConfig): TileOutlineResult | null {
+// between pieces. Along shell edges shared with another plated face of the
+// same piece it runs past the edge by its own thickness so the two plates meet
+// in a solid corner; along a dropped unplated sliver it stops flush at 0.
+function plateOutline(
+  facet: Facet,
+  neighborShells: readonly number[],
+  platedShells: ReadonlySet<number>,
+  { plate }: GhostConfig,
+): TileOutlineResult | null {
   const outer = facet.shell >= 0;
-  return tileOutline(facet, onShellEdge.map((edge) => (outer && edge ? -plate.raise : plate.groove)), plate.radius, 1e-4);
+  const margins = neighborShells.map((s) => (
+    !outer || s < 0 ? plate.groove : platedShells.has(s) ? -plate.raise : 0
+  ));
+  return tileOutline(facet, margins, plate.radius, 1e-4);
 }
 
 // The sticker on a face. Edges that lie on the shell's own edges get a
@@ -590,12 +603,28 @@ export function buildPieces(frame: Mat3, config: GhostConfig = GHOST): PieceShap
       if (idx < dims[axis] - 1) facets = clipSolid(facets, n, cuts[idx]);
     }
 
-    // Plate every face, and put a sticker on those that came from the shell
-    // and have room. Cut faces get a flat plate: raised, it would poke into
-    // the piece next door.
-    const faces = facets.map((facet): Face => {
+    // Pre-pass: find each face's neighbouring shell edges and which outer faces
+    // have room for a sticker. Tiny grazing outer slivers that cannot hold a
+    // sticker skip raised plates and bevels so they stay flush in the groove
+    // instead of floating out as naked unstickered nubs.
+    const facetMeta = facets.map((facet) => {
       const outer = facet.shell >= 0;
-      const onShellEdge = shellEdges(facet, shellNormals, shellHalf, localOrigin);
+      const neighborShells = edgeNeighborShells(facet, shellNormals, shellHalf, localOrigin);
+      const onShellEdge = neighborShells.map((s) => s >= 0);
+      const stickerRes = outer ? stickerOutline(facet, onShellEdge, config) : null;
+      return { facet, outer, neighborShells, onShellEdge, stickerRes };
+    });
+    const platedShells = new Set<number>();
+    for (const meta of facetMeta) {
+      if (meta.outer && meta.stickerRes) platedShells.add(meta.facet.shell);
+    }
+
+    // Plate every cut face and every stickered outer face. Cut faces get a flat
+    // plate: raised, it would poke into the piece next door.
+    const faces = facetMeta.map(({ facet, outer, neighborShells, onShellEdge, stickerRes }): Face => {
+      if (outer && !stickerRes) {
+        return { ...facet, plate: null, sticker: null, bevelled: { top: facet.verts, bevels: [] }, decal: null };
+      }
       const tile = (res: TileOutlineResult | null, from: number, to: number): Tile | null => res && {
         base: res.outline.map((v) => add(v, scale(facet.normal, from))),
         top: res.outline.map((v) => add(v, scale(facet.normal, to))),
@@ -603,8 +632,8 @@ export function buildPieces(frame: Mat3, config: GhostConfig = GHOST): PieceShap
         cornerRadius: res.cornerRadius,
       };
       const height = outer ? plate.raise : 0;
-      const plastic = tile(plateOutline(facet, onShellEdge, config), 0, height);
-      const sticker = outer && plastic ? tile(stickerOutline(facet, onShellEdge, config), height, height + raise) : null;
+      const plastic = tile(plateOutline(facet, neighborShells, platedShells, config), 0, height);
+      const sticker = outer && plastic ? tile(stickerRes, height, height + raise) : null;
       return { ...facet, plate: plastic, sticker, bevelled: bevelledFace(facet, onShellEdge, config), decal: null };
     });
 

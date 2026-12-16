@@ -9,7 +9,7 @@ import { SharedHtmlPrompt } from './components/SharedHtmlPrompt';
 import { Toast } from './components/Toast';
 import { TopTools } from './components/TopTools';
 import { AppContext } from './state/app-context';
-import { remoteKeyboardOpen } from './state/app-settings';
+import { getRemoteKeyboardOpen, remoteKeyboardOpen } from './state/app-settings';
 import { createCubeStore } from './state/cube-store';
 import { getOrCreateEngine } from './state/engine';
 import { createSchemeStore } from './state/scheme-store';
@@ -105,7 +105,7 @@ export const App: VoidComponent = () => {
 
     const nav = document.querySelector<HTMLElement>('nav');
     const pop = document.querySelector<HTMLElement>('.color-popover:not([data-no-reframe])');
-    const kbOpen = remoteKeyboardOpen();
+    const kbOpen = getRemoteKeyboardOpen();
     // On browsers where the soft keyboard overlays without shrinking innerHeight
     // (e.g. iOS 15–18 Safari), lift bottom chrome above the visual viewport bottom.
     const kbBottomInset = vv && notZoomed && !kbOpen
@@ -204,7 +204,7 @@ export const App: VoidComponent = () => {
     };
 
     const onFocusIn = (event: FocusEvent): void => {
-      if (!isEditableElement(event.target) || remoteKeyboardOpen()) return;
+      if (!isEditableElement(event.target) || getRemoteKeyboardOpen()) return;
       scheduleScrollSettle([0, 60, 180, 320]);
     };
 

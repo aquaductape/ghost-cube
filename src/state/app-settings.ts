@@ -22,24 +22,26 @@ function writeBoolPref(key: string, on: boolean): void {
   } catch { /* storage unavailable */ }
 }
 
-const [customFavicon, setCustomFaviconSignal] = createSignal<boolean>(
-  readBoolPref(CUSTOM_FAVICON_KEY, true),
-);
-const [roundedBevels, setRoundedBevelsSignal] = createSignal<boolean>(
-  readBoolPref(ROUNDED_BEVELS_KEY, false),
-);
-const [htmlInCanvasEnabled, setHtmlInCanvasEnabledSignal] = createSignal<boolean>(
-  readBoolPref(HTML_IN_CANVAS_KEY, true),
-);
-const [showLiveTabButtons, setShowLiveTabButtonsSignal] = createSignal<boolean>(
-  readBoolPref(SHOW_LIVE_TAB_KEY, false),
-);
+// Synchronous backing mirrors alongside Solid signals so imperative code
+// (engine bootstrap, timers, event handlers, effect callbacks) can read the
+// current setting without triggering Solid 2.0 STRICT_READ_UNTRACKED warnings.
+let customFaviconNow = readBoolPref(CUSTOM_FAVICON_KEY, true);
+let roundedBevelsNow = readBoolPref(ROUNDED_BEVELS_KEY, false);
+let htmlInCanvasNow = readBoolPref(HTML_IN_CANVAS_KEY, true);
+let showLiveTabButtonsNow = readBoolPref(SHOW_LIVE_TAB_KEY, false);
+
+const [customFavicon, setCustomFaviconSignal] = createSignal<boolean>(customFaviconNow);
+const [roundedBevels, setRoundedBevelsSignal] = createSignal<boolean>(roundedBevelsNow);
+const [htmlInCanvasEnabled, setHtmlInCanvasEnabledSignal] = createSignal<boolean>(htmlInCanvasNow);
+const [showLiveTabButtons, setShowLiveTabButtonsSignal] = createSignal<boolean>(showLiveTabButtonsNow);
 
 export type StickerInteractMode = 'sticker' | 'cube' | 'both';
 
-const [stickerInteractMode, setStickerInteractModeSignal] = createSignal<StickerInteractMode>('sticker');
+let stickerInteractModeNow: StickerInteractMode = 'sticker';
+const [stickerInteractMode, setStickerInteractModeSignal] = createSignal<StickerInteractMode>(stickerInteractModeNow);
 const stickerInteractListeners = new Set<(mode: StickerInteractMode) => void>();
-const [remoteKeyboardOpen, setRemoteKeyboardOpenSignal] = createSignal<boolean>(false);
+let remoteKeyboardOpenNow = false;
+const [remoteKeyboardOpen, setRemoteKeyboardOpenSignal] = createSignal<boolean>(remoteKeyboardOpenNow);
 
 export {
   customFavicon,
@@ -50,17 +52,39 @@ export {
   stickerInteractMode,
 };
 
+export function getCustomFavicon(): boolean {
+  return customFaviconNow;
+}
+
+export function getRoundedBevelsPref(): boolean {
+  return roundedBevelsNow;
+}
+
+export function getHtmlInCanvasPref(): boolean {
+  return htmlInCanvasNow;
+}
+
+export function getShowLiveTabButtons(): boolean {
+  return showLiveTabButtonsNow;
+}
+
+export function getRemoteKeyboardOpen(): boolean {
+  return remoteKeyboardOpenNow;
+}
+
 export function setRemoteKeyboardOpen(open: boolean): void {
-  if (remoteKeyboardOpen() === open) return;
+  if (remoteKeyboardOpenNow === open) return;
+  remoteKeyboardOpenNow = open;
   setRemoteKeyboardOpenSignal(open);
 }
 
 export function getStickerInteractMode(): StickerInteractMode {
-  return stickerInteractMode();
+  return stickerInteractModeNow;
 }
 
 export function setStickerInteractMode(mode: StickerInteractMode): void {
-  if (stickerInteractMode() === mode) return;
+  if (stickerInteractModeNow === mode) return;
+  stickerInteractModeNow = mode;
   setStickerInteractModeSignal(mode);
   for (const fn of stickerInteractListeners) {
     try { fn(mode); } catch { /* ignore */ }
@@ -73,21 +97,25 @@ export function onStickerInteractModeChange(listener: (mode: StickerInteractMode
 }
 
 export function setCustomFavicon(on: boolean): void {
+  customFaviconNow = on;
   setCustomFaviconSignal(on);
   writeBoolPref(CUSTOM_FAVICON_KEY, on);
 }
 
 export function setRoundedBevelsPref(on: boolean, persist = true): void {
+  roundedBevelsNow = on;
   setRoundedBevelsSignal(on);
   if (persist) writeBoolPref(ROUNDED_BEVELS_KEY, on);
 }
 
 export function setHtmlInCanvasPref(on: boolean, persist = true): void {
+  htmlInCanvasNow = on;
   setHtmlInCanvasEnabledSignal(on);
   if (persist) writeBoolPref(HTML_IN_CANVAS_KEY, on);
 }
 
 export function setShowLiveTabButtons(on: boolean): void {
+  showLiveTabButtonsNow = on;
   setShowLiveTabButtonsSignal(on);
   writeBoolPref(SHOW_LIVE_TAB_KEY, on);
 }

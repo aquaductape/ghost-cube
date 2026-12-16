@@ -50,6 +50,7 @@ let squareAppliedTabId = null;
 let squareAppliedSize = 0;
 let squareResyncTimer = null;
 let squareResyncSeq = 0;
+let boundTabWasActivated = false;
 let lastError = null;
 const viewportCache = new Map(); // tabId -> { w, h, ts }
 const viewportRefreshing = new Set();
@@ -714,6 +715,7 @@ async function bindTabInternal(nextId) {
   clearInputQueues();
   await detachCdp();
   boundTabId = nextId;
+  boundTabWasActivated = false;
   lastError = null;
   viewportCache.clear();
   viewportRefreshing.clear();
@@ -1045,6 +1047,7 @@ async function stopExtensionCast(closeDoc = true) {
     streamingActive = false;
     clearInputQueues();
     await detachCdp();
+    void syncCaptureAntiLock();
   }
   if (wasActive) {
     await broadcastState();
@@ -1574,11 +1577,13 @@ async function resyncSquareViewportOverride(tabId, forceBounce = false) {
   }
   if (!squareViewport || !streamingActive || boundTabId !== tabId || cdpAttachedTabId !== tabId) return;
   await applySquareViewportOverride(tabId, true);
+  boundTabWasActivated = false;
+  void syncCaptureAntiLock();
   void broadcastState();
 }
 
 async function syncSquareViewportForTabActivation() {
-  if (!squareViewport || !streamingActive || boundTabId === null || cdpAttachedTabId !== boundTabId) return;
+  if (!streamingActive || boundTabId === null) return;
   const tid = boundTabId;
   const seq = ++squareResyncSeq;
   if (squareResyncTimer !== null) {
@@ -1586,24 +1591,39 @@ async function syncSquareViewportForTabActivation() {
     squareResyncTimer = null;
   }
   const { sameWindow, active } = await isBoundTabSharingWindowWithGhost(tid);
-  if (seq !== squareResyncSeq || boundTabId !== tid || !squareViewport || !streamingActive) return;
+  if (seq !== squareResyncSeq || boundTabId !== tid || !streamingActive) return;
 
-  if (sameWindow && active) {
-    // User switched directly into the captured tab in the same window as Ghost Cube:
-    // temporarily restore its native viewport while viewing it so it isn't half-black,
-    // and cleanly re-apply square as soon as they switch back.
-    if (squareAppliedTabId === tid) {
-      await clearSquareViewportOverride(tid);
-      void broadcastState();
+  if (active) {
+    boundTabWasActivated = true;
+    if (sameWindow) {
+      // Pause anti-lock while the user is actively viewing the captured tab so no
+      // unnecessary transition frames are pumped during the viewport switch.
+      if (antiLockTabId === tid) {
+        antiLockTabId = null;
+        void stopCaptureAntiLockOnTab(tid);
+      }
+      // User switched directly into the captured tab in the same window as Ghost Cube:
+      // temporarily restore its native viewport while viewing it so it isn't half-black,
+      // and cleanly re-apply square as soon as they switch back.
+      if (squareViewport && cdpAttachedTabId === tid && squareAppliedTabId === tid) {
+        await clearSquareViewportOverride(tid);
+        void broadcastState();
+      }
     }
-  } else if (!active) {
-    // Captured tab just returned to the background: wait briefly for Chrome to detach
-    // the native window view, then snap the capture surface right back to 1:1 square.
+    return;
+  }
+
+  // Captured tab is in the background (!active): only resync square when the captured
+  // tab itself was actually visited or lost its override. Switching between Ghost Cube
+  // and unrelated tabs leaves the square surface untouched with zero bounce frames.
+  if (squareViewport && cdpAttachedTabId === tid && (boundTabWasActivated || squareAppliedTabId !== tid)) {
     squareResyncTimer = setTimeout(() => {
       squareResyncTimer = null;
       if (seq !== squareResyncSeq) return;
       void resyncSquareViewportOverride(tid, false);
     }, 90);
+  } else {
+    void syncCaptureAntiLock();
   }
 }
 
@@ -1624,6 +1644,7 @@ async function syncSquareViewportOverride(force = false) {
 
 async function detachCdp() {
   cancelSquareResync();
+  boundTabWasActivated = false;
   const tid = cdpAttachedTabId;
   const wasSquare = tid !== null && squareAppliedTabId === tid;
   cdpAttachedTabId = null;
@@ -1710,10 +1731,134 @@ function shouldDeferCdpForCastPopup(forceImmediate = false) {
   return !squareViewport;
 }
 
+// Prevent Chromium's Viz `AnimatedContentSampler` (1000ms lock-in / 250ms unlock
+// timeout in `animated_content_sampler.cc`) from locking onto a sub-region animation
+// on the captured tab and dropping ~250ms of scroll frames when scrolling resumes.
+// Cycles 5 tile-separated sub-viewport 1×1 pixel pairs (0.5% opacity, invisible) on
+// 2 of every 3 rAF ticks while live capture is actively streaming in the background:
+// pairs differ by 35% of the viewport (>256px compositor tile boundary) so cc::DamageTracker
+// never merges them into a single rect, capping any single damage_rect's pixel-area share
+// at <=55% (well below the 2/3 supermajority required for lock-in) for both static and
+// 60/120Hz animated pages. Torn down immediately on Freeze/Stop/Unbind or tab activation.
+let antiLockTabId = null;
+
+async function startCaptureAntiLockOnTab(tabId) {
+  if (typeof tabId !== 'number') return;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        const ANTI_LOCK_VERSION = 2;
+        if (window.__ghostAntiLockActive && window.__ghostAntiLockVersion === ANTI_LOCK_VERSION) return;
+        if (typeof window.__ghostStopCaptureAntiLock === 'function') {
+          window.__ghostStopCaptureAntiLock();
+        }
+        window.__ghostAntiLockActive = true;
+        window.__ghostAntiLockVersion = ANTI_LOCK_VERSION;
+        const root = document.createElement('div');
+        root.id = '__ghost-anti-lock';
+        root.setAttribute('aria-hidden', 'true');
+        root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;contain:layout style;';
+        // 5 tile-separated pairs: left 65%, right 65%, top 65%, bottom 65%, full 100%.
+        const specs = [
+          ['left:0;top:0;', 'left:65%;bottom:0;'],
+          ['left:35%;top:0;', 'right:0;bottom:0;'],
+          ['left:0;top:0;', 'right:0;top:65%;'],
+          ['left:0;top:35%;', 'right:0;bottom:0;'],
+          ['left:0;top:0;', 'right:0;bottom:0;'],
+        ];
+        const baseCss = 'position:fixed;width:1px;height:1px;pointer-events:none;background:rgba(255,255,255,0.005);';
+        const pairs = specs.map(([posA, posB]) => {
+          const a = document.createElement('div');
+          const b = document.createElement('div');
+          a.style.cssText = baseCss + posA;
+          b.style.cssText = baseCss + posB;
+          root.append(a, b);
+          return [a, b, false];
+        });
+        (document.documentElement || document.body)?.appendChild(root);
+        let step = 0;
+        let tickCount = 0;
+        let raf = 0;
+        const tick = () => {
+          if (!window.__ghostAntiLockActive) return;
+          if ((tickCount++ % 3) !== 0) {
+            const pair = pairs[step];
+            pair[2] = !pair[2];
+            const col = pair[2] ? 'rgba(0,0,0,0.005)' : 'rgba(255,255,255,0.005)';
+            pair[0].style.backgroundColor = col;
+            pair[1].style.backgroundColor = col;
+            step = (step + 1) % pairs.length;
+          }
+          raf = requestAnimationFrame(tick);
+        };
+        raf = requestAnimationFrame(tick);
+        window.__ghostStopCaptureAntiLock = () => {
+          window.__ghostAntiLockActive = false;
+          delete window.__ghostAntiLockVersion;
+          if (raf) cancelAnimationFrame(raf);
+          raf = 0;
+          try { root.remove(); } catch { /* ignore */ }
+          delete window.__ghostStopCaptureAntiLock;
+        };
+      },
+    });
+  } catch {
+    // Non-scriptable tab (chrome://, Web Store, etc.) or tab already closed.
+  }
+}
+
+async function stopCaptureAntiLockOnTab(tabId) {
+  if (typeof tabId !== 'number') return;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        if (typeof window.__ghostStopCaptureAntiLock === 'function') {
+          window.__ghostStopCaptureAntiLock();
+        } else {
+          window.__ghostAntiLockActive = false;
+          delete window.__ghostAntiLockVersion;
+          const el = document.getElementById('__ghost-anti-lock');
+          if (el) el.remove();
+        }
+      },
+    });
+  } catch {
+    // Tab already closed or navigated away.
+  }
+}
+
+async function syncCaptureAntiLock(forceReinstate = false) {
+  let desired = streamingActive && boundTabId !== null ? boundTabId : null;
+  if (desired !== null) {
+    if (squareResyncTimer !== null) {
+      desired = null;
+    } else {
+      const { sameWindow, active } = await isBoundTabSharingWindowWithGhost(desired);
+      if (!streamingActive || boundTabId !== desired || squareResyncTimer !== null || (sameWindow && active)) {
+        desired = null;
+      }
+    }
+  }
+  if (antiLockTabId !== null && antiLockTabId !== desired) {
+    const prev = antiLockTabId;
+    antiLockTabId = null;
+    await stopCaptureAntiLockOnTab(prev);
+  }
+  if (desired !== null && (antiLockTabId !== desired || forceReinstate)) {
+    antiLockTabId = desired;
+    await startCaptureAntiLockOnTab(desired);
+  }
+}
+
 async function syncCdpLifecycle(forceImmediate = false) {
   const needCdp = (inputMode === 'cdp' || squareViewport) && streamingActive && boundTabId !== null;
   if (needCdp) {
-    if (shouldDeferCdpForCastPopup(forceImmediate)) return;
+    if (shouldDeferCdpForCastPopup(forceImmediate)) {
+      void syncCaptureAntiLock();
+      return;
+    }
     const ok = await ensureCdpAttached(boundTabId);
     if (ok) {
       await syncSquareViewportOverride();
@@ -1722,6 +1867,7 @@ async function syncCdpLifecycle(forceImmediate = false) {
     await detachCdp();
     void broadcastState();
   }
+  void syncCaptureAntiLock();
 }
 
 async function refreshTabCssViewport(tabId) {
@@ -1960,12 +2106,14 @@ async function dispatchCdpInput(tabId, msg) {
         if (key === 'Enter') text = '\r';
         else if (key.length === 1) text = key;
       }
+      // Omit `nativeVirtualKeyCode`: `vk` is a Windows VK code (`event.keyCode`), not
+      // an OS hardware scancode — passing `16` (Shift) as `nativeVirtualKeyCode` on
+      // macOS collides with native macOS key codes / browser accelerators.
       await chrome.debugger.sendCommand({ tabId }, 'Input.dispatchKeyEvent', {
         type: text ? 'keyDown' : 'rawKeyDown',
         key,
         code,
         windowsVirtualKeyCode: vk,
-        nativeVirtualKeyCode: vk,
         text: text || undefined,
         unmodifiedText: text || undefined,
         modifiers,
@@ -1977,7 +2125,6 @@ async function dispatchCdpInput(tabId, msg) {
         key,
         code,
         windowsVirtualKeyCode: vk,
-        nativeVirtualKeyCode: vk,
         modifiers,
       });
     }
@@ -2862,8 +3009,12 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   if (tabId === castTabId) {
     void stopExtensionCast(true);
   }
+  if (tabId === antiLockTabId) {
+    antiLockTabId = null;
+  }
   if (tabId === boundTabId) {
     cancelSquareResync();
+    boundTabWasActivated = false;
     boundTabId = null;
     if (cdpAttachedTabId === tabId) cdpAttachedTabId = null;
     if (squareAppliedTabId === tabId) {
@@ -2890,6 +3041,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
       if (squareViewport && cdpAttachedTabId === tabId) {
         void syncSquareViewportOverride(true);
       }
+      void syncCaptureAntiLock(true);
       scheduleCastEditableRectsSync(tabId, 180, true);
     }
     if (tabId === boundTabId || pagePorts.size > 0 || popupPorts.size > 0) {

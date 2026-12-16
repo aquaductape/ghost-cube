@@ -29,7 +29,8 @@
     animation: popover-in 0.16s cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
-  dialog#about {
+  dialog#about,
+  dialog#live-source-dialog {
     opacity: 0;
     transform: translateY(10px) scale(0.96);
     pointer-events: none;
@@ -40,7 +41,8 @@
       display 0.18s allow-discrete;
   }
 
-  dialog#about[open] {
+  dialog#about[open],
+  dialog#live-source-dialog[open] {
     opacity: 1;
     transform: translateY(0) scale(1);
     pointer-events: auto;
@@ -51,7 +53,8 @@
       display 0.24s allow-discrete;
   }
 
-  dialog#about::backdrop {
+  dialog#about::backdrop,
+  dialog#live-source-dialog::backdrop {
     background: var(--backdrop);
     backdrop-filter: blur(3px);
     opacity: 0;
@@ -61,7 +64,8 @@
       display 0.18s allow-discrete;
   }
 
-  dialog#about[open]::backdrop {
+  dialog#about[open]::backdrop,
+  dialog#live-source-dialog[open]::backdrop {
     opacity: 1;
     transition:
       opacity 0.22s ease,
@@ -70,23 +74,28 @@
   }
 
   @starting-style {
-    dialog#about[open] {
+    dialog#about[open],
+    dialog#live-source-dialog[open] {
       opacity: 0;
       transform: translateY(12px) scale(0.96);
     }
 
-    dialog#about[open]::backdrop {
+    dialog#about[open]::backdrop,
+    dialog#live-source-dialog[open]::backdrop {
       opacity: 0;
     }
   }
 
   @media (prefers-reduced-motion: reduce) {
     dialog#about,
-    dialog#about::backdrop {
+    dialog#about::backdrop,
+    dialog#live-source-dialog,
+    dialog#live-source-dialog::backdrop {
       transition-duration: 0s !important;
     }
 
-    dialog#about {
+    dialog#about,
+    dialog#live-source-dialog {
       transform: none !important;
     }
   }
