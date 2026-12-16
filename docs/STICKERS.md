@@ -113,14 +113,14 @@ When Chrome's `#canvas-draw-element` (HTML-in-Canvas) flag is enabled, the cube 
 - **Interaction:** Behaves like HTML stickers on both desktop and mobile — mouse and single-finger touch coords inverse-project into `iMouse`, keyboard events populate the `256×3` keyboard texture when focused, and dragging the black cube body/seams, background, or 2-finger pinch/orbit controls the cube normally (configurable via **Interact**: `Sticker` / `Cube` / `Both`). Shared links need no XSS prompt because shaders execute purely on the GPU.
 
 ### 7. Live Tab & Website Stickers
-Streams a live interactive web page directly onto the cube (`src/live-tab/`, `src/cast/`, `extension/`):
+Streams a live interactive web page directly onto the cube (`src/live-tab/`, `src/cast/`, `src/extension/` → built into gitignored `extension/` via `npm run build:extension`):
 
 - **Desktop Chrome (Tab Capture + Extension Bridge):**
   - Click **Live tab** to pick any open tab, or paste a website URL to switch the button to **Open Tab** (the **Ghost Cube Live Tab Bridge** extension opens the URL at index 0, animates a high-contrast blinking frame around its favicon + `▶`/`▷` title prefix so you can spot it immediately in Chrome's tab picker, binds it, and returns focus to Ghost Cube).
   - **Input forwarding modes:**
     - **CDP (default):** Uses `chrome.debugger` (`Input.dispatch*` with `isTrusted: true`) for real hover, clicks, drags, typing, maps/WebGL, and **Square 1:1** enabled by default (`900×900` CDP viewport override that temporarily restores widescreen if you click into the tab and snaps back to square when you leave).
-    - **DOM:** Uses a lightweight `chrome.scripting` agent (`extension/target-dom-agent.js`) with no Chrome debugging banner.
-  - **Low-latency frame delivery & smooth tab switching:** Uses `MediaStreamTrackProcessor` (`maxBufferSize: 1`) in Chrome to pull GPU `VideoFrame`s directly (falling back to a DOM-attached hidden `<video>` + `rVFC` in Safari/Firefox), pairs it with a background-only 5-region invisible anti-lockout pulse in `extension/background.js` so Chromium's Viz `AnimatedContentSampler` never locks onto a sub-region animation and stalls the first ~250ms of scroll frames, and suppresses transient widescreen bounce frames / skips unnecessary Square viewport resets when switching tabs.
+    - **DOM:** Uses a lightweight `chrome.scripting` agent (`src/extension/target-dom-agent.ts` → `extension/target-dom-agent.js`) with no Chrome debugging banner.
+  - **Low-latency frame delivery & smooth tab switching:** Uses `MediaStreamTrackProcessor` (`maxBufferSize: 1`) in Chrome to pull GPU `VideoFrame`s directly (falling back to a DOM-attached hidden `<video>` + `rVFC` in Safari/Firefox), pairs it with a background-only 5-region invisible anti-lockout pulse (`src/extension/editable-probe.ts` bundled into `extension/background.js`) so Chromium's Viz `AnimatedContentSampler` never locks onto a sub-region animation and stalls the first ~250ms of scroll frames, and suppresses transient widescreen bounce frames / skips unnecessary Square viewport resets when switching tabs.
   - **Scroll-axis latching:** Mirrors native macOS/iOS trackpad axis latching across client, extension, remote server, and Android Bridge so vertical scrolling over horizontal `scroll-snap` carousels doesn't lock up.
   - **Focus handoff:** Clicking into a live tab sticker (or focusing an editable field inside it) steals DOM focus away from Ghost Cube UI controls (such as `#surface-paste`) onto the cube stage (`tabindex="-1"`, `outline: none`) so keyboard input routes immediately into the live page; clicking back into a Ghost Cube text input blurs the live tab so only one focus ring is active at a time.
 - **Mobile & Cross-Device — 1-Way QR P2P Cast (zero backend):**
@@ -205,5 +205,5 @@ Implemented in `src/textures/sticker-cube-api.ts` with a **near-zero-overhead** 
 - **HTML stickers:** `src/textures/html-in-canvas.ts`, `src/textures/html-sticker-meta.ts`, `src/textures/html-sticker-compat.ts`, `src/textures/html-sticker-properties.ts`
 - **GLSL shader stickers:** `src/textures/shader-sticker.ts`, `src/textures/shader-runner.ts`, `src/textures/shader-sticker-host.ts`
 - **Cube Sticker API:** `src/textures/sticker-cube-api.ts`
-- **Live Tab & Cast:** `src/live-tab/`, `src/cast/`, `extension/`, `scripts/remote-browser-server.mjs`, `android-bridge/`
+- **Live Tab & Cast:** `src/live-tab/`, `src/cast/`, `src/extension/` (TypeScript MV3 extension + SolidJS popup + static assets built into gitignored `extension/` via `scripts/build-extension.mjs`), `scripts/remote-browser-server.mjs`, `android-bridge/`
 - **UI & Dev Labs:** `src/components/SurfaceMenu.tsx`, `src/components/SharedHtmlPrompt.tsx`, `src/components/ShaderFocusPill.tsx`, `src/components/editors/`, `src/dev/`

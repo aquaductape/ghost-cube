@@ -1,7 +1,7 @@
 # Workspace Agent Rules
 
 ## 1. Human Sticker Documentation (`docs/STICKERS.md`)
-- **Code is the source of truth:** Do **not** read `docs/STICKERS.md` to understand, debug, or plan changes to stickers. Always inspect the actual source files (`src/textures/`, `src/live-tab/`, `src/cast/`, `src/renderer.ts`, `src/components/SurfaceMenu.tsx`, `extension/`).
+- **Code is the source of truth:** Do **not** read `docs/STICKERS.md` to understand, debug, or plan changes to stickers. Always inspect the actual source files (`src/textures/`, `src/live-tab/`, `src/cast/`, `src/extension/`, `src/renderer.ts`, `src/components/SurfaceMenu.tsx`).
 - **Keep it updated on sticker changes:** Whenever you add, remove, or modify sticker types, rendering pipelines, settings, URL sharing behavior, the Ghost Cube Sticker API, live-tab capture/input, or Cast workflows, read only the relevant section(s) of `docs/STICKERS.md` at the end of your change and update it so the human documentation stays accurate.
 
 ## 2. `src/` Directory Organization (1-Level Domain Folders)
@@ -10,6 +10,7 @@
   - `src/textures/` — colors, CSS/SVG translation, inset gradients, HTML-in-Canvas & HTML stickers, GLSL shader stickers, metallic shader, overlay blitting, cube sticker API, swatches, theme sharing, favicon
   - `src/live-tab/` — live tab capture, browser extension bridge, remote browser client
   - `src/cast/` — 1-way QR WebRTC P2P casting, signaling, crypto, QR SVG, extension bundle entry
+  - `src/extension/` — Chrome MV3 Live Tab Bridge extension sources + static assets (`manifest.json`, `popup.html`, `offscreen.html`, `icons/`, strict TypeScript + SolidJS 2.0 popup, built into gitignored `extension/` via `npm run build:extension`)
   - `src/components/` — SolidJS UI components & menus (`src/components/editors/` for lazy editors/popovers)
   - `src/state/` — reactive stores, engine wiring, app context, preferences
   - `src/puzzles/` — puzzle geometry, variant loaders, solver & worker

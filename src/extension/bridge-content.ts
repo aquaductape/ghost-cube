@@ -2,30 +2,35 @@
 // to the extension background service worker over a persistent `chrome.runtime.Port`.
 // Exits immediately on non-Ghost-Cube pages with near-zero overhead.
 
-(() => {
-  const CHANNEL = 'ghost-cube-live-bridge';
-  const VERSION = '0.4.8';
+import { BRIDGE_CHANNEL, EXTENSION_VERSION, PORT_PAGE } from './protocol';
 
+declare global {
+  interface Window {
+    __ghostCubeBridgePing?: () => void;
+  }
+}
+
+(() => {
   if (typeof window.__ghostCubeBridgePing === 'function' && chrome.runtime?.id) {
     window.__ghostCubeBridgePing();
     return;
   }
 
-  function isGhostCubePage() {
+  function isGhostCubePage(): boolean {
     return Boolean(document.querySelector('svg#cube'));
   }
 
   let activated = false;
   let tornDown = false;
   let inBfCache = false;
-  let port = null;
+  let port: chrome.runtime.Port | null = null;
   let reconnectTimer = 0;
 
-  function postToPage(payload) {
-    window.postMessage({ channel: CHANNEL, dir: 'ext', ...payload }, '*');
+  function postToPage(payload: Record<string, unknown>): void {
+    window.postMessage({ channel: BRIDGE_CHANNEL, dir: 'ext', ...payload }, '*');
   }
 
-  function disconnectPort() {
+  function disconnectPort(): void {
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = 0;
@@ -37,7 +42,7 @@
     }
   }
 
-  function teardown() {
+  function teardown(): void {
     if (tornDown) return;
     tornDown = true;
     activated = false;
@@ -48,21 +53,21 @@
     delete window.__ghostCubeBridgePing;
   }
 
-  function onPageHide() {
+  function onPageHide(): void {
     inBfCache = true;
     // Disconnect cleanly before Chrome moves the page into back/forward cache
     // so Chrome never logs an unchecked BFCache runtime.lastError.
     disconnectPort();
   }
 
-  function onPageShow(event) {
+  function onPageShow(event: PageTransitionEvent): void {
     inBfCache = false;
     if (tornDown || !activated || !event.persisted) return;
     const p = ensurePort();
     if (p) p.postMessage({ type: 'get-state' });
   }
 
-  function ensurePort() {
+  function ensurePort(): chrome.runtime.Port | null {
     if (tornDown || inBfCache) return null;
     if (!chrome.runtime?.id) {
       teardown();
@@ -70,11 +75,11 @@
     }
     if (port) return port;
     try {
-      const next = chrome.runtime.connect({ name: 'ghost-cube-page' });
+      const next = chrome.runtime.connect({ name: PORT_PAGE });
       port = next;
-      next.onMessage.addListener((msg) => {
+      next.onMessage.addListener((msg: unknown) => {
         if (tornDown || !msg || typeof msg !== 'object') return;
-        postToPage(msg);
+        postToPage(msg as Record<string, unknown>);
       });
       next.onDisconnect.addListener(() => {
         // Always consume runtime.lastError (e.g. BFCache eviction or SW sleep) so Chrome
@@ -105,30 +110,30 @@
     }
   }
 
-  function activate() {
+  function activate(): void {
     if (tornDown || activated) return;
     if (!chrome.runtime?.id) {
       teardown();
       return;
     }
     activated = true;
-    document.documentElement.dataset.ghostLiveBridge = VERSION;
-    postToPage({ type: 'hello', version: VERSION });
+    document.documentElement.dataset.ghostLiveBridge = EXTENSION_VERSION;
+    postToPage({ type: 'hello', version: EXTENSION_VERSION });
     const p = ensurePort();
     if (p) p.postMessage({ type: 'get-state' });
   }
 
-  function onWindowMessage(event) {
+  function onWindowMessage(event: MessageEvent): void {
     if (tornDown || event.source !== window) return;
-    const data = event.data;
-    if (!data || data.channel !== CHANNEL || data.dir !== 'page') return;
+    const data = event.data as Record<string, unknown> | null;
+    if (!data || data.channel !== BRIDGE_CHANNEL || data.dir !== 'page') return;
     if (!chrome.runtime?.id) {
       teardown();
       return;
     }
     if (!activated) activate();
     if (data.type === 'ping') {
-      postToPage({ type: 'hello', version: VERSION });
+      postToPage({ type: 'hello', version: EXTENSION_VERSION });
       const p = ensurePort();
       if (p) p.postMessage({ type: 'get-state' });
       return;
@@ -152,7 +157,7 @@
     }
     if (!activated && isGhostCubePage()) activate();
     else if (activated) {
-      postToPage({ type: 'hello', version: VERSION });
+      postToPage({ type: 'hello', version: EXTENSION_VERSION });
       const p = ensurePort();
       if (p) p.postMessage({ type: 'get-state' });
     }

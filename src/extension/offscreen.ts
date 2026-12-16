@@ -1,17 +1,52 @@
 // MV3 Offscreen Document hosting the active tab MediaStream and P2P WebRTC
 // Cast connection so casting continues uninterrupted after the extension popup closes.
-(() => {
-  const port = chrome.runtime.connect({ name: 'ghost-cube-offscreen' });
 
-  let activeStream = null;
-  let activeTrack = null;
-  let streamPromise = null;
+import { createCastHost } from '../cast/webrtc-cast';
+import type { CastHostController, CastHostMeta } from '../cast/webrtc-cast';
+import {
+  LOCAL_APP_URL,
+  PORT_OFFSCREEN,
+} from './protocol';
+import type {
+  BgToOffscreenMessage,
+  OffscreenToBgMessage,
+  StreamIdDiag,
+} from './protocol';
+
+interface DetailedError extends Error {
+  details?: string;
+}
+
+type StreamIdReply = Extract<BgToOffscreenMessage, { type: 'cast-stream-id' }>;
+
+interface PendingStreamIdReq {
+  resolve: (value: StreamIdReply) => void;
+  reject: (err: DetailedError) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface ChromeTabCaptureConstraints extends MediaTrackConstraints {
+  mandatory: {
+    chromeMediaSource: 'tab';
+    chromeMediaSourceId: string;
+    maxWidth?: number;
+    maxHeight?: number;
+    maxFrameRate?: number;
+  };
+}
+
+(() => {
+  const port = chrome.runtime.connect({ name: PORT_OFFSCREEN });
+
+  let activeStream: MediaStream | null = null;
+  let activeTrack: MediaStreamTrack | null = null;
+  let streamPromise: Promise<MediaStream | null> | null = null;
   let castSessionSeq = 0;
-  let castTabId = null;
-  let castHost = null;
+  let castTabId: number | null = null;
+  let castHost: CastHostController | null = null;
   let nextStreamReqId = 1;
-  const pendingStreamIdReqs = new Map();
-  let activeMeta = {
+  const pendingStreamIdReqs = new Map<number, PendingStreamIdReq>();
+  let activeMeta: CastHostMeta = {
     label: 'Desktop tab',
     squareViewport: true,
     squareSize: 900,
@@ -19,30 +54,39 @@
     canSquare: true,
   };
 
-  function post(msg) {
+  function post(msg: OffscreenToBgMessage): void {
     try {
       port.postMessage(msg);
     } catch { /* service worker restarting */ }
   }
 
-  function makeDetailedError(message, details) {
-    const err = new Error(message);
+  function makeDetailedError(message: string, details?: string): DetailedError {
+    const err = new Error(message) as DetailedError;
     if (details) err.details = details;
     return err;
   }
 
-  function formatErrLine(err) {
+  function getErrorDetails(err: unknown): string | null {
+    if (err && typeof err === 'object' && 'details' in err) {
+      const d = (err as { details?: unknown }).details;
+      if (typeof d === 'string' && d) return d;
+    }
+    return null;
+  }
+
+  function formatErrLine(err: unknown): string {
     if (!err) return 'Unknown error';
     if (typeof err === 'string') return err;
-    const name = typeof err.name === 'string' && err.name ? err.name : 'Error';
-    const msg = typeof err.message === 'string' && err.message ? err.message : String(err);
-    const constraint = typeof err.constraint === 'string' && err.constraint ? ` (constraint=${err.constraint})` : '';
+    const obj = err as { name?: unknown; message?: unknown; constraint?: unknown };
+    const name = typeof obj.name === 'string' && obj.name ? obj.name : 'Error';
+    const msg = typeof obj.message === 'string' && obj.message ? obj.message : String(err);
+    const constraint = typeof obj.constraint === 'string' && obj.constraint ? ` (constraint=${obj.constraint})` : '';
     return `${name}: ${msg}${constraint}`;
   }
 
-  function formatDiagLines(diag) {
+  function formatDiagLines(diag: StreamIdDiag | undefined): string[] {
     if (!diag || typeof diag !== 'object') return [];
-    const lines = [];
+    const lines: string[] = [];
     if (diag.version) lines.push(`extension: v${diag.version}`);
     if (diag.tabId !== undefined && diag.tabId !== null) lines.push(`tabId: ${diag.tabId}`);
     if (diag.tabUrl) lines.push(`tabUrl: ${diag.tabUrl}`);
@@ -63,7 +107,7 @@
     return lines;
   }
 
-  function rejectAllPendingStreamReqs(reason) {
+  function rejectAllPendingStreamReqs(reason: string): void {
     for (const entry of pendingStreamIdReqs.values()) {
       clearTimeout(entry.timer);
       entry.reject(makeDetailedError(reason, reason));
@@ -71,7 +115,7 @@
     pendingStreamIdReqs.clear();
   }
 
-  function requestFreshStreamId(expectedSeq) {
+  function requestFreshStreamId(expectedSeq: number): Promise<StreamIdReply | null> {
     if (expectedSeq !== castSessionSeq) {
       return Promise.resolve(null);
     }
@@ -87,7 +131,7 @@
     });
   }
 
-  function stopCast(notify = true) {
+  function stopCast(notify = true): void {
     castSessionSeq++;
     castTabId = null;
     streamPromise = null;
@@ -112,33 +156,32 @@
     }
   }
 
-  async function openTabStreamWithConstraints(streamId, minimal) {
-    const mandatory = minimal
-      ? {
-          chromeMediaSource: 'tab',
-          chromeMediaSourceId: streamId,
-        }
-      : {
-          chromeMediaSource: 'tab',
-          chromeMediaSourceId: streamId,
-          maxWidth: 1920,
-          maxHeight: 1920,
-          maxFrameRate: 60,
-        };
-    return navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: { mandatory },
-    });
+  async function openTabStreamWithConstraints(streamId: string, minimal: boolean): Promise<MediaStream> {
+    const video: ChromeTabCaptureConstraints = {
+      mandatory: minimal
+        ? {
+            chromeMediaSource: 'tab',
+            chromeMediaSourceId: streamId,
+          }
+        : {
+            chromeMediaSource: 'tab',
+            chromeMediaSourceId: streamId,
+            maxWidth: 1920,
+            maxHeight: 1920,
+            maxFrameRate: 60,
+          },
+    };
+    return navigator.mediaDevices.getUserMedia({ audio: false, video });
   }
 
-  async function ensureStream(expectedSeq) {
+  async function ensureStream(expectedSeq: number): Promise<MediaStream | null> {
     if (expectedSeq !== castSessionSeq) return null;
     if (activeStream && activeTrack && activeTrack.readyState === 'live') {
       return activeStream;
     }
     if (streamPromise) return streamPromise;
 
-    const p = (async () => {
+    const p = (async (): Promise<MediaStream | null> => {
       // Mint a fresh single-use streamId right before getUserMedia() so it never
       // expires while the user scans the QR code (and keeps the popup open while waiting).
       const firstIdRes = await requestFreshStreamId(expectedSeq);
@@ -153,8 +196,8 @@
         throw makeDetailedError(errMsg, details);
       }
 
-      let stream = null;
-      let attempt1Err = null;
+      let stream: MediaStream | null = null;
+      let attempt1Err: unknown = null;
       try {
         stream = await openTabStreamWithConstraints(firstIdRes.streamId, false);
       } catch (err) {
@@ -162,8 +205,8 @@
         // Single-use streamIds are consumed on the first getUserMedia attempt:
         // request a fresh streamId and retry once with minimal constraints.
         if (expectedSeq === castSessionSeq) {
-          let retryIdRes = null;
-          let retryIdErr = null;
+          let retryIdRes: StreamIdReply | null = null;
+          let retryIdErr: unknown = null;
           try {
             retryIdRes = await requestFreshStreamId(expectedSeq);
           } catch (e) {
@@ -174,8 +217,8 @@
             try {
               stream = await openTabStreamWithConstraints(retryIdRes.streamId, true);
             } catch (attempt2Err) {
-              const primaryMsg = (attempt2Err && attempt2Err.message)
-                || (attempt1Err && attempt1Err.message)
+              const primaryMsg = (attempt2Err instanceof Error && attempt2Err.message)
+                || (attempt1Err instanceof Error && attempt1Err.message)
                 || 'Error starting tab capture';
               const detailLines = [
                 'stage: getUserMedia (tabCapture)',
@@ -183,13 +226,13 @@
                 `attempt 2 (minimal constraints): ${formatErrLine(attempt2Err)}`,
                 ...formatDiagLines(retryIdRes.diag || firstIdRes.diag),
               ];
-              if (attempt2Err && typeof attempt2Err.stack === 'string' && attempt2Err.stack.trim()) {
+              if (attempt2Err instanceof Error && attempt2Err.stack?.trim()) {
                 detailLines.push(`stack:\n${attempt2Err.stack.trim()}`);
               }
               throw makeDetailedError(primaryMsg, detailLines.join('\n'));
             }
           } else {
-            const primaryMsg = (attempt1Err && attempt1Err.message) || 'Error starting tab capture';
+            const primaryMsg = (attempt1Err instanceof Error && attempt1Err.message) || 'Error starting tab capture';
             const detailLines = [
               'stage: getUserMedia (tabCapture)',
               `attempt 1 (full constraints): ${formatErrLine(attempt1Err)}`,
@@ -239,11 +282,11 @@
     }
   }
 
-  async function startCast(msg) {
+  async function startCast(msg: Extract<BgToOffscreenMessage, { type: 'cast-start' }>): Promise<void> {
     stopCast(false);
     const seq = castSessionSeq;
     castTabId = typeof msg.tabId === 'number' ? msg.tabId : null;
-    const appUrl = typeof msg.appUrl === 'string' && msg.appUrl ? msg.appUrl : 'http://localhost:5173/';
+    const appUrl = typeof msg.appUrl === 'string' && msg.appUrl ? msg.appUrl : LOCAL_APP_URL;
     if (msg.meta && typeof msg.meta === 'object') {
       activeMeta = { ...activeMeta, ...msg.meta };
     }
@@ -257,8 +300,8 @@
     }
 
     try {
-      let hostRef = null;
-      const host = await globalThis.GhostCast.createCastHost({
+      let hostRef: CastHostController | null = null;
+      const host = await createCastHost({
         appUrl,
         getStream: () => ensureStream(seq),
         getMeta: () => activeMeta,
@@ -312,9 +355,8 @@
       if (seq === castSessionSeq) {
         stopCast(false);
         const message = err instanceof Error ? err.message : 'Failed to start WebRTC cast host.';
-        const details = (err && typeof err === 'object' && typeof err.details === 'string' && err.details)
-          ? err.details
-          : `stage: createCastHost\n${formatErrLine(err)}\ntabId: ${castTabId ?? 'none'}\ntimestamp: ${new Date().toISOString()}`;
+        const details = getErrorDetails(err)
+          || `stage: createCastHost\n${formatErrLine(err)}\ntabId: ${castTabId ?? 'none'}\ntimestamp: ${new Date().toISOString()}`;
         post({
           type: 'cast-error',
           error: message,
@@ -324,57 +366,68 @@
     }
   }
 
-  port.onMessage.addListener((msg) => {
-    if (!msg || typeof msg !== 'object') return;
-    if (msg.type === 'cast-start') {
-      void startCast(msg);
-    } else if (msg.type === 'cast-stream-id') {
-      const entry = pendingStreamIdReqs.get(msg.reqId);
-      if (entry) {
-        pendingStreamIdReqs.delete(msg.reqId);
-        clearTimeout(entry.timer);
-        entry.resolve(msg);
+  port.onMessage.addListener((raw: unknown) => {
+    if (!raw || typeof raw !== 'object') return;
+    const msg = raw as BgToOffscreenMessage;
+    switch (msg.type) {
+      case 'cast-start':
+        void startCast(msg);
+        break;
+      case 'cast-stream-id': {
+        const entry = pendingStreamIdReqs.get(msg.reqId);
+        if (entry) {
+          pendingStreamIdReqs.delete(msg.reqId);
+          clearTimeout(entry.timer);
+          entry.resolve(msg);
+        }
+        break;
       }
-    } else if (msg.type === 'cast-meta') {
-      if (msg.meta && typeof msg.meta === 'object') {
-        activeMeta = { ...activeMeta, ...msg.meta };
-        if (castHost) castHost.sendMeta(activeMeta);
-      }
-    } else if (msg.type === 'cast-input-focus') {
-      if (msg.focus && typeof msg.focus === 'object' && castHost) {
-        castHost.sendInputFocus(msg.focus);
-      }
-    } else if (msg.type === 'cast-editable-rects') {
-      if (Array.isArray(msg.rects) && castHost) {
-        castHost.sendEditableRects(msg.rects);
-      }
-    } else if (msg.type === 'cast-stop') {
-      stopCast(true);
-    } else if (msg.type === 'cast-manual-offer') {
-      if (!castHost) {
-        post({ type: 'cast-manual-offer-result', offer: null, error: 'Cast host not active.' });
-        return;
-      }
-      void castHost.createManualOffer().then((offer) => {
-        post({ type: 'cast-manual-offer-result', offer });
-      }).catch((err) => {
-        post({
-          type: 'cast-manual-offer-result',
-          offer: null,
-          error: err instanceof Error ? err.message : String(err),
-          details: (err && typeof err === 'object' && typeof err.details === 'string') ? err.details : formatErrLine(err),
+      case 'cast-meta':
+        if (msg.meta && typeof msg.meta === 'object') {
+          activeMeta = { ...activeMeta, ...msg.meta };
+          if (castHost) castHost.sendMeta(activeMeta);
+        }
+        break;
+      case 'cast-input-focus':
+        if (msg.focus && typeof msg.focus === 'object' && castHost) {
+          castHost.sendInputFocus(msg.focus);
+        }
+        break;
+      case 'cast-editable-rects':
+        if (Array.isArray(msg.rects) && castHost) {
+          castHost.sendEditableRects(msg.rects);
+        }
+        break;
+      case 'cast-stop':
+        stopCast(true);
+        break;
+      case 'cast-manual-offer':
+        if (!castHost) {
+          post({ type: 'cast-manual-offer-result', offer: null, error: 'Cast host not active.' });
+          return;
+        }
+        void castHost.createManualOffer().then((offer) => {
+          post({ type: 'cast-manual-offer-result', offer });
+        }).catch((err: unknown) => {
+          post({
+            type: 'cast-manual-offer-result',
+            offer: null,
+            error: err instanceof Error ? err.message : String(err),
+            details: getErrorDetails(err) || formatErrLine(err),
+          });
         });
-      });
-    } else if (msg.type === 'cast-manual-answer') {
-      if (!castHost || typeof msg.answer !== 'string') {
-        post({ type: 'cast-manual-answer-result', ok: false });
-        return;
-      }
-      void castHost.acceptManualAnswer(msg.answer).then((ok) => {
-        post({ type: 'cast-manual-answer-result', ok });
-      }).catch(() => {
-        post({ type: 'cast-manual-answer-result', ok: false });
-      });
+        break;
+      case 'cast-manual-answer':
+        if (!castHost || typeof msg.answer !== 'string') {
+          post({ type: 'cast-manual-answer-result', ok: false });
+          return;
+        }
+        void castHost.acceptManualAnswer(msg.answer).then((ok) => {
+          post({ type: 'cast-manual-answer-result', ok });
+        }).catch(() => {
+          post({ type: 'cast-manual-answer-result', ok: false });
+        });
+        break;
     }
   });
 

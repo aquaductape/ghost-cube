@@ -2,22 +2,51 @@
 // (no chrome.debugger banner). Maps normalized (u, v) coordinates into the tab's
 // live CSS viewport and replays pointer, click, wheel, and keyboard events.
 
+import type {
+  LiveTabInputEvent,
+  LiveTabKeyInput,
+  LiveTabPointerInput,
+  LiveTabTextInput,
+  LiveTabWheelInput,
+} from '../live-tab/live-tab-bridge';
+import type { DomInputEnvelope } from './protocol';
+
+declare global {
+  interface Window {
+    __ghostCubeDomAgent?: {
+      handle(msg: LiveTabInputEvent): void;
+    };
+  }
+}
+
+interface HitPoint {
+  el: Element | null;
+  x: number;
+  y: number;
+  doc: Document;
+}
+
+type MouseLikeInput = Partial<Pick<
+  LiveTabPointerInput,
+  'button' | 'buttons' | 'clickCount' | 'ctrlKey' | 'shiftKey' | 'altKey' | 'metaKey'
+>>;
+
 (() => {
   if (window.__ghostCubeDomAgent) return;
 
-  let lastHoverEl = null;
-  let pointerDownEl = null;
+  let lastHoverEl: Element | null = null;
+  let pointerDownEl: Element | null = null;
   let pointerDownX = 0;
   let pointerDownY = 0;
 
   const FOCUSABLE_RE = /^(?:INPUT|TEXTAREA|SELECT|BUTTON|A)$/;
   const CLICKABLE_SELECTOR = 'a[href], button, label, summary, input, select, textarea, [role="button"], [role="link"], [role="tab"], [role="checkbox"], [role="switch"]';
 
-  function deepElementFromPoint(x, y) {
-    let doc = document;
+  function deepElementFromPoint(x: number, y: number): HitPoint {
+    let doc: Document = document;
     let cx = x;
     let cy = y;
-    let el = doc.elementFromPoint(cx, cy);
+    let el: Element | null = doc.elementFromPoint(cx, cy);
     for (let depth = 0; depth < 8 && el; depth++) {
       if (el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function') {
         const inner = el.shadowRoot.elementFromPoint(cx, cy);
@@ -25,7 +54,7 @@
         el = inner;
         continue;
       }
-      if (el.tagName === 'IFRAME') {
+      if (el instanceof HTMLIFrameElement) {
         try {
           const innerDoc = el.contentDocument;
           if (!innerDoc) break;
@@ -46,7 +75,12 @@
     return { el: el || document.body || document.documentElement, x: cx, y: cy, doc };
   }
 
-  function makeMouseInit(x, y, msg, extra = {}) {
+  function makeMouseInit(
+    x: number,
+    y: number,
+    msg: MouseLikeInput,
+    extra: Partial<MouseEventInit> = {},
+  ): MouseEventInit {
     return {
       bubbles: true,
       cancelable: true,
@@ -67,7 +101,12 @@
     };
   }
 
-  function makePointerInit(x, y, msg, extra = {}) {
+  function makePointerInit(
+    x: number,
+    y: number,
+    msg: MouseLikeInput,
+    extra: Partial<PointerEventInit> = {},
+  ): PointerEventInit {
     return {
       ...makeMouseInit(x, y, msg, extra),
       pointerId: 1,
@@ -79,11 +118,11 @@
     };
   }
 
-  function isTextEditable(el) {
-    if (!el) return false;
+  function isTextEditable(el: Element | null): el is HTMLElement {
+    if (!(el instanceof HTMLElement)) return false;
     if (el.isContentEditable) return true;
-    if (el.tagName === 'TEXTAREA') return !el.readOnly && !el.disabled;
-    if (el.tagName === 'INPUT') {
+    if (el instanceof HTMLTextAreaElement) return !el.readOnly && !el.disabled;
+    if (el instanceof HTMLInputElement) {
       const t = (el.type || 'text').toLowerCase();
       return !el.readOnly && !el.disabled && ![
         'button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'range', 'color', 'hidden',
@@ -92,8 +131,8 @@
     return false;
   }
 
-  function setNativeInputValue(el, nextValue) {
-    const proto = el.tagName === 'TEXTAREA'
+  function setNativeInputValue(el: HTMLInputElement | HTMLTextAreaElement, nextValue: string): void {
+    const proto = el instanceof HTMLTextAreaElement
       ? HTMLTextAreaElement.prototype
       : HTMLInputElement.prototype;
     const desc = Object.getOwnPropertyDescriptor(proto, 'value');
@@ -104,7 +143,7 @@
     }
   }
 
-  function applyTextEdit(el, key) {
+  function applyTextEdit(el: HTMLElement, key: string): void {
     if (el.isContentEditable) {
       if (key === 'Backspace') {
         document.execCommand('delete');
@@ -117,6 +156,7 @@
       }
       return;
     }
+    if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) return;
 
     const val = el.value ?? '';
     const start = typeof el.selectionStart === 'number' ? el.selectionStart : val.length;
@@ -125,7 +165,7 @@
     let nextVal = val;
     let nextPos = start;
     let inputType = 'insertText';
-    let data = null;
+    let data: string | null = null;
 
     if (key === 'Backspace') {
       inputType = 'deleteContentBackward';
@@ -150,7 +190,7 @@
         return;
       }
     } else if (key === 'Enter') {
-      if (el.tagName === 'TEXTAREA') {
+      if (el instanceof HTMLTextAreaElement) {
         inputType = 'insertLineBreak';
         nextVal = val.slice(0, start) + '\n' + val.slice(end);
         nextPos = start + 1;
@@ -180,7 +220,7 @@
     }));
   }
 
-  function scrollNearest(el, dx, dy) {
+  function scrollNearest(el: Element | null, dx: number, dy: number): void {
     let remX = dx;
     let remY = dy;
     let cur = el;
@@ -209,7 +249,7 @@
     }
   }
 
-  function handleMove(msg) {
+  function handleMove(msg: LiveTabPointerInput): void {
     const vw = window.innerWidth || 1;
     const vh = window.innerHeight || 1;
     const rawX = Math.max(0, Math.min(vw - 1, msg.u * vw));
@@ -239,7 +279,7 @@
     }
   }
 
-  function handleDown(msg) {
+  function handleDown(msg: LiveTabPointerInput): void {
     const vw = window.innerWidth || 1;
     const vh = window.innerHeight || 1;
     const rawX = Math.max(0, Math.min(vw - 1, msg.u * vw));
@@ -254,17 +294,23 @@
     el.dispatchEvent(new PointerEvent('pointerdown', makePointerInit(hit.x, hit.y, msg)));
     el.dispatchEvent(new MouseEvent('mousedown', makeMouseInit(hit.x, hit.y, msg)));
 
-    const focusTarget = (el.tabIndex >= 0 || FOCUSABLE_RE.test(el.tagName) || el.isContentEditable)
+    const isDirectlyFocusable = (el instanceof HTMLElement && (el.tabIndex >= 0 || el.isContentEditable))
+      || FOCUSABLE_RE.test(el.tagName);
+    const focusTarget = isDirectlyFocusable
       ? el
       : el.closest('a[href], button, input, textarea, select, [tabindex], [contenteditable="true"]');
-    if (focusTarget && typeof focusTarget.focus === 'function') {
+    if (focusTarget instanceof HTMLElement && typeof focusTarget.focus === 'function') {
       try { focusTarget.focus({ preventScroll: true }); } catch { /* ignore */ }
-    } else if (document.activeElement && document.activeElement !== document.body && typeof document.activeElement.blur === 'function') {
+    } else if (
+      document.activeElement instanceof HTMLElement
+      && document.activeElement !== document.body
+      && typeof document.activeElement.blur === 'function'
+    ) {
       document.activeElement.blur();
     }
   }
 
-  function handleUp(msg) {
+  function handleUp(msg: LiveTabPointerInput): void {
     const vw = window.innerWidth || 1;
     const vh = window.innerHeight || 1;
     const rawX = Math.max(0, Math.min(vw - 1, msg.u * vw));
@@ -284,9 +330,18 @@
     } else if (button === 0 && dist <= 12) {
       const clickable = el.closest(CLICKABLE_SELECTOR) || el;
       // Trigger native click behavior on links, buttons, checkboxes, labels, details summaries.
-      if (clickable !== el && clickable.contains(pointerDownEl || el) && typeof clickable.click === 'function') {
+      if (
+        clickable !== el
+        && clickable instanceof HTMLElement
+        && clickable.contains(pointerDownEl || el)
+        && typeof clickable.click === 'function'
+      ) {
         clickable.click();
-      } else if (typeof el.click === 'function' && (el.matches(CLICKABLE_SELECTOR) || el.tagName === 'IMG' || el.tagName === 'SPAN' || el.tagName === 'DIV')) {
+      } else if (
+        el instanceof HTMLElement
+        && typeof el.click === 'function'
+        && (el.matches(CLICKABLE_SELECTOR) || el.tagName === 'IMG' || el.tagName === 'SPAN' || el.tagName === 'DIV')
+      ) {
         el.click();
       } else {
         el.dispatchEvent(new MouseEvent('click', makeMouseInit(hit.x, hit.y, msg)));
@@ -298,7 +353,7 @@
     pointerDownEl = null;
   }
 
-  function handleWheel(msg) {
+  function handleWheel(msg: LiveTabWheelInput): void {
     const vw = window.innerWidth || 1;
     const vh = window.innerHeight || 1;
     const rawX = Math.max(0, Math.min(vw - 1, msg.u * vw));
@@ -321,7 +376,7 @@
     }
   }
 
-  function handleKey(msg) {
+  function handleKey(msg: LiveTabKeyInput): void {
     const active = document.activeElement || document.body || document.documentElement;
     if (!active) return;
     const type = msg.kind === 'keyup' ? 'keyup' : 'keydown';
@@ -348,7 +403,11 @@
       applyTextEdit(active, key);
       return;
     }
-    if (key === ' ' && active.matches && active.matches('button, a[href], summary, [role="button"], [role="checkbox"], [role="switch"]')) {
+    if (
+      key === ' '
+      && active instanceof HTMLElement
+      && active.matches('button, a[href], summary, [role="button"], [role="checkbox"], [role="switch"]')
+    ) {
       if (typeof active.click === 'function') active.click();
       return;
     }
@@ -378,18 +437,19 @@
     }
   }
 
-  function handleText(msg) {
+  function handleText(msg: LiveTabTextInput): void {
     const text = typeof msg.text === 'string' ? msg.text : '';
     if (!text) return;
-    let active = document.activeElement;
+    let active: Element | null = document.activeElement;
     while (active && active.shadowRoot && active.shadowRoot.activeElement) {
       active = active.shadowRoot.activeElement;
     }
-    if (!active || !isTextEditable(active)) return;
+    if (!isTextEditable(active)) return;
     if (active.isContentEditable) {
       document.execCommand('insertText', false, text);
       return;
     }
+    if (!(active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement)) return;
     const val = active.value ?? '';
     const start = typeof active.selectionStart === 'number' ? active.selectionStart : val.length;
     const end = typeof active.selectionEnd === 'number' ? active.selectionEnd : val.length;
@@ -406,18 +466,23 @@
     }));
   }
 
-  function handleBlur() {
-    let active = document.activeElement;
+  function handleBlur(): void {
+    let active: Element | null = document.activeElement;
     while (active && active.shadowRoot && active.shadowRoot.activeElement) {
       active = active.shadowRoot.activeElement;
     }
-    if (active && active !== document.body && active !== document.documentElement && typeof active.blur === 'function') {
+    if (
+      active instanceof HTMLElement
+      && active !== document.body
+      && active !== document.documentElement
+      && typeof active.blur === 'function'
+    ) {
       try { active.blur(); } catch { /* ignore */ }
     }
   }
 
   window.__ghostCubeDomAgent = {
-    handle(msg) {
+    handle(msg: LiveTabInputEvent) {
       if (!msg || typeof msg !== 'object') return;
       switch (msg.kind) {
         case 'move':
@@ -442,16 +507,14 @@
         case 'blur':
           handleBlur();
           break;
-        default:
-          break;
       }
     },
   };
 
   if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
-    chrome.runtime.onMessage.addListener((msg) => {
-      if (msg && msg.__ghostDomInput) {
-        window.__ghostCubeDomAgent.handle(msg.payload);
+    chrome.runtime.onMessage.addListener((msg: unknown) => {
+      if (msg && typeof msg === 'object' && (msg as DomInputEnvelope).__ghostDomInput) {
+        window.__ghostCubeDomAgent?.handle((msg as DomInputEnvelope).payload);
       }
     });
   }
