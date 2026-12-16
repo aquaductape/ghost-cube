@@ -210,12 +210,6 @@
         color: var(--muted);
         line-height: 1.38;
       }
-      .err {
-        margin-top: 6px;
-        font-size: 11px;
-        color: var(--danger);
-        word-break: break-word;
-      }
       details {
         margin-top: 8px;
         border-top: 1px solid var(--line);
@@ -234,6 +228,66 @@
         display: flex;
         flex-direction: column;
         gap: 6px;
+      }
+      .err-dropdown {
+        margin-top: 8px;
+        border: 1px solid rgba(248, 113, 113, 0.4);
+        border-radius: 8px;
+        background: rgba(248, 113, 113, 0.08);
+        padding: 6px 8px;
+      }
+      .err-dropdown summary {
+        color: var(--danger);
+        font-size: 11.5px;
+        font-weight: 600;
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        list-style: none;
+      }
+      .err-dropdown summary::-webkit-details-marker {
+        display: none;
+      }
+      .err-dropdown summary::before {
+        content: '▸';
+        font-size: 10px;
+        flex: none;
+        transition: transform 0.12s ease;
+      }
+      .err-dropdown[open] summary::before {
+        transform: rotate(90deg);
+      }
+      .err-summary-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+        flex: 1;
+      }
+      .err-msg {
+        margin: 6px 0 0;
+        padding: 6px 7px;
+        border-radius: 6px;
+        border: 1px solid rgba(248, 113, 113, 0.25);
+        background: var(--well);
+        color: #fecaca;
+        font: 10.5px/1.38 ui-monospace, SFMono-Regular, Menlo, monospace;
+        white-space: pre-wrap;
+        word-break: break-word;
+        max-height: 140px;
+        overflow-y: auto;
+        user-select: text;
+      }
+      .err-actions {
+        display: flex;
+        gap: 6px;
+        margin-top: 6px;
+      }
+      .err-actions button {
+        height: 24px;
+        font-size: 11px;
+        padding: 0 8px;
+        border-radius: 6px;
       }
       .section-sep {
         margin-top: 6px;
@@ -282,7 +336,15 @@
         placeholder="https://aquaductape.github.io/ghost-cube/"
         aria-label="Ghost Cube App URL for QR code"
       />
-      <div id="cast-err" class="err" hidden></div>
+
+      <details id="cast-err-details" class="err-dropdown" hidden>
+        <summary><span id="cast-err-summary" class="err-summary-text">Error details</span></summary>
+        <pre id="cast-err-msg" class="err-msg"></pre>
+        <div class="err-actions">
+          <button id="cast-err-copy" type="button">Copy error</button>
+          <button id="cast-err-retry" class="primary" type="button">Retry</button>
+        </div>
+      </details>
 
       <details id="cast-manual-details" hidden>
         <summary>Offline manual pairing</summary>
@@ -304,7 +366,14 @@
         <button id="mode-dom" type="button">DOM</button>
       </div>
       <div id="mode-hint" class="hint"></div>
-      <div id="err-box" class="err" hidden></div>
+
+      <details id="err-details" class="err-dropdown" hidden>
+        <summary><span id="err-summary" class="err-summary-text">Error details</span></summary>
+        <pre id="err-msg" class="err-msg"></pre>
+        <div class="err-actions">
+          <button id="err-copy" type="button">Copy error</button>
+        </div>
+      </details>
 
       <details class="section-sep">
         <summary>Desktop tab binding</summary>

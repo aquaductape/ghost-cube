@@ -1436,23 +1436,33 @@ export const SurfaceMenu: VoidComponent = () => {
 
       <Show when={liveActive() && liveBridge().connected && liveBridge().boundTab && liveBridge().lastError}>
         {(err) => (
-          <div
+          <details
             id="surface-live-bridge-error"
-            class="px-[8px] py-[4px] rounded-[7px] border border-danger-line bg-well text-danger text-[0.7rem] leading-[1.35] break-words"
+            class="px-[8px] py-[5px] rounded-[7px] border border-danger-line bg-well text-danger text-[0.7rem] leading-[1.35]"
           >
-            {err()}
-          </div>
+            <summary class="cursor-pointer select-none font-semibold truncate">
+              Bridge error: {err()}
+            </summary>
+            <pre class="mt-[5px] mb-0 p-[6px] rounded-[6px] border border-danger-line/50 bg-surface/60 text-danger font-mono text-[0.66rem] leading-[1.38] whitespace-pre-wrap break-words max-h-[120px] overflow-auto select-text">
+              {err()}
+            </pre>
+          </details>
         )}
       </Show>
 
       <Show when={isStickers() && !liveActive() && liveStatus().error}>
         {(err) => (
-          <div
+          <details
             id="surface-live-tab-error"
-            class="px-[8px] py-[5px] rounded-[7px] border border-danger-line bg-well text-danger text-[0.72rem] leading-[1.35] break-words"
+            class="px-[8px] py-[5px] rounded-[7px] border border-danger-line bg-well text-danger text-[0.72rem] leading-[1.35]"
           >
-            {err()}
-          </div>
+            <summary class="cursor-pointer select-none font-semibold truncate">
+              Error: {err()}
+            </summary>
+            <pre class="mt-[5px] mb-0 p-[6px] rounded-[6px] border border-danger-line/50 bg-surface/60 text-danger font-mono text-[0.66rem] leading-[1.38] whitespace-pre-wrap break-words max-h-[130px] overflow-auto select-text">
+              {liveStatus().errorDetails || err()}
+            </pre>
+          </details>
         )}
       </Show>
 

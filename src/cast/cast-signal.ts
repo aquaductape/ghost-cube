@@ -19,9 +19,11 @@ export type CastSignalRole = 'host' | 'guest';
 export interface CastSignalEnvelope {
   readonly id: string;
   readonly from: CastSignalRole;
-  readonly t: 'hello' | 'offer' | 'answer' | 'ice' | 'bye';
+  readonly t: 'hello' | 'offer' | 'answer' | 'ice' | 'bye' | 'error';
   readonly sdp?: string;
   readonly candidate?: RTCIceCandidateInit;
+  readonly error?: string;
+  readonly errorDetails?: string;
 }
 
 export interface CastSignalStatus {

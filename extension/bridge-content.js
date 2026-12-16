@@ -4,7 +4,7 @@
 
 (() => {
   const CHANNEL = 'ghost-cube-live-bridge';
-  const VERSION = '0.3.11';
+  const VERSION = '0.4.7';
 
   if (typeof window.__ghostCubeBridgePing === 'function' && chrome.runtime?.id) {
     window.__ghostCubeBridgePing();
@@ -17,6 +17,7 @@
 
   let activated = false;
   let tornDown = false;
+  let inBfCache = false;
   let port = null;
   let reconnectTimer = 0;
 
@@ -24,21 +25,45 @@
     window.postMessage({ channel: CHANNEL, dir: 'ext', ...payload }, '*');
   }
 
-  function teardown() {
-    if (tornDown) return;
-    tornDown = true;
-    activated = false;
+  function disconnectPort() {
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = 0;
     }
+    const cur = port;
     port = null;
+    if (cur) {
+      try { cur.disconnect(); } catch { /* ignore */ }
+    }
+  }
+
+  function teardown() {
+    if (tornDown) return;
+    tornDown = true;
+    activated = false;
+    disconnectPort();
     window.removeEventListener('message', onWindowMessage);
+    window.removeEventListener('pagehide', onPageHide);
+    window.removeEventListener('pageshow', onPageShow);
     delete window.__ghostCubeBridgePing;
   }
 
+  function onPageHide() {
+    inBfCache = true;
+    // Disconnect cleanly before Chrome moves the page into back/forward cache
+    // so Chrome never logs an unchecked BFCache runtime.lastError.
+    disconnectPort();
+  }
+
+  function onPageShow(event) {
+    inBfCache = false;
+    if (tornDown || !activated || !event.persisted) return;
+    const p = ensurePort();
+    if (p) p.postMessage({ type: 'get-state' });
+  }
+
   function ensurePort() {
-    if (tornDown) return null;
+    if (tornDown || inBfCache) return null;
     if (!chrome.runtime?.id) {
       teardown();
       return null;
@@ -52,6 +77,9 @@
         postToPage(msg);
       });
       next.onDisconnect.addListener(() => {
+        // Always consume runtime.lastError (e.g. BFCache eviction or SW sleep) so Chrome
+        // never surfaces "Unchecked runtime.lastError" on chrome://extensions.
+        void chrome.runtime.lastError;
         if (port === next) port = null;
         if (!chrome.runtime?.id) {
           // Extension reloaded/disabled -> clean up old invalidated script immediately so
@@ -60,10 +88,10 @@
           return;
         }
         // Reconnect lazily if the MV3 service worker cycled while Ghost Cube stayed open.
-        if (activated && !reconnectTimer) {
+        if (activated && !inBfCache && !reconnectTimer) {
           reconnectTimer = window.setTimeout(() => {
             reconnectTimer = 0;
-            if (activated && !tornDown && !port) {
+            if (activated && !inBfCache && !tornDown && !port) {
               const p = ensurePort();
               if (p) p.postMessage({ type: 'get-state' });
             }
@@ -131,6 +159,8 @@
   };
 
   window.addEventListener('message', onWindowMessage);
+  window.addEventListener('pagehide', onPageHide);
+  window.addEventListener('pageshow', onPageShow);
 
   if (isGhostCubePage()) {
     activate();

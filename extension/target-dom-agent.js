@@ -378,6 +378,44 @@
     }
   }
 
+  function handleText(msg) {
+    const text = typeof msg.text === 'string' ? msg.text : '';
+    if (!text) return;
+    let active = document.activeElement;
+    while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+      active = active.shadowRoot.activeElement;
+    }
+    if (!active || !isTextEditable(active)) return;
+    if (active.isContentEditable) {
+      document.execCommand('insertText', false, text);
+      return;
+    }
+    const val = active.value ?? '';
+    const start = typeof active.selectionStart === 'number' ? active.selectionStart : val.length;
+    const end = typeof active.selectionEnd === 'number' ? active.selectionEnd : val.length;
+    const nextVal = val.slice(0, start) + text + val.slice(end);
+    const nextPos = start + text.length;
+    setNativeInputValue(active, nextVal);
+    try { active.setSelectionRange(nextPos, nextPos); } catch { /* ignore */ }
+    active.dispatchEvent(new InputEvent('input', {
+      bubbles: true,
+      cancelable: false,
+      composed: true,
+      inputType: 'insertText',
+      data: text,
+    }));
+  }
+
+  function handleBlur() {
+    let active = document.activeElement;
+    while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+      active = active.shadowRoot.activeElement;
+    }
+    if (active && active !== document.body && active !== document.documentElement && typeof active.blur === 'function') {
+      try { active.blur(); } catch { /* ignore */ }
+    }
+  }
+
   window.__ghostCubeDomAgent = {
     handle(msg) {
       if (!msg || typeof msg !== 'object') return;
@@ -397,6 +435,12 @@
         case 'keydown':
         case 'keyup':
           handleKey(msg);
+          break;
+        case 'text':
+          handleText(msg);
+          break;
+        case 'blur':
+          handleBlur();
           break;
         default:
           break;

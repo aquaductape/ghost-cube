@@ -70,11 +70,35 @@ export interface LiveTabKeyInput {
   readonly metaKey?: boolean;
 }
 
-export type LiveTabInputEvent = LiveTabPointerInput | LiveTabWheelInput | LiveTabKeyInput;
+export interface LiveTabTextInput {
+  readonly kind: 'text';
+  readonly text: string;
+}
+
+export interface LiveTabBlurInput {
+  readonly kind: 'blur';
+}
+
+export type LiveTabInputEvent =
+  | LiveTabPointerInput
+  | LiveTabWheelInput
+  | LiveTabKeyInput
+  | LiveTabTextInput
+  | LiveTabBlurInput;
+
+export interface LiveTabEditableFocus {
+  readonly editable: boolean;
+  readonly inputType: string;
+  readonly inputMode: string;
+  readonly enterKeyHint: string;
+  readonly multiline: boolean;
+  readonly seq: number;
+}
 
 export interface LiveTabBridge {
   getState(): LiveTabBridgeState;
   onStateChange(listener: (state: LiveTabBridgeState) => void): () => void;
+  onInputFocus(listener: (focus: LiveTabEditableFocus) => void): () => void;
   ping(): void;
   refreshTabs(): void;
   openUrl(url: string, reuseBound?: boolean): void;
@@ -121,6 +145,7 @@ export function createLiveTabBridge(): LiveTabBridge {
   };
 
   const listeners = new Set<(next: LiveTabBridgeState) => void>();
+  const focusListeners = new Set<(focus: LiveTabEditableFocus) => void>();
   let nextRequestId = 1;
   const pendingCaptureRequests = new Map<number, (result: OpenAndCaptureResult) => void>();
 
@@ -167,6 +192,20 @@ export function createLiveTabBridge(): LiveTabBridge {
       return;
     }
 
+    if (data.type === 'input-focus' && data.focus && typeof data.focus === 'object') {
+      const f = data.focus as Record<string, unknown>;
+      const focus: LiveTabEditableFocus = {
+        editable: Boolean(f.editable),
+        inputType: typeof f.inputType === 'string' ? f.inputType : 'text',
+        inputMode: typeof f.inputMode === 'string' ? f.inputMode : '',
+        enterKeyHint: typeof f.enterKeyHint === 'string' ? f.enterKeyHint : '',
+        multiline: Boolean(f.multiline),
+        seq: typeof f.seq === 'number' ? f.seq : 0,
+      };
+      for (const fn of focusListeners) fn(focus);
+      return;
+    }
+
     if (data.type === 'state') {
       const tabsRaw = Array.isArray(data.tabs) ? data.tabs : [];
       const tabs: LiveTabCandidate[] = [];
@@ -206,6 +245,10 @@ export function createLiveTabBridge(): LiveTabBridge {
     onStateChange(listener) {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
+    },
+    onInputFocus(listener) {
+      focusListeners.add(listener);
+      return () => { focusListeners.delete(listener); };
     },
     ping() {
       post({ type: 'ping' });
@@ -275,6 +318,7 @@ export function createLiveTabBridge(): LiveTabBridge {
       }
       pendingCaptureRequests.clear();
       listeners.clear();
+      focusListeners.clear();
     },
   };
 }

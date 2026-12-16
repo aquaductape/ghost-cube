@@ -6,7 +6,7 @@
 
 import type { HtmlStickerScene } from '../renderer';
 import type { CastConnectionState } from '../cast/webrtc-cast';
-import type { LiveTabBridge, LiveTabBridgeState, LiveTabInputEvent, LiveTabInputMode, OpenAndCaptureResult } from './live-tab-bridge';
+import type { LiveTabBridge, LiveTabBridgeState, LiveTabEditableFocus, LiveTabInputEvent, LiveTabInputMode, OpenAndCaptureResult } from './live-tab-bridge';
 import type { RemoteBrowserBackend } from './remote-browser-client';
 import type { HtmlStickerFit } from '../textures/html-sticker-meta';
 import type { ShaderStickerAspect, ShaderStickerMapping } from '../textures/shader-sticker';
@@ -45,12 +45,14 @@ export interface LiveTabStatus {
   readonly castRelays: number;
   readonly castLanHint: boolean;
   readonly castError: string | null;
+  readonly castErrorDetails: string | null;
   readonly castCanInput: boolean;
   readonly castCanSquare: boolean;
   readonly label: string | null;
   readonly width: number;
   readonly height: number;
   readonly error: string | null;
+  readonly errorDetails: string | null;
   readonly settings: LiveTabStickerSettings;
 }
 
@@ -192,10 +194,12 @@ export function createLazyLiveTabStickerHost(
   const focusListeners = new Set<(focused: boolean) => void>();
   const snapshotListeners = new Set<() => void>();
   const bridgeListeners = new Set<(state: LiveTabBridgeState) => void>();
+  const bridgeFocusListeners = new Set<(focus: LiveTabEditableFocus) => void>();
   let unsubRealStatus: (() => void) | null = null;
   let unsubRealFocus: (() => void) | null = null;
   let unsubRealSnapshot: (() => void) | null = null;
   let unsubRealBridge: (() => void) | null = null;
+  let unsubRealBridgeFocus: (() => void) | null = null;
 
   const getIdleStatus = (): LiveTabStatus => ({
     state: 'idle',
@@ -212,12 +216,14 @@ export function createLazyLiveTabStickerHost(
     castRelays: 0,
     castLanHint: false,
     castError: null,
+    castErrorDetails: null,
     castCanInput: false,
     castCanSquare: false,
     label: null,
     width: 0,
     height: 0,
     error: null,
+    errorDetails: null,
     settings: { ...pendingSettings },
   });
 
@@ -242,6 +248,12 @@ export function createLazyLiveTabStickerHost(
   const emitBridge = (st: LiveTabBridgeState): void => {
     for (const fn of bridgeListeners) {
       try { fn(st); } catch { /* ignore */ }
+    }
+  };
+
+  const emitBridgeFocus = (focus: LiveTabEditableFocus): void => {
+    for (const fn of bridgeFocusListeners) {
+      try { fn(focus); } catch { /* ignore */ }
     }
   };
 
@@ -283,6 +295,7 @@ export function createLazyLiveTabStickerHost(
           unsubRealFocus = host.onFocusChange(emitFocus);
           unsubRealSnapshot = host.onSnapshot(emitSnapshot);
           unsubRealBridge = host.bridge.onStateChange(emitBridge);
+          unsubRealBridgeFocus = host.bridge.onInputFocus(emitBridgeFocus);
           emitStatus(host.getStatus());
           emitBridge(host.bridge.getState());
           return host;
@@ -300,6 +313,10 @@ export function createLazyLiveTabStickerHost(
     onStateChange(listener) {
       bridgeListeners.add(listener);
       return () => { bridgeListeners.delete(listener); };
+    },
+    onInputFocus(listener) {
+      bridgeFocusListeners.add(listener);
+      return () => { bridgeFocusListeners.delete(listener); };
     },
     ping() {
       if (real) real.bridge.ping();
@@ -428,16 +445,19 @@ export function createLazyLiveTabStickerHost(
       unsubRealFocus?.();
       unsubRealSnapshot?.();
       unsubRealBridge?.();
+      unsubRealBridgeFocus?.();
       unsubRealStatus = null;
       unsubRealFocus = null;
       unsubRealSnapshot = null;
       unsubRealBridge = null;
+      unsubRealBridgeFocus = null;
       real?.dispose();
       real = null;
       statusListeners.clear();
       focusListeners.clear();
       snapshotListeners.clear();
       bridgeListeners.clear();
+      bridgeFocusListeners.clear();
     },
   };
 }

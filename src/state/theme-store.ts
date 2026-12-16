@@ -969,7 +969,13 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
       } catch { /* ignore history restrictions */ }
       say('Connecting to desktop cast…');
       void engine.liveTabHost.joinCast(cast.roomId, cast.key).then((ok) => {
-        if (ok) say('Connected to desktop cast.');
+        if (ok) {
+          say('Connected to desktop cast.');
+        } else {
+          const st = engine.liveTabHost.getStatus();
+          say(st.error || 'Could not connect to desktop cast.');
+          openSurfaceMenu('stickers');
+        }
       });
     };
 

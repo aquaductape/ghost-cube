@@ -6,7 +6,7 @@
 //   and immediately closes all relays once direct P2P WebRTC connects.
 // - Also includes a pure-offline manual copy/paste Offer/Answer fallback.
 
-import type { LiveTabInputEvent } from '../live-tab/live-tab-bridge';
+import type { LiveTabEditableFocus, LiveTabInputEvent } from '../live-tab/live-tab-bridge';
 import {
   buildCastUrl,
   fromBase64Url,
@@ -41,16 +41,17 @@ export interface CastHostStatus {
   readonly relayNames: readonly string[];
   readonly lanFallbackHint: boolean;
   readonly error: string | null;
+  readonly errorDetails: string | null;
 }
 
 export interface CastHostCallbacks {
   /** Override base app URL (used by the Chrome extension offscreen host). */
   readonly appUrl?: string;
-  getStream(): MediaStream | null;
+  getStream(): MediaStream | null | Promise<MediaStream | null>;
   getMeta(): CastHostMeta;
   onRemoteInput(event: LiveTabInputEvent): void;
   onRemoteNavigate(action: 'back' | 'forward' | 'reload' | 'goto', url?: string): void;
-  onRemoteSquare(enabled: boolean, size?: number): void;
+  onRemoteSquare(enabled: boolean, size?: number, forceResync?: boolean): void;
   onStatusChange(status: CastHostStatus): void;
 }
 
@@ -58,6 +59,7 @@ export interface CastHostController {
   getStatus(): CastHostStatus;
   replaceStream(stream: MediaStream | null): void;
   sendMeta(meta: CastHostMeta): void;
+  sendInputFocus(focus: LiveTabEditableFocus): void;
   createManualOffer(): Promise<string>;
   acceptManualAnswer(code: string): Promise<boolean>;
   close(): void;
@@ -66,22 +68,24 @@ export interface CastHostController {
 export interface CastReceiverCallbacks {
   onStream(stream: MediaStream): void;
   onMeta(meta: CastHostMeta): void;
-  onStateChange(state: CastConnectionState, error?: string | null): void;
-  onEnded(reason?: string): void;
+  onInputFocus?(focus: LiveTabEditableFocus): void;
+  onStateChange(state: CastConnectionState, error?: string | null, errorDetails?: string | null): void;
+  onEnded(reason?: string, errorDetails?: string | null): void;
 }
 
 export interface CastReceiverController {
   sendInput(event: LiveTabInputEvent): void;
   navigate(action: 'back' | 'forward' | 'reload' | 'goto', url?: string): void;
-  setSquareViewport(enabled: boolean, size?: number): void;
+  setSquareViewport(enabled: boolean, size?: number, forceResync?: boolean): void;
   close(): void;
 }
 
 type DataChannelMessage =
   | { readonly t: 'meta'; readonly meta: CastHostMeta }
+  | { readonly t: 'input-focus'; readonly focus: LiveTabEditableFocus }
   | { readonly t: 'input'; readonly event: LiveTabInputEvent }
   | { readonly t: 'nav'; readonly action: 'back' | 'forward' | 'reload' | 'goto'; readonly url?: string }
-  | { readonly t: 'square'; readonly enabled: boolean; readonly size?: number }
+  | { readonly t: 'square'; readonly enabled: boolean; readonly size?: number; readonly forceResync?: boolean }
   | { readonly t: 'bye' };
 
 async function compressText(str: string): Promise<Uint8Array> {
@@ -199,6 +203,22 @@ function tuneVideoSender(sender: RTCRtpSender): void {
   } catch { /* ignore */ }
 }
 
+function extractErrorInfo(err: unknown, fallback: string): { message: string; details: string } {
+  if (err && typeof err === 'object') {
+    const rec = err as { name?: unknown; message?: unknown; details?: unknown; stack?: unknown };
+    const message = typeof rec.message === 'string' && rec.message.trim() ? rec.message.trim() : fallback;
+    if (typeof rec.details === 'string' && rec.details.trim()) {
+      return { message, details: rec.details.trim() };
+    }
+    const name = typeof rec.name === 'string' && rec.name ? rec.name : 'Error';
+    const header = message.startsWith(`${name}:`) ? message : `${name}: ${message}`;
+    const stack = typeof rec.stack === 'string' && rec.stack.trim() ? `\n${rec.stack.trim()}` : '';
+    return { message, details: `${header}${stack}` };
+  }
+  const message = typeof err === 'string' && err.trim() ? err.trim() : fallback;
+  return { message, details: message };
+}
+
 // ---------------------------------------------------------------------------
 // Desktop Host (sends live tab MediaStream, receives touch/scroll/nav via DC)
 // ---------------------------------------------------------------------------
@@ -212,6 +232,7 @@ export async function createCastHost(callbacks: CastHostCallbacks): Promise<Cast
 
   let state: CastConnectionState = 'waiting';
   let error: string | null = null;
+  let errorDetails: string | null = null;
   let closed = false;
 
   let pc: RTCPeerConnection | null = null;
@@ -234,6 +255,7 @@ export async function createCastHost(callbacks: CastHostCallbacks): Promise<Cast
     relayNames: signalRelays.relays,
     lanFallbackHint,
     error,
+    errorDetails,
   });
 
   const emitStatus = (): void => {
@@ -265,20 +287,23 @@ export async function createCastHost(callbacks: CastHostCallbacks): Promise<Cast
     pendingIce = [];
   };
 
-  const createPeerConnection = (trickleToSignal: boolean): RTCPeerConnection => {
+  const createPeerConnection = async (trickleToSignal: boolean): Promise<RTCPeerConnection | null> => {
     closePeer();
+    const stream = await callbacks.getStream();
+    if (closed) return null;
+    const track = stream?.getVideoTracks()[0];
+    if (!stream || !track) {
+      throw new Error('Unable to capture this tab.');
+    }
+
     const nextPc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
     pc = nextPc;
 
-    const stream = callbacks.getStream();
-    const track = stream?.getVideoTracks()[0];
-    if (track && stream) {
-      try {
-        if ('contentHint' in track) track.contentHint = 'detail';
-      } catch { /* ignore */ }
-      videoSender = nextPc.addTrack(track, stream);
-      tuneVideoSender(videoSender);
-    }
+    try {
+      if ('contentHint' in track) track.contentHint = 'detail';
+    } catch { /* ignore */ }
+    videoSender = nextPc.addTrack(track, stream);
+    tuneVideoSender(videoSender);
 
     const nextDc = nextPc.createDataChannel('ghost-input', { ordered: true });
     dc = nextDc;
@@ -292,11 +317,12 @@ export async function createCastHost(callbacks: CastHostCallbacks): Promise<Cast
       try { msg = JSON.parse(ev.data) as DataChannelMessage; } catch { return; }
       if (msg.t === 'input') callbacks.onRemoteInput(msg.event);
       else if (msg.t === 'nav') callbacks.onRemoteNavigate(msg.action, msg.url);
-      else if (msg.t === 'square') callbacks.onRemoteSquare(msg.enabled, msg.size);
+      else if (msg.t === 'square') callbacks.onRemoteSquare(msg.enabled, msg.size, msg.forceResync);
       else if (msg.t === 'bye') {
         closePeer();
         state = 'waiting';
         error = null;
+        errorDetails = null;
         if (!signal) {
           signal = openCastSignalChannel(creds.roomId, creds.key, 'host', { localOrigin: localSignalOrigin });
           wireSignal(signal);
@@ -318,6 +344,7 @@ export async function createCastHost(callbacks: CastHostCallbacks): Promise<Cast
         if (state !== 'connected') {
           state = 'connected';
           error = null;
+          errorDetails = null;
           emitStatus();
           // Close public signaling relays shortly after direct P2P connects!
           if (signal && signalCloseTimer === undefined) {
@@ -337,8 +364,11 @@ export async function createCastHost(callbacks: CastHostCallbacks): Promise<Cast
           closePeer();
           state = 'waiting';
           error = cs === 'failed' ? 'Phone disconnected — scan QR again to reconnect.' : null;
+          errorDetails = cs === 'failed'
+            ? `WebRTC peer connection failed (connectionState=${cs}, iceConnectionState=${ice}).`
+            : null;
           if (!signal) {
-            signal = openCastSignalChannel(creds.roomId, creds.key, 'host');
+            signal = openCastSignalChannel(creds.roomId, creds.key, 'host', { localOrigin: localSignalOrigin });
             wireSignal(signal);
           }
           emitStatus();
@@ -352,6 +382,8 @@ export async function createCastHost(callbacks: CastHostCallbacks): Promise<Cast
   };
 
   let handlingOffer = false;
+  let lastOfferErrAt = 0;
+  const OFFER_ERR_COOLDOWN_MS = 3500;
 
   const handleSignalMessage = async (msg: CastSignalEnvelope): Promise<void> => {
     if (closed) return;
@@ -359,20 +391,33 @@ export async function createCastHost(callbacks: CastHostCallbacks): Promise<Cast
       if (handlingOffer) return;
       // Ignore repeated hellos once already connected to this peer
       if (state === 'connected') return;
+      // Avoid hammering getMediaStreamId/getUserMedia on every 1.2s hello retry after an error.
+      if (state === 'error' && Date.now() - lastOfferErrAt < OFFER_ERR_COOLDOWN_MS) {
+        if (error) {
+          signal?.send({ t: 'error', error, ...(errorDetails ? { errorDetails } : {}) });
+        }
+        return;
+      }
       handlingOffer = true;
       try {
         state = 'connecting';
         error = null;
+        errorDetails = null;
         emitStatus();
-        const nextPc = createPeerConnection(true);
+        const nextPc = await createPeerConnection(true);
+        if (!nextPc || closed || pc !== nextPc) return;
         const offer = await nextPc.createOffer();
         if (closed || pc !== nextPc) return;
         await nextPc.setLocalDescription(offer);
         signal?.send({ t: 'offer', sdp: offer.sdp });
       } catch (err) {
+        lastOfferErrAt = Date.now();
+        const info = extractErrorInfo(err, 'Unable to create WebRTC offer.');
         state = 'error';
-        error = err instanceof Error ? err.message : 'Unable to create WebRTC offer.';
+        error = info.message;
+        errorDetails = info.details;
         emitStatus();
+        signal?.send({ t: 'error', error: info.message, errorDetails: info.details });
       } finally {
         handlingOffer = false;
       }
@@ -384,8 +429,10 @@ export async function createCastHost(callbacks: CastHostCallbacks): Promise<Cast
           try { await pc.addIceCandidate(cand); } catch { /* ignore */ }
         }
       } catch (err) {
+        const info = extractErrorInfo(err, 'Failed to apply remote answer.');
         state = 'error';
-        error = err instanceof Error ? err.message : 'Failed to apply remote answer.';
+        error = info.message;
+        errorDetails = info.details;
         emitStatus();
       }
     } else if (msg.t === 'ice' && msg.candidate && pc) {
@@ -428,8 +475,14 @@ export async function createCastHost(callbacks: CastHostCallbacks): Promise<Cast
     sendMeta(meta: CastHostMeta) {
       sendDc({ t: 'meta', meta });
     },
+    sendInputFocus(focus: LiveTabEditableFocus) {
+      sendDc({ t: 'input-focus', focus });
+    },
     async createManualOffer(): Promise<string> {
-      const nextPc = createPeerConnection(false);
+      const nextPc = await createPeerConnection(false);
+      if (!nextPc || closed || pc !== nextPc) {
+        throw new Error('Cast session closed.');
+      }
       const offer = await nextPc.createOffer();
       await nextPc.setLocalDescription(offer);
       await waitForIceComplete(nextPc, 2500);
@@ -443,12 +496,15 @@ export async function createCastHost(callbacks: CastHostCallbacks): Promise<Cast
       try {
         state = 'connecting';
         error = null;
+        errorDetails = null;
         emitStatus();
         await pc.setRemoteDescription({ type: 'answer', sdp });
         return true;
       } catch (err) {
+        const info = extractErrorInfo(err, 'Invalid answer code.');
         state = 'error';
-        error = err instanceof Error ? err.message : 'Invalid answer code.';
+        error = info.message;
+        errorDetails = info.details;
         emitStatus();
         return false;
       }
@@ -487,10 +543,10 @@ export function createCastReceiver(
 
   let signal: CastSignalChannel | null = openCastSignalChannel(roomId, secretKey, 'guest');
 
-  const setState = (next: CastConnectionState, err?: string | null): void => {
+  const setState = (next: CastConnectionState, err?: string | null, errDetails?: string | null): void => {
     if (closed) return;
     state = next;
-    callbacks.onStateChange(next, err ?? null);
+    callbacks.onStateChange(next, err ?? null, errDetails ?? null);
   };
 
   const stopTimers = (): void => {
@@ -523,6 +579,7 @@ export function createCastReceiver(
       let msg: DataChannelMessage;
       try { msg = JSON.parse(msgEv.data) as DataChannelMessage; } catch { return; }
       if (msg.t === 'meta') callbacks.onMeta(msg.meta);
+      else if (msg.t === 'input-focus') callbacks.onInputFocus?.(msg.focus);
       else if (msg.t === 'bye') {
         callbacks.onEnded('Desktop ended cast.');
       }
@@ -555,7 +612,10 @@ export function createCastReceiver(
       }
     } else if (cs === 'failed' || cs === 'closed') {
       stopTimers();
-      callbacks.onEnded('Cast connection lost.');
+      callbacks.onEnded(
+        'Cast connection lost.',
+        `WebRTC receiver peer closed (connectionState=${cs}, iceConnectionState=${ice}, iceGatheringState=${nextPc.iceGatheringState}).`,
+      );
     }
   };
   nextPc.addEventListener('connectionstatechange', onConnState);
@@ -577,7 +637,8 @@ export function createCastReceiver(
           await nextPc.setLocalDescription(answer);
           signal?.send({ t: 'answer', sdp: answer.sdp });
         } catch (err) {
-          setState('error', err instanceof Error ? err.message : 'Unable to answer cast offer.');
+          const info = extractErrorInfo(err, 'Unable to answer cast offer.');
+          setState('error', info.message, info.details);
         }
       })();
     } else if (msg.t === 'ice' && msg.candidate) {
@@ -586,6 +647,12 @@ export function createCastReceiver(
       } else if (pendingIce.length < 64) {
         pendingIce.push(msg.candidate);
       }
+    } else if (msg.t === 'error') {
+      stopTimers();
+      const errText = msg.error || 'Desktop cast failed.';
+      const detailsText = msg.errorDetails || errText;
+      setState('error', errText, detailsText);
+      callbacks.onEnded(errText, detailsText);
     }
   });
 
@@ -601,8 +668,16 @@ export function createCastReceiver(
 
   connectTimeout = window.setTimeout(() => {
     if (!closed && state !== 'connected') {
-      setState('error', 'Could not reach desktop cast. Make sure Cast is open on desktop and try again.');
-      callbacks.onEnded('Timed out waiting for desktop cast.');
+      const relays = signal?.getStatus().relays ?? [];
+      const details = [
+        'Timed out after 25s waiting for desktop WebRTC offer.',
+        `room=${roomId}`,
+        `relaysConnected=${relays.length > 0 ? relays.join(', ') : 'none'}`,
+        `receivedOffer=${receivedOffer}`,
+        `pcState=${nextPc.connectionState} iceState=${nextPc.iceConnectionState}`,
+      ].join('\n');
+      setState('error', 'Could not reach desktop cast. Make sure Cast is open on desktop and try again.', details);
+      callbacks.onEnded('Timed out waiting for desktop cast.', details);
     }
   }, 25_000);
 
@@ -615,8 +690,8 @@ export function createCastReceiver(
     navigate(action, url) {
       sendDc({ t: 'nav', action, url });
     },
-    setSquareViewport(enabled, size) {
-      sendDc({ t: 'square', enabled, size });
+    setSquareViewport(enabled, size, forceResync) {
+      sendDc({ t: 'square', enabled, size, ...(forceResync ? { forceResync: true } : {}) });
     },
     close() {
       if (closed) return;
@@ -668,6 +743,7 @@ export async function createManualCastReceiver(
       let msg: DataChannelMessage;
       try { msg = JSON.parse(msgEv.data) as DataChannelMessage; } catch { return; }
       if (msg.t === 'meta') callbacks.onMeta(msg.meta);
+      else if (msg.t === 'input-focus') callbacks.onInputFocus?.(msg.focus);
       else if (msg.t === 'bye') callbacks.onEnded('Desktop ended cast.');
     });
   });
@@ -695,7 +771,9 @@ export async function createManualCastReceiver(
     controller: {
       sendInput(event) { sendDc({ t: 'input', event }); },
       navigate(action, url) { sendDc({ t: 'nav', action, url }); },
-      setSquareViewport(enabled, size) { sendDc({ t: 'square', enabled, size }); },
+      setSquareViewport(enabled, size, forceResync) {
+        sendDc({ t: 'square', enabled, size, ...(forceResync ? { forceResync: true } : {}) });
+      },
       close() {
         if (closed) return;
         closed = true;

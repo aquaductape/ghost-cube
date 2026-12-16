@@ -4,7 +4,7 @@
 //   - 'dom' mode: chrome.scripting content agent (no Chrome debugging banner)
 //   - 'cdp' mode: chrome.debugger CDP Input.dispatch* (full native isTrusted:true fidelity)
 
-const VERSION = '0.4.3';
+const VERSION = '0.4.7';
 const MODE_STORAGE_KEY = 'ghost-live-input-mode-v2';
 const CAST_APP_URL_KEY = 'ghost-cast-app-url-v1';
 const DEFAULT_CAST_APP_URL = 'https://aquaductape.github.io/ghost-cube/';
@@ -26,8 +26,11 @@ let castCreds = null;
 let castUrl = null;
 let castRelays = 0;
 let castError = null;
+let castErrorDetails = null;
 let pendingManualOfferResolvers = [];
 let pendingManualAnswerResolvers = [];
+let nextPopupStreamReqId = 1;
+const pendingPopupStreamResolvers = new Map();
 
 void chrome.storage.local.get(CAST_APP_URL_KEY).then((res) => {
   const saved = res?.[CAST_APP_URL_KEY];
@@ -922,6 +925,7 @@ async function buildStatePayload(excludeTabIds = new Set()) {
       url: castUrl,
       relays: castRelays,
       error: castError,
+      errorDetails: castErrorDetails,
     },
   };
 }
@@ -967,6 +971,17 @@ async function ensureOffscreenPort() {
       hasDoc = ctxs.length > 0;
     }
   } catch { /* ignore */ }
+
+  if (hasDoc && !offscreenPort) {
+    // An orphaned offscreen document survived a service worker restart without reconnecting;
+    // recreate it cleanly so ensureOffscreenPort() never hangs waiting for a dead port.
+    try {
+      if (chrome.offscreen && typeof chrome.offscreen.closeDocument === 'function') {
+        await chrome.offscreen.closeDocument();
+      }
+      hasDoc = false;
+    } catch { /* ignore */ }
+  }
 
   if (!hasDoc) {
     try {
@@ -1014,6 +1029,12 @@ async function stopExtensionCast(closeDoc = true) {
   castUrl = null;
   castRelays = 0;
   castError = null;
+  castErrorDetails = null;
+  for (const entry of pendingPopupStreamResolvers.values()) {
+    clearTimeout(entry.timer);
+    entry.resolve({ streamId: null, error: 'Cast stopped.' });
+  }
+  pendingPopupStreamResolvers.clear();
   if (offscreenPort) {
     try { offscreenPort.postMessage({ type: 'cast-stop' }); } catch { /* ignore */ }
   }
@@ -1028,6 +1049,7 @@ async function stopExtensionCast(closeDoc = true) {
   if (wasActive) {
     await broadcastState();
   }
+  cancelFocusProbes();
 }
 
 function cancelSquareResync() {
@@ -1036,6 +1058,190 @@ function cancelSquareResync() {
     clearTimeout(squareResyncTimer);
     squareResyncTimer = null;
   }
+}
+
+function scheduleCastSquareResync(tabId, delayMs = 420) {
+  if (!squareViewport || !streamingActive || typeof tabId !== 'number' || boundTabId !== tabId) return;
+  const seq = ++squareResyncSeq;
+  if (squareResyncTimer !== null) {
+    clearTimeout(squareResyncTimer);
+    squareResyncTimer = null;
+  }
+  squareResyncTimer = setTimeout(() => {
+    squareResyncTimer = null;
+    if (seq !== squareResyncSeq) return;
+    if (!squareViewport || !streamingActive || boundTabId !== tabId || cdpAttachedTabId !== tabId) return;
+    void resyncSquareViewportOverride(tabId, true);
+  }, delayMs);
+}
+
+// Editable input focus detection for Desktop -> Mobile Chrome Cast (triggers Android soft keyboard).
+const INSPECT_EDITABLE_EXPR = `(() => {
+  try {
+    let el = document.activeElement;
+    for (let depth = 0; depth < 8 && el; depth++) {
+      if (el.shadowRoot && el.shadowRoot.activeElement) {
+        el = el.shadowRoot.activeElement;
+        continue;
+      }
+      if (el.tagName === 'IFRAME') {
+        try {
+          const inner = el.contentDocument && el.contentDocument.activeElement;
+          if (inner && inner !== el) { el = inner; continue; }
+        } catch {}
+      }
+      break;
+    }
+    if (!el) return { editable: false };
+    const tag = (el.tagName || '').toLowerCase();
+    const ce = Boolean(el.isContentEditable);
+    const role = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();
+    const skip = { button:1, submit:1, reset:1, checkbox:1, radio:1, range:1, color:1, file:1, image:1, hidden:1 };
+    const type = tag === 'input' ? String(el.type || 'text').toLowerCase() : '';
+    const editable = ce
+      || tag === 'textarea'
+      || (tag === 'input' && !skip[type] && !el.disabled && !el.readOnly)
+      || (role === 'textbox' && !el.hasAttribute('aria-readonly') && !el.hasAttribute('aria-disabled'));
+    if (!editable) return { editable: false };
+    return {
+      editable: true,
+      inputType: type || (tag === 'textarea' ? 'textarea' : 'text'),
+      inputMode: (el.getAttribute && el.getAttribute('inputmode')) || '',
+      enterKeyHint: (el.getAttribute && el.getAttribute('enterkeyhint')) || '',
+      multiline: tag === 'textarea' || ce,
+    };
+  } catch { return { editable: false }; }
+})()`;
+
+let focusProbeToken = 0;
+let focusProbeTimer = null;
+let focusFollowUpTimer = null;
+let castFocusSeq = 0;
+let lastCastFocus = {
+  editable: false,
+  inputType: '',
+  inputMode: '',
+  enterKeyHint: '',
+  multiline: false,
+};
+
+function cancelFocusProbes() {
+  focusProbeToken++;
+  if (focusProbeTimer !== null) {
+    clearTimeout(focusProbeTimer);
+    focusProbeTimer = null;
+  }
+  if (focusFollowUpTimer !== null) {
+    clearTimeout(focusFollowUpTimer);
+    focusFollowUpTimer = null;
+  }
+}
+
+function emitEditableFocus(info, forceBump = false) {
+  const editable = Boolean(info && info.editable);
+  const next = {
+    editable,
+    inputType: editable ? String(info.inputType || 'text') : '',
+    inputMode: editable ? String(info.inputMode || '') : '',
+    enterKeyHint: editable ? String(info.enterKeyHint || '') : '',
+    multiline: editable && Boolean(info.multiline),
+  };
+  const changed = next.editable !== lastCastFocus.editable
+    || next.inputType !== lastCastFocus.inputType
+    || next.inputMode !== lastCastFocus.inputMode
+    || next.enterKeyHint !== lastCastFocus.enterKeyHint
+    || next.multiline !== lastCastFocus.multiline;
+  if (!changed && !(editable && forceBump)) return;
+  lastCastFocus = next;
+  castFocusSeq++;
+  const focus = { ...next, seq: castFocusSeq };
+  if (castActive && offscreenPort) {
+    try { offscreenPort.postMessage({ type: 'cast-input-focus', focus }); } catch { /* ignore */ }
+  }
+  for (const port of pagePorts.keys()) {
+    try { port.postMessage({ type: 'input-focus', focus }); } catch { /* ignore */ }
+  }
+}
+
+async function inspectTabEditableFocus(tabId) {
+  if (cdpAttachedTabId === tabId) {
+    const res = await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+      expression: INSPECT_EDITABLE_EXPR,
+      returnByValue: true,
+    });
+    return res?.result?.value || { editable: false };
+  }
+  const [res] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: () => {
+      try {
+        let el = document.activeElement;
+        for (let depth = 0; depth < 8 && el; depth++) {
+          if (el.shadowRoot && el.shadowRoot.activeElement) {
+            el = el.shadowRoot.activeElement;
+            continue;
+          }
+          if (el.tagName === 'IFRAME') {
+            try {
+              const inner = el.contentDocument && el.contentDocument.activeElement;
+              if (inner && inner !== el) { el = inner; continue; }
+            } catch { /* cross-origin */ }
+          }
+          break;
+        }
+        if (!el) return { editable: false };
+        const tag = (el.tagName || '').toLowerCase();
+        const ce = Boolean(el.isContentEditable);
+        const role = ((el.getAttribute && el.getAttribute('role')) || '').toLowerCase();
+        const skip = { button: 1, submit: 1, reset: 1, checkbox: 1, radio: 1, range: 1, color: 1, file: 1, image: 1, hidden: 1 };
+        const type = tag === 'input' ? String(el.type || 'text').toLowerCase() : '';
+        const editable = ce
+          || tag === 'textarea'
+          || (tag === 'input' && !skip[type] && !el.disabled && !el.readOnly)
+          || (role === 'textbox' && !el.hasAttribute('aria-readonly') && !el.hasAttribute('aria-disabled'));
+        if (!editable) return { editable: false };
+        return {
+          editable: true,
+          inputType: type || (tag === 'textarea' ? 'textarea' : 'text'),
+          inputMode: (el.getAttribute && el.getAttribute('inputmode')) || '',
+          enterKeyHint: (el.getAttribute && el.getAttribute('enterkeyhint')) || '',
+          multiline: tag === 'textarea' || ce,
+        };
+      } catch {
+        return { editable: false };
+      }
+    },
+  });
+  return res?.result || { editable: false };
+}
+
+async function runCastFocusProbe(tabId, token, fromTap, allowFollowUp) {
+  if (token !== focusProbeToken || boundTabId !== tabId || !streamingActive) return;
+  try {
+    const val = await inspectTabEditableFocus(tabId);
+    if (token !== focusProbeToken || boundTabId !== tabId) return;
+    if (val && val.editable) {
+      emitEditableFocus(val, fromTap);
+    } else {
+      emitEditableFocus({ editable: false }, false);
+      if (allowFollowUp) {
+        focusFollowUpTimer = setTimeout(() => {
+          focusFollowUpTimer = null;
+          void runCastFocusProbe(tabId, token, true, false);
+        }, 140);
+      }
+    }
+  } catch { /* ignore during navigation */ }
+}
+
+function scheduleCastFocusProbe(tabId, fromTap, delayMs) {
+  if (!castActive && pagePorts.size === 0) return;
+  cancelFocusProbes();
+  const token = focusProbeToken;
+  focusProbeTimer = setTimeout(() => {
+    focusProbeTimer = null;
+    void runCastFocusProbe(tabId, token, fromTap, fromTap);
+  }, delayMs);
 }
 
 async function isBoundTabSharingWindowWithGhost(tabId) {
@@ -1115,7 +1321,7 @@ async function resyncSquareViewportOverride(tabId, forceBounce = false) {
   if (forceBounce || squareAppliedTabId === tabId) {
     await clearSquareViewportOverride(tabId);
     if (seq !== squareResyncSeq) return;
-    await new Promise((r) => setTimeout(r, 60));
+    await new Promise((r) => setTimeout(r, castActive ? 110 : 60));
     if (seq !== squareResyncSeq) return;
   }
   if (!squareViewport || !streamingActive || boundTabId !== tabId || cdpAttachedTabId !== tabId) return;
@@ -1477,6 +1683,23 @@ async function dispatchCdpInput(tabId, msg) {
     return;
   }
 
+  if (msg.kind === 'text') {
+    const text = typeof msg.text === 'string' ? msg.text : '';
+    if (!text) return;
+    await chrome.debugger.sendCommand({ tabId }, 'Input.insertText', { text });
+    return;
+  }
+
+  if (msg.kind === 'blur') {
+    try {
+      await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+        expression: '(() => { let el = document.activeElement; while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement; if (el && el !== document.body && el !== document.documentElement && el.blur) el.blur(); })()',
+      });
+    } catch { /* ignore */ }
+    lastCastFocus = { editable: false, inputType: '', inputMode: '', enterKeyHint: '', multiline: false };
+    return;
+  }
+
   if (msg.kind === 'keydown' || msg.kind === 'keyup') {
     const key = typeof msg.key === 'string' ? msg.key : '';
     const code = typeof msg.code === 'string' ? msg.code : '';
@@ -1567,6 +1790,14 @@ async function pumpInputQueue() {
         } else {
           await dispatchDomInput(tabId, next);
         }
+        if (next.kind === 'up' && (next.button === 0 || next.button === undefined)) {
+          scheduleCastFocusProbe(tabId, true, 30);
+        } else if (next.kind === 'keydown' && (next.key === 'Enter' || next.key === 'Escape' || next.key === 'Tab')) {
+          scheduleCastFocusProbe(tabId, false, 60);
+        } else if (next.kind === 'blur') {
+          cancelFocusProbes();
+          lastCastFocus = { editable: false, inputType: '', inputMode: '', enterKeyHint: '', multiline: false };
+        }
         if (lastError !== null) {
           lastError = null;
           void broadcastState();
@@ -1634,15 +1865,20 @@ async function handleCommand(msg, senderTabId, senderPort = null) {
     case 'set-viewport': {
       cancelSquareResync();
       const nextSquare = Boolean(msg.square);
+      const forceResync = Boolean(msg.forceResync);
       const rawSize = Number(msg.size);
       if (Number.isFinite(rawSize) && rawSize > 0) {
         squareViewportSize = Math.round(Math.min(SQUARE_VIEWPORT_MAX, Math.max(SQUARE_VIEWPORT_MIN, rawSize)));
       }
       squareViewport = nextSquare;
       lastError = null;
-      await syncCdpLifecycle(Boolean(msg.fromCastRemote));
+      await syncCdpLifecycle(Boolean(msg.fromCastRemote) || forceResync);
       if (cdpAttachedTabId !== null && cdpAttachedTabId === boundTabId) {
-        await syncSquareViewportOverride();
+        if (nextSquare && (forceResync || squareAppliedTabId === boundTabId)) {
+          await resyncSquareViewportOverride(boundTabId, true);
+        } else {
+          await syncSquareViewportOverride(true);
+        }
       }
       await broadcastState();
       break;
@@ -1912,12 +2148,12 @@ async function handleCommand(msg, senderTabId, senderPort = null) {
 
     case 'cast-start': {
       const tabId = typeof msg.tabId === 'number' ? msg.tabId : null;
-      const streamId = typeof msg.streamId === 'string' ? msg.streamId : '';
       const rawAppUrl = typeof msg.appUrl === 'string' && /^https?:\/\//i.test(msg.appUrl.trim())
         ? msg.appUrl.trim()
         : castAppUrl;
-      if (tabId === null || !streamId) {
+      if (tabId === null) {
         castError = 'Unable to capture this tab.';
+        castErrorDetails = `stage: cast-start\nMissing target tab ID.\ntimestamp: ${new Date().toISOString()}`;
         castState = 'error';
         await broadcastState();
         break;
@@ -1928,6 +2164,7 @@ async function handleCommand(msg, senderTabId, senderPort = null) {
       castTabId = tabId;
       castState = 'waiting';
       castError = null;
+      castErrorDetails = null;
       streamingActive = true;
       lastError = null;
 
@@ -1948,15 +2185,17 @@ async function handleCommand(msg, senderTabId, senderPort = null) {
         const op = await ensureOffscreenPort();
         op.postMessage({
           type: 'cast-start',
-          streamId,
+          tabId,
           appUrl: castAppUrl,
           meta: buildExtensionCastMeta(boundTabSummary),
         });
       } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
         castActive = false;
         castTabId = null;
         castState = 'error';
-        castError = err instanceof Error ? err.message : String(err);
+        castError = errMsg;
+        castErrorDetails = `stage: ensureOffscreenPort\n${errMsg}\ntabId: ${tabId}\ntimestamp: ${new Date().toISOString()}`;
       }
       await broadcastState();
       break;
@@ -1967,16 +2206,29 @@ async function handleCommand(msg, senderTabId, senderPort = null) {
       break;
     }
 
+    case 'cast-popup-stream-id-result': {
+      const entry = pendingPopupStreamResolvers.get(msg.reqId);
+      if (entry) {
+        pendingPopupStreamResolvers.delete(msg.reqId);
+        clearTimeout(entry.timer);
+        entry.resolve({
+          streamId: typeof msg.streamId === 'string' && msg.streamId ? msg.streamId : null,
+          error: typeof msg.error === 'string' && msg.error ? msg.error : null,
+        });
+      }
+      break;
+    }
+
     case 'cast-manual-offer': {
       if (!castActive || !offscreenPort) {
         if (senderPort) {
-          try { senderPort.postMessage({ type: 'cast-manual-offer-result', offer: null }); } catch { /* ignore */ }
+          try { senderPort.postMessage({ type: 'cast-manual-offer-result', offer: null, error: 'Cast not active.' }); } catch { /* ignore */ }
         }
         break;
       }
-      pendingManualOfferResolvers.push((offer) => {
+      pendingManualOfferResolvers.push((res) => {
         if (senderPort) {
-          try { senderPort.postMessage({ type: 'cast-manual-offer-result', offer }); } catch { /* ignore */ }
+          try { senderPort.postMessage({ type: 'cast-manual-offer-result', ...res }); } catch { /* ignore */ }
         }
       });
       try { offscreenPort.postMessage({ type: 'cast-manual-offer' }); } catch { /* ignore */ }
@@ -2012,6 +2264,7 @@ chrome.runtime.onConnect.addListener((port) => {
       void handleCommand(msg, senderTabId, port);
     });
     port.onDisconnect.addListener(() => {
+      void chrome.runtime.lastError;
       pagePorts.delete(port);
       if (pagePorts.size === 0 && !castActive) {
         streamingActive = false;
@@ -2026,6 +2279,7 @@ chrome.runtime.onConnect.addListener((port) => {
       void handleCommand(msg, null, port);
     });
     port.onDisconnect.addListener(() => {
+      void chrome.runtime.lastError;
       popupPorts.delete(port);
       if (castActive && popupPorts.size === 0) {
         void syncCdpLifecycle();
@@ -2037,15 +2291,169 @@ chrome.runtime.onConnect.addListener((port) => {
     for (const w of offscreenWaiters.splice(0)) w.resolve(port);
     port.onMessage.addListener((msg) => {
       if (!msg || typeof msg !== 'object') return;
-      if (msg.type === 'cast-status') {
+      if (msg.type === 'cast-request-stream-id') {
+        const reqId = msg.reqId;
+        const requestedTabId = typeof msg.tabId === 'number' ? msg.tabId : castTabId;
+        void (async () => {
+          const reply = (payload) => {
+            try { port.postMessage({ type: 'cast-stream-id', reqId, ...payload }); } catch { /* closed */ }
+          };
+          const diag = {
+            version: VERSION,
+            tabId: requestedTabId,
+            cdpAttached: cdpAttachedTabId !== null && cdpAttachedTabId === requestedTabId,
+            squareViewport,
+            inputMode,
+            capturedTabs: [],
+          };
+          try {
+            if (typeof chrome.tabCapture?.getCapturedTabs === 'function') {
+              const captured = await new Promise((resolve) => {
+                chrome.tabCapture.getCapturedTabs((list) => {
+                  void chrome.runtime.lastError;
+                  resolve(Array.isArray(list) ? list : []);
+                });
+              });
+              diag.capturedTabs = captured;
+            }
+          } catch { /* ignore */ }
+
+          if (typeof requestedTabId !== 'number') {
+            reply({
+              streamId: null,
+              error: 'No target tab selected for casting.',
+              details: `stage: getMediaStreamId\nNo target tab selected.\ntimestamp: ${new Date().toISOString()}`,
+              diag,
+            });
+            return;
+          }
+
+          let tab = null;
+          try {
+            tab = await chrome.tabs.get(requestedTabId);
+          } catch (err) {
+            const msgText = err instanceof Error ? err.message : String(err);
+            reply({
+              streamId: null,
+              error: 'Target tab is no longer open.',
+              details: `stage: chrome.tabs.get\n${msgText}\ntabId: ${requestedTabId}\ntimestamp: ${new Date().toISOString()}`,
+              diag,
+            });
+            return;
+          }
+
+          diag.tabUrl = tab?.url || '';
+          diag.tabStatus = tab?.status || '';
+          diag.tabActive = Boolean(tab?.active);
+          diag.tabIncognito = Boolean(tab?.incognito);
+
+          if (!isCapturableUrl(diag.tabUrl)) {
+            reply({
+              streamId: null,
+              error: 'Tab navigated to a non-capturable page.',
+              details: `stage: validateTabUrl\nTab URL is not HTTP/HTTPS: ${diag.tabUrl || '(empty)'}\ntabId: ${requestedTabId}\ntimestamp: ${new Date().toISOString()}`,
+              diag,
+            });
+            return;
+          }
+
+          // Mint a fresh single-use streamId in the background worker immediately before
+          // offscreen.js calls getUserMedia() (~1-2ms round-trip, so the ID never expires).
+          const swAttempt = await new Promise((resolve) => {
+            try {
+              chrome.tabCapture.getMediaStreamId({ targetTabId: requestedTabId }, (id) => {
+                const err = chrome.runtime.lastError;
+                if (err) resolve({ streamId: null, error: err.message });
+                else if (!id) resolve({ streamId: null, error: 'Tab capture returned an empty stream ID.' });
+                else resolve({ streamId: id, error: null });
+              });
+            } catch (err) {
+              resolve({ streamId: null, error: err instanceof Error ? err.message : String(err) });
+            }
+          });
+
+          if (swAttempt.streamId) {
+            diag.streamIdSource = 'background';
+            reply({ streamId: swAttempt.streamId, diag });
+            return;
+          }
+
+          // Fallback: if an extension popup is currently open, try minting from the popup context.
+          let popupErr = null;
+          if (popupPorts.size > 0) {
+            const popupPort = popupPorts.values().next().value;
+            const pReqId = nextPopupStreamReqId++;
+            const popupAttempt = await new Promise((resolve) => {
+              const timer = setTimeout(() => {
+                pendingPopupStreamResolvers.delete(pReqId);
+                resolve({ streamId: null, error: 'Timed out waiting for popup stream ID fallback.' });
+              }, 1500);
+              pendingPopupStreamResolvers.set(pReqId, { resolve, timer });
+              try {
+                popupPort.postMessage({ type: 'cast-request-popup-stream-id', reqId: pReqId, tabId: requestedTabId });
+              } catch (err) {
+                clearTimeout(timer);
+                pendingPopupStreamResolvers.delete(pReqId);
+                resolve({ streamId: null, error: err instanceof Error ? err.message : String(err) });
+              }
+            });
+            if (popupAttempt.streamId) {
+              diag.streamIdSource = 'popup';
+              reply({ streamId: popupAttempt.streamId, diag });
+              return;
+            }
+            popupErr = popupAttempt.error;
+          }
+
+          const rawErr = swAttempt.error || popupErr || 'Unable to capture this tab.';
+          const friendlyErr = /not been invoked|activeTab/i.test(rawErr)
+            ? 'Tab capture permission expired — click the extension icon on this tab and press Retry.'
+            : rawErr;
+          const detailLines = [
+            'stage: chrome.tabCapture.getMediaStreamId',
+            `background error: ${swAttempt.error || 'none'}`,
+            ...(popupErr ? [`popup fallback error: ${popupErr}`] : []),
+            `tabId: ${requestedTabId}`,
+            `tabUrl: ${diag.tabUrl}`,
+            `tabState: status=${diag.tabStatus}, active=${diag.tabActive}, incognito=${diag.tabIncognito}`,
+            `capturedTabs: ${diag.capturedTabs.length ? diag.capturedTabs.map((t) => `tab=${t.tabId}:${t.status}`).join(', ') : 'none'}`,
+            `bridge: mode=${inputMode}, cdpAttached=${diag.cdpAttached}, square=${squareViewport}`,
+            `timestamp: ${new Date().toISOString()}`,
+          ];
+          reply({
+            streamId: null,
+            error: friendlyErr,
+            details: detailLines.join('\n'),
+            diag,
+          });
+        })();
+      } else if (msg.type === 'cast-stream-live') {
+        // Phone already scanned the QR code and tab capture started: attach CDP and
+        // apply Square 1:1 immediately, then bounce once after Chrome's debugging infobar
+        // finishes animating so the captured video surface snaps cleanly to 1:1.
+        void (async () => {
+          await syncCdpLifecycle(true);
+          if (squareViewport && castTabId !== null && boundTabId === castTabId && cdpAttachedTabId === castTabId) {
+            scheduleCastSquareResync(castTabId, 420);
+          }
+          void broadcastState();
+        })();
+      } else if (msg.type === 'cast-status') {
         const prevState = castState;
         castState = msg.state || 'waiting';
         castUrl = msg.url || castUrl;
         castCreds = msg.creds || castCreds;
         castRelays = typeof msg.relays === 'number' ? msg.relays : 0;
         castError = msg.error || null;
+        castErrorDetails = msg.errorDetails || (castError ? castError : null);
         if (castState === 'connected' && prevState !== 'connected') {
-          void syncCdpLifecycle();
+          void (async () => {
+            await syncCdpLifecycle(true);
+            if (squareViewport && castTabId !== null && boundTabId === castTabId && cdpAttachedTabId === castTabId) {
+              scheduleCastSquareResync(castTabId, 380);
+            }
+            void broadcastState();
+          })();
         }
         void broadcastState();
       } else if (msg.type === 'cast-error') {
@@ -2053,6 +2461,7 @@ chrome.runtime.onConnect.addListener((port) => {
         castTabId = null;
         castState = 'error';
         castError = msg.error || 'Cast failed.';
+        castErrorDetails = msg.details || castError;
         void broadcastState();
       } else if (msg.type === 'cast-stopped') {
         void stopExtensionCast(true);
@@ -2061,14 +2470,26 @@ chrome.runtime.onConnect.addListener((port) => {
       } else if (msg.type === 'cast-navigate') {
         void handleCommand({ type: 'navigate', action: msg.action, url: msg.url }, null);
       } else if (msg.type === 'cast-square') {
-        void handleCommand({ type: 'set-viewport', square: msg.enabled, size: msg.size, fromCastRemote: true }, null);
+        void handleCommand({
+          type: 'set-viewport',
+          square: msg.enabled,
+          size: msg.size,
+          forceResync: Boolean(msg.forceResync),
+          fromCastRemote: true,
+        }, null);
       } else if (msg.type === 'cast-manual-offer-result') {
-        for (const fn of pendingManualOfferResolvers.splice(0)) fn(msg.offer ?? null);
+        const res = {
+          offer: msg.offer ?? null,
+          ...(msg.error ? { error: msg.error } : {}),
+          ...(msg.details ? { details: msg.details } : {}),
+        };
+        for (const fn of pendingManualOfferResolvers.splice(0)) fn(res);
       } else if (msg.type === 'cast-manual-answer-result') {
         for (const fn of pendingManualAnswerResolvers.splice(0)) fn(Boolean(msg.ok));
       }
     });
     port.onDisconnect.addListener(() => {
+      void chrome.runtime.lastError;
       if (offscreenPort === port) offscreenPort = null;
       if (castActive) {
         void stopExtensionCast(false);

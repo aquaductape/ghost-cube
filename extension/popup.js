@@ -3,6 +3,9 @@
   const LOCAL_URL = 'http://localhost:5173/';
 
   const port = chrome.runtime.connect({ name: 'ghost-cube-popup' });
+  port.onDisconnect.addListener(() => {
+    void chrome.runtime.lastError;
+  });
   const statusDot = document.getElementById('status-dot');
   const statusText = document.getElementById('status-text');
   const activeTabTitle = document.getElementById('active-tab-title');
@@ -19,7 +22,13 @@
   const presetGhBtn = document.getElementById('preset-gh');
   const presetLocalBtn = document.getElementById('preset-local');
   const appUrlInput = document.getElementById('cast-app-url');
-  const castErr = document.getElementById('cast-err');
+
+  const castErrDetails = document.getElementById('cast-err-details');
+  const castErrSummary = document.getElementById('cast-err-summary');
+  const castErrMsg = document.getElementById('cast-err-msg');
+  const castErrCopyBtn = document.getElementById('cast-err-copy');
+  const castErrRetryBtn = document.getElementById('cast-err-retry');
+
   const manualDetails = document.getElementById('cast-manual-details');
   const manualOfferBtn = document.getElementById('cast-manual-offer-btn');
   const manualOfferBox = document.getElementById('cast-manual-offer');
@@ -33,13 +42,20 @@
   const modeDomBtn = document.getElementById('mode-dom');
   const modeCdpBtn = document.getElementById('mode-cdp');
   const modeHint = document.getElementById('mode-hint');
-  const errBox = document.getElementById('err-box');
+
+  const errDetails = document.getElementById('err-details');
+  const errSummary = document.getElementById('err-summary');
+  const errMsg = document.getElementById('err-msg');
+  const errCopyBtn = document.getElementById('err-copy');
 
   let activeTab = null;
   let lastState = null;
   let lastQrUrl = '';
   let currentAppUrl = GH_URL;
   let copyTimer = null;
+  let castErrCopyTimer = null;
+  let bridgeErrCopyTimer = null;
+  let localCastErr = null; // { summary, details } | null
 
   function normalizeAppUrl(raw) {
     const trimmed = (raw || '').trim();
@@ -86,12 +102,29 @@
     }
   }
 
-  function setCastError(msg) {
-    if (msg) {
-      castErr.textContent = msg;
-      castErr.hidden = false;
+  function updateErrorDropdown(detailsEl, summaryEl, msgEl, summary, fullText) {
+    if (summary) {
+      const cleanSummary = String(summary).trim();
+      const cleanFull = String(fullText || cleanSummary).trim();
+      summaryEl.textContent = `Error: ${cleanSummary}`;
+      msgEl.textContent = cleanFull;
+      detailsEl.hidden = false;
     } else {
-      castErr.hidden = true;
+      detailsEl.hidden = true;
+      detailsEl.open = false;
+      summaryEl.textContent = 'Error details';
+      msgEl.textContent = '';
+    }
+  }
+
+  function setLocalCastError(summary, details = null) {
+    localCastErr = summary ? { summary, details: details || summary } : null;
+    const remoteErr = lastState?.cast?.error || null;
+    const remoteDetails = lastState?.cast?.errorDetails || remoteErr;
+    if (localCastErr) {
+      updateErrorDropdown(castErrDetails, castErrSummary, castErrMsg, localCastErr.summary, localCastErr.details);
+    } else {
+      updateErrorDropdown(castErrDetails, castErrSummary, castErrMsg, remoteErr, remoteDetails);
     }
   }
 
@@ -115,7 +148,7 @@
   function render(state) {
     if (!state) return;
     lastState = state;
-    const cast = state.cast || { active: false, state: 'idle', appUrl: GH_URL, relays: 0, error: null };
+    const cast = state.cast || { active: false, state: 'idle', appUrl: GH_URL, relays: 0, error: null, errorDetails: null };
 
     if (cast.appUrl && document.activeElement !== appUrlInput) {
       currentAppUrl = cast.appUrl;
@@ -124,12 +157,26 @@
     }
 
     const streaming = Boolean(state.streamingActive);
-    statusDot.classList.toggle('on', streaming || cast.state === 'connected');
-    statusText.textContent = cast.active
-      ? (cast.state === 'connected' ? 'Casting · P2P' : 'Cast waiting')
-      : streaming
+    if (cast.active) {
+      statusDot.className = 'dot ' + (
+        cast.state === 'connected' ? 'on' : cast.state === 'error' ? 'err' : 'wait'
+      );
+      statusText.textContent = cast.state === 'connected'
+        ? 'Casting · P2P'
+        : cast.state === 'error'
+          ? 'Cast error'
+          : cast.state === 'connecting'
+            ? 'Connecting…'
+            : 'Cast waiting';
+    } else if (cast.state === 'error' && cast.error) {
+      statusDot.className = 'dot err';
+      statusText.textContent = 'Cast error';
+    } else {
+      statusDot.className = 'dot' + (streaming ? ' on' : '');
+      statusText.textContent = streaming
         ? (state.cdpAttached ? 'Live · CDP' : 'Live')
         : state.boundTab ? 'Bound' : 'Idle';
+    }
 
     castIdleView.hidden = Boolean(cast.active);
     castActiveView.hidden = !cast.active;
@@ -144,7 +191,7 @@
       } else if (cast.state === 'connecting') {
         castStatusText.textContent = 'Connecting to phone…';
       } else if (cast.state === 'error') {
-        castStatusText.textContent = cast.error || 'Cast error';
+        castStatusText.textContent = 'Cast failed — expand error below';
       } else if (cast.relays > 0) {
         castStatusText.textContent = `Waiting for scan · ${cast.relays} relay${cast.relays === 1 ? '' : 's'}`;
       } else {
@@ -157,7 +204,14 @@
       lastQrUrl = '';
     }
 
-    setCastError(cast.error || null);
+    if (cast.error) {
+      localCastErr = null;
+      updateErrorDropdown(castErrDetails, castErrSummary, castErrMsg, cast.error, cast.errorDetails || cast.error);
+    } else if (localCastErr) {
+      updateErrorDropdown(castErrDetails, castErrSummary, castErrMsg, localCastErr.summary, localCastErr.details);
+    } else {
+      updateErrorDropdown(castErrDetails, castErrSummary, castErrMsg, null, null);
+    }
 
     if (state.boundTab) {
       boundTitle.textContent = state.boundTab.title || state.boundTab.url;
@@ -176,12 +230,7 @@
       ? 'CDP (isTrusted: true): native hover, scrolling, typing, maps, and Square 1:1 viewport.'
       : 'DOM replay: clicks & scrolling with no Chrome debugging banner.';
 
-    if (state.lastError) {
-      errBox.textContent = state.lastError;
-      errBox.hidden = false;
-    } else {
-      errBox.hidden = true;
-    }
+    updateErrorDropdown(errDetails, errSummary, errMsg, state.lastError || null, state.lastError || null);
   }
 
   function applyAppUrl(url) {
@@ -194,6 +243,20 @@
     port.postMessage({ type: 'cast-set-app-url', appUrl: norm });
   }
 
+  function startCastForTab(tabId) {
+    if (typeof tabId !== 'number') return;
+    setLocalCastError(null);
+    const appUrl = normalizeAppUrl(appUrlInput.value) || currentAppUrl || GH_URL;
+    // Do NOT mint tabCapture streamId prematurely here — background.js mints a fresh
+    // single-use streamId right when the phone scans the QR code and requests the stream,
+    // so the ID never expires while scanning and the popup never closes early.
+    port.postMessage({
+      type: 'cast-start',
+      tabId,
+      appUrl,
+    });
+  }
+
   presetGhBtn.addEventListener('click', () => applyAppUrl(GH_URL));
   presetLocalBtn.addEventListener('click', () => applyAppUrl(LOCAL_URL));
   appUrlInput.addEventListener('change', () => applyAppUrl(appUrlInput.value));
@@ -201,39 +264,60 @@
     if (e.key === 'Enter') applyAppUrl(appUrlInput.value);
   });
 
-  castStartBtn.addEventListener('click', async () => {
+  castStartBtn.addEventListener('click', () => {
     if (!activeTab || typeof activeTab.id !== 'number') return;
-    setCastError(null);
-    castStartBtn.disabled = true;
-    const prevText = castStartBtn.textContent;
-    castStartBtn.textContent = 'Starting cast…';
-    try {
-      const appUrl = normalizeAppUrl(appUrlInput.value) || currentAppUrl || GH_URL;
-      const streamId = await new Promise((resolve, reject) => {
-        chrome.tabCapture.getMediaStreamId({ targetTabId: activeTab.id }, (id) => {
-          const err = chrome.runtime.lastError;
-          if (err) reject(new Error(err.message));
-          else if (!id) reject(new Error('Tab capture returned empty stream ID.'));
-          else resolve(id);
-        });
-      });
-      port.postMessage({
-        type: 'cast-start',
-        tabId: activeTab.id,
-        streamId,
-        appUrl,
-      });
-    } catch (err) {
-      setCastError(err instanceof Error ? err.message : 'Unable to capture this tab.');
-    } finally {
-      castStartBtn.textContent = prevText;
-      castStartBtn.disabled = false;
+    startCastForTab(activeTab.id);
+  });
+
+  castErrRetryBtn.addEventListener('click', () => {
+    const targetId = (activeTab && typeof activeTab.id === 'number' && /^https?:\/\//i.test(activeTab.url || ''))
+      ? activeTab.id
+      : lastState?.cast?.tabId;
+    if (typeof targetId === 'number') {
+      startCastForTab(targetId);
+    } else {
+      setLocalCastError('Open an HTTP/HTTPS tab to retry casting.');
     }
   });
 
+  castErrCopyBtn.addEventListener('click', async () => {
+    const text = castErrMsg.textContent || '';
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      castErrCopyBtn.textContent = 'Copied!';
+      castErrCopyBtn.classList.add('good');
+      clearTimeout(castErrCopyTimer);
+      castErrCopyTimer = setTimeout(() => {
+        castErrCopyBtn.textContent = 'Copy error';
+        castErrCopyBtn.classList.remove('good');
+      }, 1500);
+    } catch { /* ignore */ }
+  });
+
+  errCopyBtn.addEventListener('click', async () => {
+    const text = errMsg.textContent || '';
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      errCopyBtn.textContent = 'Copied!';
+      errCopyBtn.classList.add('good');
+      clearTimeout(bridgeErrCopyTimer);
+      bridgeErrCopyTimer = setTimeout(() => {
+        errCopyBtn.textContent = 'Copy error';
+        errCopyBtn.classList.remove('good');
+      }, 1500);
+    } catch { /* ignore */ }
+  });
+
   castSquareBtn.addEventListener('click', () => {
-    const next = !Boolean(lastState?.squareViewport);
-    port.postMessage({ type: 'set-viewport', square: next });
+    const enabled = Boolean(lastState?.squareViewport);
+    const applied = Boolean(lastState?.squareViewportApplied);
+    if (enabled && !applied) {
+      port.postMessage({ type: 'set-viewport', square: true, forceResync: true });
+    } else {
+      port.postMessage({ type: 'set-viewport', square: !enabled });
+    }
   });
 
   castCopyBtn.addEventListener('click', async () => {
@@ -252,11 +336,13 @@
   });
 
   castStopBtn.addEventListener('click', () => {
+    setLocalCastError(null);
     port.postMessage({ type: 'cast-stop' });
   });
 
   manualOfferBtn.addEventListener('click', () => {
     manualOfferBtn.disabled = true;
+    setLocalCastError(null);
     port.postMessage({ type: 'cast-manual-offer' });
   });
 
@@ -271,20 +357,47 @@
     if (!msg) return;
     if (msg.type === 'state') {
       render(msg);
+    } else if (msg.type === 'cast-request-popup-stream-id') {
+      // On-demand fallback when background worker requests a fresh streamId while popup is open.
+      const tabId = typeof msg.tabId === 'number' ? msg.tabId : (activeTab?.id ?? null);
+      if (typeof tabId !== 'number') {
+        port.postMessage({ type: 'cast-popup-stream-id-result', reqId: msg.reqId, streamId: null, error: 'No active tab in popup.' });
+        return;
+      }
+      try {
+        chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (id) => {
+          const err = chrome.runtime.lastError;
+          port.postMessage({
+            type: 'cast-popup-stream-id-result',
+            reqId: msg.reqId,
+            streamId: err ? null : (id || null),
+            error: err ? err.message : (!id ? 'Empty stream ID from popup.' : null),
+          });
+        });
+      } catch (err) {
+        port.postMessage({
+          type: 'cast-popup-stream-id-result',
+          reqId: msg.reqId,
+          streamId: null,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     } else if (msg.type === 'cast-manual-offer-result') {
       manualOfferBtn.disabled = false;
       if (msg.offer) {
         manualOfferBox.value = msg.offer;
         manualOfferBox.hidden = false;
         void navigator.clipboard.writeText(msg.offer).catch(() => {});
+      } else if (msg.error) {
+        setLocalCastError(msg.error, msg.details || msg.error);
       }
     } else if (msg.type === 'cast-manual-answer-result') {
       manualPairBtn.disabled = false;
       if (msg.ok) {
         manualAnswerInput.value = '';
-        setCastError(null);
+        setLocalCastError(null);
       } else {
-        setCastError('Invalid answer code.');
+        setLocalCastError('Invalid answer code.');
       }
     }
   });

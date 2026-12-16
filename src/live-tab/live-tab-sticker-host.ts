@@ -147,6 +147,7 @@ export function attachLiveTabStickerHost(
   let transport: LiveTabTransport | null = null;
   let label: string | null = null;
   let error: string | null = null;
+  let errorDetails: string | null = null;
   let displaySurface: string | null = null;
   let videoW = 0;
   let videoH = 0;
@@ -174,6 +175,7 @@ export function attachLiveTabStickerHost(
   let castRelays = 0;
   let castLanHint = false;
   let castError: string | null = null;
+  let castErrorDetails: string | null = null;
   let castCanInput = false;
   let castCanSquare = false;
 
@@ -187,6 +189,8 @@ export function attachLiveTabStickerHost(
   let fallbackPaintRaf = 0;
   let squareResyncCheckTimer = 0;
   let lastSquareResyncAt = 0;
+  let castSquareCheckTimer = 0;
+  let castSquareCheckRetries = 0;
   let lastScene: HtmlStickerScene | null = null;
 
   // Offscreen GPU-backed staging canvases: copy `<video>` at most ONCE per incoming
@@ -354,13 +358,11 @@ export function attachLiveTabStickerHost(
       return;
     }
     if (transport === 'cast') {
-      if (event.kind === 'text' || event.kind === 'blur') return;
       if (state === 'live' && castReceiver && castCanInput) {
         castReceiver.sendInput(event as LiveTabInputEvent);
       }
       return;
     }
-    if (event.kind === 'text' || event.kind === 'blur') return;
     bridge.sendInput(event as LiveTabInputEvent);
   };
 
@@ -508,12 +510,14 @@ export function attachLiveTabStickerHost(
     castRelays,
     castLanHint,
     castError,
+    castErrorDetails,
     castCanInput,
     castCanSquare,
     label,
     width: videoW,
     height: videoH,
     error,
+    errorDetails,
     settings,
   });
 
@@ -580,6 +584,34 @@ export function attachLiveTabStickerHost(
       clearTimeout(squareResyncCheckTimer);
       squareResyncCheckTimer = 0;
     }
+    if (castSquareCheckTimer) {
+      clearTimeout(castSquareCheckTimer);
+      castSquareCheckTimer = 0;
+    }
+  };
+
+  const scheduleCastSquareAspectCheck = (delayMs = 550): void => {
+    if (castSquareCheckTimer) {
+      clearTimeout(castSquareCheckTimer);
+      castSquareCheckTimer = 0;
+    }
+    if (transport !== 'cast' || state !== 'live' || !remoteSquareViewport || !castCanSquare || !castReceiver) return;
+    if (castSquareCheckRetries >= 2) return;
+    castSquareCheckTimer = window.setTimeout(() => {
+      castSquareCheckTimer = 0;
+      if (disposed || transport !== 'cast' || state !== 'live' || !remoteSquareViewport || !castCanSquare || !castReceiver || !video) {
+        return;
+      }
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      if (vw > 0 && vh > 0 && Math.abs(vw - vh) > Math.max(vw, vh) * 0.06) {
+        castSquareCheckRetries++;
+        castReceiver.setSquareViewport(true, remoteSquareSize, true);
+        if (castSquareCheckRetries < 2) {
+          scheduleCastSquareAspectCheck(1200);
+        }
+      }
+    }, delayMs);
   };
 
   const resetStagingCache = (): void => {
@@ -1115,6 +1147,7 @@ export function attachLiveTabStickerHost(
       castRelays = 0;
       castLanHint = false;
       castError = null;
+      castErrorDetails = null;
     }
     notifyStatus();
   };
@@ -1137,6 +1170,7 @@ export function attachLiveTabStickerHost(
       recv.close();
       castState = 'idle';
       castError = null;
+      castErrorDetails = null;
       castCanInput = false;
       castCanSquare = false;
     }
@@ -1179,11 +1213,13 @@ export function attachLiveTabStickerHost(
       castRelays = 0;
       castLanHint = false;
       castError = null;
+      castErrorDetails = null;
     }
     releaseCurrentStream();
     state = 'idle';
     label = null;
     error = null;
+    errorDetails = null;
     displaySurface = null;
     videoW = 0;
     videoH = 0;
@@ -1502,6 +1538,7 @@ export function attachLiveTabStickerHost(
     transport = 'cast';
     if (!label) label = 'Desktop cast';
     error = null;
+    errorDetails = null;
     state = 'live';
 
     nextVideo.addEventListener('resize', onVideoResize);
@@ -1510,11 +1547,14 @@ export function attachLiveTabStickerHost(
     scheduleFramePump();
     paintOverlayOrHost();
     notifySnapshot(true);
+    castSquareCheckRetries = 0;
+    scheduleCastSquareAspectCheck(550);
   };
 
   const startCastHost = async (): Promise<string | null> => {
     if (transport !== 'capture' || !stream || (state !== 'live' && state !== 'paused')) {
       castError = 'Start a live tab capture first.';
+      castErrorDetails = castError;
       notifyStatus();
       return null;
     }
@@ -1533,8 +1573,10 @@ export function attachLiveTabStickerHost(
       onRemoteNavigate: (action, url) => {
         if (transport === 'capture') bridge.navigate(action, url);
       },
-      onRemoteSquare: (enabled, size) => {
-        if (transport === 'capture') bridge.setSquareViewport(enabled, size);
+      onRemoteSquare: (enabled, size, forceResync) => {
+        if (transport !== 'capture') return;
+        if (forceResync && enabled) bridge.resyncSquareViewport();
+        else bridge.setSquareViewport(enabled, size);
       },
       onStatusChange: (st) => {
         if (disposed || (hostRef && castHost !== hostRef)) return;
@@ -1544,6 +1586,7 @@ export function attachLiveTabStickerHost(
         castRelays = st.relays;
         castLanHint = st.lanFallbackHint;
         castError = st.error;
+        castErrorDetails = st.errorDetails;
         notifyStatus();
       },
     });
@@ -1560,6 +1603,7 @@ export function attachLiveTabStickerHost(
     castRelays = st.relays;
     castLanHint = st.lanFallbackHint;
     castError = st.error;
+    castErrorDetails = st.errorDetails;
     notifyStatus();
     return st.url;
   };
@@ -1594,10 +1638,12 @@ export function attachLiveTabStickerHost(
     state = 'starting';
     castState = 'connecting';
     castError = null;
+    castErrorDetails = null;
     castCanInput = false;
     castCanSquare = false;
     label = 'Desktop cast';
     error = null;
+    errorDetails = null;
     notifyStatus();
 
     const mod = await import('../cast/webrtc-cast');
@@ -1625,26 +1671,44 @@ export function attachLiveTabStickerHost(
           castCanInput = meta.canInput;
           castCanSquare = meta.canSquare;
           notifyStatus();
+          if (meta.squareViewport && meta.canSquare) {
+            scheduleCastSquareAspectCheck(550);
+          }
         },
-        onStateChange: (nextState, errMsg) => {
+        onInputFocus: (focus) => {
+          if (seq !== startSeq || disposed || (recvRef && castReceiver !== recvRef)) return;
+          if (focus.editable && state === 'live' && getStickerInteractMode() !== 'cube' && isMobileKeyboardContext()) {
+            mobileImeProxy.open(focus);
+          } else if (!focus.editable) {
+            mobileImeProxy.close({ blurRemote: false });
+          }
+        },
+        onStateChange: (nextState, errMsg, errDetails) => {
           if (seq !== startSeq || disposed || (recvRef && castReceiver !== recvRef)) return;
           castState = nextState;
           castError = errMsg ?? null;
+          castErrorDetails = errDetails ?? errMsg ?? null;
           if (nextState === 'error' && errMsg) {
             error = errMsg;
+            errorDetails = errDetails ?? errMsg;
             if (state === 'starting') state = 'error';
           }
           notifyStatus();
         },
-        onEnded: (reason) => {
+        onEnded: (reason, errDetails) => {
           if (seq !== startSeq || disposed || (recvRef && castReceiver !== recvRef)) return;
-          const err = state === 'starting' ? (reason || 'Could not connect to desktop cast.') : null;
+          const prevErrDetails = errDetails || errorDetails || castErrorDetails;
+          const err = (state === 'starting' || state === 'error')
+            ? (reason || error || 'Could not connect to desktop cast.')
+            : null;
           stop();
           if (err) {
             error = err;
+            errorDetails = prevErrDetails || err;
             state = 'error';
             castState = 'error';
             castError = err;
+            castErrorDetails = prevErrDetails || err;
             notifyStatus();
           }
           done(false);
@@ -1666,10 +1730,12 @@ export function attachLiveTabStickerHost(
     state = 'starting';
     castState = 'connecting';
     castError = null;
+    castErrorDetails = null;
     castCanInput = false;
     castCanSquare = false;
     label = 'Desktop cast';
     error = null;
+    errorDetails = null;
     notifyStatus();
 
     const mod = await import('../cast/webrtc-cast');
@@ -1688,11 +1754,23 @@ export function attachLiveTabStickerHost(
         castCanInput = meta.canInput;
         castCanSquare = meta.canSquare;
         notifyStatus();
+        if (meta.squareViewport && meta.canSquare) {
+          scheduleCastSquareAspectCheck(550);
+        }
       },
-      onStateChange: (nextState, errMsg) => {
+      onInputFocus: (focus) => {
+        if (seq !== startSeq || disposed) return;
+        if (focus.editable && state === 'live' && getStickerInteractMode() !== 'cube' && isMobileKeyboardContext()) {
+          mobileImeProxy.open(focus);
+        } else if (!focus.editable) {
+          mobileImeProxy.close({ blurRemote: false });
+        }
+      },
+      onStateChange: (nextState, errMsg, errDetails) => {
         if (seq !== startSeq || disposed) return;
         castState = nextState;
         castError = errMsg ?? null;
+        castErrorDetails = errDetails ?? errMsg ?? null;
         notifyStatus();
       },
       onEnded: () => {
@@ -1703,6 +1781,7 @@ export function attachLiveTabStickerHost(
     if (!res) {
       state = 'error';
       error = 'Invalid manual offer code.';
+      errorDetails = error;
       notifyStatus();
       return null;
     }
@@ -1738,6 +1817,8 @@ export function attachLiveTabStickerHost(
     if (!text) return;
     if (transport === 'remote' && remoteSession && state === 'live') {
       remoteSession.sendInput({ kind: 'text', text });
+    } else if (transport === 'cast' && castReceiver && castCanInput && state === 'live') {
+      castReceiver.sendInput({ kind: 'text', text });
     }
   };
 
@@ -1746,6 +1827,9 @@ export function attachLiveTabStickerHost(
     if (transport === 'remote' && remoteSession && state === 'live') {
       remoteSession.sendInput({ kind: 'keydown', key, code, keyCode });
       remoteSession.sendInput({ kind: 'keyup', key, code, keyCode });
+    } else if (transport === 'cast' && castReceiver && castCanInput && state === 'live') {
+      castReceiver.sendInput({ kind: 'keydown', key, code, keyCode });
+      castReceiver.sendInput({ kind: 'keyup', key, code, keyCode });
     }
   };
 
@@ -2710,6 +2794,12 @@ export function attachLiveTabStickerHost(
     }
   });
 
+  const unsubBridgeFocus = bridge.onInputFocus((focus) => {
+    if (castHost) {
+      castHost.sendInputFocus(focus);
+    }
+  });
+
   const unsubInteractMode = onStickerInteractModeChange((mode) => {
     if (mode === 'cube') {
       clearPendingWheel();
@@ -2871,6 +2961,7 @@ export function attachLiveTabStickerHost(
       mobileImeProxy.dispose();
       clearPendingWheel();
       unsubBridge();
+      unsubBridgeFocus();
       unsubInteractMode();
       window.removeEventListener('touchstart', onWindowTouchStart, { capture: true });
       window.removeEventListener('touchmove', onWindowTouchMove, { capture: true });

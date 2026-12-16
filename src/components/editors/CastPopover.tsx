@@ -24,6 +24,7 @@ export const CastPopover: VoidComponent<CastPopoverProps> = (props) => {
   const [liveStatus, setLiveStatus] = createSignal(engine.liveTabHost.getStatus());
   const [useLanUrl, setUseLanUrl] = createSignal(false);
   const [copied, setCopied] = createSignal(false);
+  const [errCopied, setErrCopied] = createSignal(false);
   const [manualOffer, setManualOffer] = createSignal<string | null>(null);
   const [manualCopied, setManualCopied] = createSignal(false);
   const [manualAnswer, setManualAnswer] = createSignal('');
@@ -31,6 +32,7 @@ export const CastPopover: VoidComponent<CastPopoverProps> = (props) => {
   const [manualErr, setManualErr] = createSignal<string | null>(null);
 
   let copiedTimer: number | undefined;
+  let errCopiedTimer: number | undefined;
   let manualCopiedTimer: number | undefined;
 
   onSettled(() => {
@@ -41,6 +43,7 @@ export const CastPopover: VoidComponent<CastPopoverProps> = (props) => {
     }
     return () => {
       clearTimeout(copiedTimer);
+      clearTimeout(errCopiedTimer);
       clearTimeout(manualCopiedTimer);
       unsub();
     };
@@ -66,10 +69,20 @@ export const CastPopover: VoidComponent<CastPopoverProps> = (props) => {
     const st = liveStatus();
     if (st.castState === 'connected') return 'Phone connected • P2P WebRTC';
     if (st.castState === 'connecting') return 'Connecting to phone…';
-    if (st.castState === 'error') return st.castError || 'Cast error';
+    if (st.castState === 'error') return 'Cast failed — expand error below';
     if (st.castRelays > 0) return `Waiting for scan • ${st.castRelays} relay${st.castRelays === 1 ? '' : 's'}`;
     return 'Opening signaling relays…';
   });
+
+  const handleCopyErr = async (): Promise<void> => {
+    const text = liveStatus().castErrorDetails || liveStatus().castError;
+    if (!text) return;
+    if (await copyText(text)) {
+      setErrCopied(true);
+      clearTimeout(errCopiedTimer);
+      errCopiedTimer = window.setTimeout(() => setErrCopied(false), 1500);
+    }
+  };
 
   const handleCopy = async (): Promise<void> => {
     const url = activeCastUrl();
@@ -233,6 +246,31 @@ export const CastPopover: VoidComponent<CastPopoverProps> = (props) => {
           Stop cast
         </button>
       </div>
+
+      <Show when={liveStatus().castError}>
+        {(err) => (
+          <details
+            id="cast-popover-error"
+            class="rounded-[8px] border border-danger-line bg-danger/8 px-[8px] py-[6px] text-[0.72rem]"
+          >
+            <summary class="cursor-pointer select-none font-semibold text-danger truncate">
+              Error: {err()}
+            </summary>
+            <pre class="mt-[6px] mb-0 p-[6px] rounded-[6px] border border-danger-line/60 bg-well text-danger font-mono text-[0.66rem] leading-[1.38] whitespace-pre-wrap break-words max-h-[130px] overflow-auto select-text">
+              {liveStatus().castErrorDetails || err()}
+            </pre>
+            <div class="mt-[6px] flex justify-end">
+              <button
+                type="button"
+                class={[BTN_CAST, '!h-[24px] !px-[8px] !text-[0.68rem]', { '!text-good !border-good': errCopied() }]}
+                onClick={() => void handleCopyErr()}
+              >
+                {errCopied() ? 'Copied' : 'Copy error'}
+              </button>
+            </div>
+          </details>
+        )}
+      </Show>
 
       <details class="border-t border-line pt-[8px] text-[0.72rem] text-muted">
         <summary class="cursor-pointer select-none hover:text-ink font-medium">
