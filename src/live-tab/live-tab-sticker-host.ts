@@ -1872,6 +1872,7 @@ export function attachLiveTabStickerHost(
       },
       onInputFocus: (focus) => {
         if (disposed || remoteSession !== sessionRef) return;
+        mergeEditableFocusRect(focus);
         if (focus.editable && state === 'live' && getStickerInteractMode() !== 'cube') {
           stealHostFocus();
           if (!keyboardFocused) {
@@ -1884,6 +1885,10 @@ export function attachLiveTabStickerHost(
         } else if (!focus.editable) {
           mobileImeProxy.close({ blurRemote: false });
         }
+      },
+      onEditableRects: (rects) => {
+        if (disposed || remoteSession !== sessionRef) return;
+        cachedEditableRects = [...rects];
       },
       onClose: (reason) => {
         if (disposed || remoteSession !== sessionRef) return;

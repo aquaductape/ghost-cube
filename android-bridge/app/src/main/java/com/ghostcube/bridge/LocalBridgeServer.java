@@ -334,6 +334,12 @@ public final class LocalBridgeServer {
             caps.put("squareViewport", true);
             caps.put("signinView", true);
             caps.put("castHost", true);
+            caps.put("hybridWheel", true);
+            caps.put("axisLatch", true);
+            caps.put("desktopUa", true);
+            caps.put("settleFrame", true);
+            caps.put("editableRects", true);
+            caps.put("manualPairing", true);
 
             JSONArray transports = new JSONArray();
             transports.put(delegate.getTransportId());
@@ -659,6 +665,16 @@ public final class LocalBridgeServer {
                 case "set-viewport":
                     delegate.onClientSetViewport(this, msg);
                     break;
+                case "resync-viewport": {
+                    JSONObject resyncMsg = new JSONObject();
+                    try {
+                        resyncMsg.put("square", true);
+                        resyncMsg.put("forceResync", true);
+                    } catch (Throwable ignored) {
+                    }
+                    delegate.onClientSetViewport(this, resyncMsg);
+                    break;
+                }
                 case "pause":
                     streaming = false;
                     notifyClientCounts();

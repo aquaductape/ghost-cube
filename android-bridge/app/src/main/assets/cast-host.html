@@ -360,7 +360,7 @@
             onRemoteNavigate: (action, url) => {
               sendBridge({ type: 'navigate', action, ...(url ? { url } : {}) });
             },
-            onRemoteSquare: (enabled, size) => {
+            onRemoteSquare: (enabled, size, forceResync) => {
               meta = {
                 ...meta,
                 squareViewport: Boolean(enabled),
@@ -370,7 +370,9 @@
                 type: 'set-viewport',
                 square: Boolean(enabled),
                 ...(typeof size === 'number' && Number.isFinite(size) ? { size } : {}),
+                ...(forceResync ? { forceResync: true } : {}),
               });
+              scheduleKeyframeNudges();
             },
             onDataChannelOpen: () => {
               if (!castHost) return;

@@ -12,6 +12,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Message;
 import android.text.InputType;
 import android.util.Log;
 import android.view.Display;
@@ -85,10 +86,15 @@ public final class VirtualWebViewHost {
     private boolean attachedToActivity = false;
     private FrameLayout activityHostContainer = null;
 
-    private boolean squareViewport = true;
-    private int squareSize = BridgeState.DEFAULT_SQUARE_SIZE;
-    private int vpWidth = BridgeState.DEFAULT_SQUARE_SIZE;
-    private int vpHeight = BridgeState.DEFAULT_SQUARE_SIZE;
+    private static final String DESKTOP_USER_AGENT =
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+    private boolean squareViewport = BridgeState.get().squareViewport;
+    private int squareSize = BridgeState.get().squareSize;
+    private int vpWidth = squareViewport ? squareSize : BridgeState.WIDE_WIDTH;
+    private int vpHeight = squareViewport ? squareSize : BridgeState.WIDE_HEIGHT;
+    private boolean desktopUa = false;
+    private String mobileUserAgent = "";
     private String currentUrl = "";
     private String currentTitle = "Android WebView";
 
@@ -107,33 +113,49 @@ public final class VirtualWebViewHost {
             "(() => {"
             + "try {"
             + "let el = document.activeElement;"
-            + "while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;"
+            + "let offX = 0, offY = 0;"
+            + "for (let depth = 0; depth < 8 && el; depth++) {"
+            + "  if (el.shadowRoot && el.shadowRoot.activeElement) { el = el.shadowRoot.activeElement; continue; }"
+            + "  if (el.tagName === 'IFRAME') {"
+            + "    try {"
+            + "      const inner = el.contentDocument && el.contentDocument.activeElement;"
+            + "      if (inner && inner !== el) {"
+            + "        const fr = el.getBoundingClientRect();"
+            + "        offX += fr.left; offY += fr.top; el = inner; continue;"
+            + "      }"
+            + "    } catch (_) {}"
+            + "  }"
+            + "  break;"
+            + "}"
             + "if (!el) return { editable: false };"
             + "const tag = (el.tagName || '').toLowerCase();"
             + "const ce = Boolean(el.isContentEditable);"
+            + "const role = ((el.getAttribute && el.getAttribute('role')) || '').toLowerCase();"
             + "const skip = { button:1, submit:1, reset:1, checkbox:1, radio:1, range:1, color:1, file:1, image:1, hidden:1 };"
             + "const type = tag === 'input' ? String(el.type || 'text').toLowerCase() : '';"
-            + "const editable = ce || tag === 'textarea' || (tag === 'input' && !skip[type] && !el.disabled && !el.readOnly);"
+            + "const editable = ce || tag === 'textarea' || (tag === 'input' && !skip[type] && !el.disabled && !el.readOnly)"
+            + "  || (role === 'textbox' && !el.hasAttribute('aria-readonly') && !el.hasAttribute('aria-disabled'));"
             + "if (!editable) return { editable: false };"
             + "let rect = null;"
             + "try {"
             + "  const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1);"
             + "  const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1);"
             + "  const r = el.getBoundingClientRect();"
-            + "  if (r.width >= 4 && r.height >= 4 && r.right > 0 && r.bottom > 0 && r.left < vw && r.top < vh) {"
+            + "  const left = r.left + offX, top = r.top + offY, right = r.right + offX, bottom = r.bottom + offY;"
+            + "  if (r.width >= 4 && r.height >= 4 && right > 0 && bottom > 0 && left < vw && top < vh) {"
             + "    rect = {"
-            + "      u0: Math.round(Math.max(0, Math.min(1, r.left / vw)) * 1000) / 1000,"
-            + "      v0: Math.round(Math.max(0, Math.min(1, r.top / vh)) * 1000) / 1000,"
-            + "      u1: Math.round(Math.max(0, Math.min(1, r.right / vw)) * 1000) / 1000,"
-            + "      v1: Math.round(Math.max(0, Math.min(1, r.bottom / vh)) * 1000) / 1000"
+            + "      u0: Math.round(Math.max(0, Math.min(1, left / vw)) * 1000) / 1000,"
+            + "      v0: Math.round(Math.max(0, Math.min(1, top / vh)) * 1000) / 1000,"
+            + "      u1: Math.round(Math.max(0, Math.min(1, right / vw)) * 1000) / 1000,"
+            + "      v1: Math.round(Math.max(0, Math.min(1, bottom / vh)) * 1000) / 1000"
             + "    };"
             + "  }"
             + "} catch (_) {}"
             + "return {"
             + "  editable: true,"
             + "  inputType: type || (tag === 'textarea' ? 'textarea' : 'text'),"
-            + "  inputMode: el.getAttribute('inputmode') || '',"
-            + "  enterKeyHint: el.getAttribute('enterkeyhint') || '',"
+            + "  inputMode: (el.getAttribute && el.getAttribute('inputmode')) || '',"
+            + "  enterKeyHint: (el.getAttribute && el.getAttribute('enterkeyhint')) || '',"
             + "  multiline: tag === 'textarea' || ce,"
             + "  rect"
             + "};"
@@ -178,14 +200,14 @@ public final class VirtualWebViewHost {
             + "  });"
             + "};"
             + "const scanRoot = (root, offX, offY, depth) => {"
-            + "  if (!root || depth > 4 || out.length >= 48 || visited >= 4000) return;"
+            + "  if (!root || depth > 5 || out.length >= 48 || visited >= 6000) return;"
             + "  try {"
             + "    const direct = root.querySelectorAll('input, textarea, [contenteditable], [role=\"textbox\"]');"
             + "    for (let i = 0; i < direct.length && out.length < 48; i++) checkEl(direct[i], offX, offY);"
             + "  } catch (_) {}"
             + "  try {"
             + "    const all = root.querySelectorAll('*');"
-            + "    for (let i = 0; i < all.length && visited < 4000 && out.length < 48; i++) {"
+            + "    for (let i = 0; i < all.length && visited < 6000 && out.length < 48; i++) {"
             + "      visited++;"
             + "      const node = all[i];"
             + "      if (node.shadowRoot) scanRoot(node.shadowRoot, offX, offY, depth + 1);"
@@ -410,15 +432,18 @@ public final class VirtualWebViewHost {
         settings.setBuiltInZoomControls(false);
         settings.setDisplayZoomControls(false);
         settings.setSupportZoom(false);
-        settings.setSupportMultipleWindows(false);
-        settings.setJavaScriptCanOpenWindowsAutomatically(false);
+        settings.setSupportMultipleWindows(true);
+        settings.setJavaScriptCanOpenWindowsAutomatically(true);
         settings.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
 
         // Strip "; wv" marker from WebView UA so Google/OAuth sign-in flows don't block login.
         String ua = settings.getUserAgentString();
         if (ua != null && ua.contains("; wv)")) {
-            settings.setUserAgentString(ua.replace("; wv)", ")"));
+            ua = ua.replace("; wv)", ")");
         }
+        mobileUserAgent = ua != null ? ua : "";
+        desktopUa = BridgeState.get().desktopUa;
+        settings.setUserAgentString(desktopUa ? DESKTOP_USER_AGENT : mobileUserAgent);
 
         CookieManager cookies = CookieManager.getInstance();
         cookies.setAcceptCookie(true);
@@ -480,11 +505,70 @@ public final class VirtualWebViewHost {
                         currentTitle = title.trim();
                     }
                     notifyMetadata();
+                    scheduleEditableRectsScan(220L, true);
                 }
             }
         });
 
         wv.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onCreateWindow(WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg) {
+                if (resultMsg == null) return false;
+                try {
+                    // Capture target="_blank" / window.open() URLs and load them into the primary WebView
+                    // so links on Google Search, GitHub, Reddit, etc. never silently dead-end.
+                    WebView transportWv = new WebView(view.getContext());
+                    final boolean[] handled = new boolean[]{false};
+                    Runnable cleanupTransport = () -> {
+                        if (handled[0]) return;
+                        handled[0] = true;
+                        try {
+                            transportWv.stopLoading();
+                            transportWv.destroy();
+                        } catch (Throwable ignored) {
+                        }
+                    };
+                    mainHandler.postDelayed(cleanupTransport, 5000L);
+                    transportWv.setWebViewClient(new WebViewClient() {
+                        private void routeUrl(String target) {
+                            if (handled[0]) return;
+                            handled[0] = true;
+                            mainHandler.removeCallbacks(cleanupTransport);
+                            String norm = normalizeHttpUrl(target);
+                            if (norm != null && webView != null && !released) {
+                                currentUrl = norm;
+                                currentTitle = extractHost(norm);
+                                webView.loadUrl(norm);
+                                notifyMetadata();
+                            }
+                            try {
+                                transportWv.stopLoading();
+                                transportWv.destroy();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+
+                        @Override
+                        public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest req) {
+                            Uri u = req != null ? req.getUrl() : null;
+                            routeUrl(u != null ? u.toString() : null);
+                            return true;
+                        }
+
+                        @Override
+                        public void onPageStarted(WebView v, String url, android.graphics.Bitmap favicon) {
+                            routeUrl(url);
+                        }
+                    });
+                    WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+                    transport.setWebView(transportWv);
+                    resultMsg.sendToTarget();
+                    return true;
+                } catch (Throwable ignored) {
+                    return false;
+                }
+            }
+
             @Override
             public void onReceivedTitle(WebView view, String title) {
                 if (title != null && !title.trim().isEmpty()) {
@@ -612,15 +696,41 @@ public final class VirtualWebViewHost {
     }
 
     public void setViewport(Boolean square, Integer size) {
+        setViewport(square, size, false);
+    }
+
+    public void setViewport(Boolean square, Integer size, boolean forceResync) {
         mainHandler.post(() -> {
             if (released) return;
             boolean changed = updateViewportFields(square, size);
-            if (initialized && changed) {
+            if (initialized && (changed || forceResync)) {
                 applyViewportResizeLocked();
             }
             notifyMetadata();
             scheduleRepaintNudges();
             scheduleEditableRectsScan(220L, true);
+        });
+    }
+
+    public boolean isDesktopUa() {
+        return desktopUa;
+    }
+
+    public void setDesktopUa(boolean enabled) {
+        mainHandler.post(() -> {
+            if (released) return;
+            boolean changed = desktopUa != enabled;
+            desktopUa = enabled;
+            BridgeState.setDesktopUa(enabled);
+            if (webView != null) {
+                WebSettings s = webView.getSettings();
+                s.setUserAgentString(enabled ? DESKTOP_USER_AGENT : mobileUserAgent);
+                if (changed && isHttpUrl(currentUrl)) {
+                    webView.loadUrl(currentUrl);
+                }
+            }
+            notifyMetadata();
+            scheduleRepaintNudges();
         });
     }
 

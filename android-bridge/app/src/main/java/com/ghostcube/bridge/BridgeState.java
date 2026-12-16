@@ -10,7 +10,7 @@ import java.util.concurrent.CopyOnWriteArraySet;
  * Thread-safe; listeners are always dispatched on the Android main thread.
  */
 public final class BridgeState {
-    public static final String VERSION = "0.3.0";
+    public static final String VERSION = "0.4.0";
     public static final int DEFAULT_PORT = 17420;
     public static final String DEFAULT_URL = "https://www.google.com/";
     public static final String DEFAULT_CAST_APP_URL = "https://aquaductape.github.io/ghost-cube/";
@@ -18,6 +18,7 @@ public final class BridgeState {
     public static final String LAN_CAST_APP_URL = "http://192.168.1.195:5173/";
     public static final String PREFS_NAME = "ghost_cube_bridge_prefs";
     public static final String PREF_CAST_APP_URL = "cast_app_url";
+    public static final String PREF_DESKTOP_UA = "desktop_ua";
     public static final int DEFAULT_SQUARE_SIZE = 900;
     public static final int WIDE_WIDTH = 1280;
     public static final int WIDE_HEIGHT = 720;
@@ -37,6 +38,7 @@ public final class BridgeState {
         public final int height;
         public final boolean squareViewport;
         public final int squareSize;
+        public final boolean desktopUa;
         public final int fps;
         public final String error;
 
@@ -62,6 +64,7 @@ public final class BridgeState {
                 int height,
                 boolean squareViewport,
                 int squareSize,
+                boolean desktopUa,
                 int fps,
                 String error,
                 String castAppUrl,
@@ -84,6 +87,7 @@ public final class BridgeState {
             this.height = height;
             this.squareViewport = squareViewport;
             this.squareSize = squareSize;
+            this.desktopUa = desktopUa;
             this.fps = fps;
             this.error = error;
             this.castAppUrl = (castAppUrl != null && !castAppUrl.isEmpty()) ? castAppUrl : DEFAULT_CAST_APP_URL;
@@ -116,6 +120,7 @@ public final class BridgeState {
             DEFAULT_SQUARE_SIZE,
             true,
             DEFAULT_SQUARE_SIZE,
+            false,
             0,
             null,
             DEFAULT_CAST_APP_URL,
@@ -186,6 +191,7 @@ public final class BridgeState {
                 height != null ? height : prev.height,
                 squareViewport != null ? squareViewport : prev.squareViewport,
                 squareSize != null ? squareSize : prev.squareSize,
+                prev.desktopUa,
                 fps != null ? fps : prev.fps,
                 clearError ? null : (error != null ? error : prev.error),
                 prev.castAppUrl,
@@ -224,6 +230,7 @@ public final class BridgeState {
                 prev.height,
                 prev.squareViewport,
                 prev.squareSize,
+                prev.desktopUa,
                 prev.fps,
                 prev.error,
                 prev.castAppUrl,
@@ -274,9 +281,40 @@ public final class BridgeState {
                 prev.height,
                 prev.squareViewport,
                 prev.squareSize,
+                prev.desktopUa,
                 prev.fps,
                 prev.error,
                 norm,
+                prev.castState,
+                prev.castUrl,
+                prev.castRelays,
+                prev.castQrViewSize,
+                prev.castQrPath,
+                prev.castError,
+                prev.castErrorDetails
+        );
+        publish(next);
+    }
+
+    public static synchronized void setDesktopUa(boolean desktopUa) {
+        Snapshot prev = current;
+        if (desktopUa == prev.desktopUa) return;
+        Snapshot next = new Snapshot(
+                prev.running,
+                prev.port,
+                prev.clientCount,
+                prev.streaming,
+                prev.signinOpen,
+                prev.url,
+                prev.title,
+                prev.width,
+                prev.height,
+                prev.squareViewport,
+                prev.squareSize,
+                desktopUa,
+                prev.fps,
+                prev.error,
+                prev.castAppUrl,
                 prev.castState,
                 prev.castUrl,
                 prev.castRelays,

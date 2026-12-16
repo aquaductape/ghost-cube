@@ -244,6 +244,7 @@ export async function createCastHost(callbacks: CastHostCallbacks): Promise<Cast
   let videoSender: RTCRtpSender | null = null;
   let pendingIce: RTCIceCandidateInit[] = [];
   let signalCloseTimer: number | undefined;
+  let connectingTimer: number | undefined;
 
   let signal: CastSignalChannel | null = openCastSignalChannel(creds.roomId, creds.key, 'host', {
     localOrigin: localSignalOrigin,
@@ -278,6 +279,10 @@ export async function createCastHost(callbacks: CastHostCallbacks): Promise<Cast
     if (signalCloseTimer !== undefined) {
       clearTimeout(signalCloseTimer);
       signalCloseTimer = undefined;
+    }
+    if (connectingTimer !== undefined) {
+      clearTimeout(connectingTimer);
+      connectingTimer = undefined;
     }
     if (dc) {
       try { dc.close(); } catch { /* ignore */ }
@@ -346,6 +351,10 @@ export async function createCastHost(callbacks: CastHostCallbacks): Promise<Cast
       const cs = nextPc.connectionState;
       const ice = nextPc.iceConnectionState;
       if (cs === 'connected' || ice === 'connected' || ice === 'completed') {
+        if (connectingTimer !== undefined) {
+          clearTimeout(connectingTimer);
+          connectingTimer = undefined;
+        }
         if (state !== 'connected') {
           state = 'connected';
           error = null;
@@ -368,7 +377,7 @@ export async function createCastHost(callbacks: CastHostCallbacks): Promise<Cast
         if (state === 'connected' || state === 'connecting') {
           closePeer();
           state = 'waiting';
-          error = cs === 'failed' ? 'Phone disconnected — scan QR again to reconnect.' : null;
+          error = cs === 'failed' ? 'Device disconnected — scan QR again to reconnect.' : null;
           errorDetails = cs === 'failed'
             ? `WebRTC peer connection failed (connectionState=${cs}, iceConnectionState=${ice}).`
             : null;
@@ -383,6 +392,21 @@ export async function createCastHost(callbacks: CastHostCallbacks): Promise<Cast
 
     nextPc.addEventListener('connectionstatechange', onConnectedState);
     nextPc.addEventListener('iceconnectionstatechange', onConnectedState);
+    if (trickleToSignal) {
+      connectingTimer = window.setTimeout(() => {
+        connectingTimer = undefined;
+        if (closed || pc !== nextPc || state !== 'connecting') return;
+        closePeer();
+        state = 'waiting';
+        error = null;
+        errorDetails = null;
+        if (!signal) {
+          signal = openCastSignalChannel(creds.roomId, creds.key, 'host', { localOrigin: localSignalOrigin });
+          wireSignal(signal);
+        }
+        emitStatus();
+      }, 18_000);
+    }
     return nextPc;
   };
 

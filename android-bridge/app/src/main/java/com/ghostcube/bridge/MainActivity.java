@@ -51,6 +51,9 @@ public final class MainActivity extends Activity {
     private TextView endpointText;
     private TextView detailText;
     private TextView errorText;
+    private EditText pageUrlInput;
+    private Button squareToggleBtn;
+    private Button desktopUaBtn;
     private Button toggleBtn;
     private Button castBtn;
     private Button signinBtn;
@@ -63,12 +66,28 @@ public final class MainActivity extends Activity {
     private TextView castStatusText;
     private QrCodeView castQrView;
     private TextView castUrlPreview;
-    private TextView castErrorText;
+    private LinearLayout castErrorBox;
+    private TextView castErrorSummary;
+    private LinearLayout castErrorDetailsWrap;
+    private TextView castErrorDetailsView;
+    private Button castErrorCopyBtn;
+    private boolean castErrorExpanded = false;
+    private String lastCastErrorDetails = "";
     private Button castCopyBtn;
     private Button castShareBtn;
     private Button castStopBtn;
     private Spinner castPresetSpinner;
     private EditText castAppUrlInput;
+    private LinearLayout manualSection;
+    private TextView manualToggle;
+    private LinearLayout manualBody;
+    private Button manualOfferBtn;
+    private EditText manualOfferBox;
+    private EditText manualAnswerInput;
+    private Button manualPairBtn;
+    private TextView manualStatusText;
+    private boolean manualExpanded = false;
+    private boolean manualBusy = false;
     private int lastSpinnerPos = 0;
     private boolean lastCastActive = false;
     private static final String[] CAST_PRESET_LABELS = new String[]{
@@ -80,6 +99,15 @@ public final class MainActivity extends Activity {
     private final Runnable resetCopyBtnLabel = () -> {
         if (castCopyBtn != null) castCopyBtn.setText("Copy link");
     };
+    private final Runnable resetErrCopyBtnLabel = () -> {
+        if (castErrorCopyBtn != null) castErrorCopyBtn.setText("Copy error");
+    };
+    private final Runnable resetManualOfferBtnLabel = () -> {
+        if (manualOfferBtn != null) {
+            boolean hasOffer = manualOfferBox != null && manualOfferBox.getVisibility() == View.VISIBLE;
+            manualOfferBtn.setText(hasOffer ? "Regenerate & copy offer" : "Generate & copy offer");
+        }
+    };
 
     private boolean signinVisible = false;
     private boolean pendingOpenSignin = false;
@@ -90,11 +118,12 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        String savedAppUrl = getSharedPreferences(BridgeState.PREFS_NAME, MODE_PRIVATE)
-                .getString(BridgeState.PREF_CAST_APP_URL, null);
+        android.content.SharedPreferences prefs = getSharedPreferences(BridgeState.PREFS_NAME, MODE_PRIVATE);
+        String savedAppUrl = prefs.getString(BridgeState.PREF_CAST_APP_URL, null);
         if (savedAppUrl != null) {
             BridgeState.setCastAppUrl(savedAppUrl);
         }
+        BridgeState.setDesktopUa(prefs.getBoolean(BridgeState.PREF_DESKTOP_UA, false));
         buildUi();
         requestNotificationPermissionIfNeeded();
         handleIntentExtras(getIntent());
@@ -247,10 +276,110 @@ public final class MainActivity extends Activity {
         errorText.setVisibility(View.GONE);
         card.addView(errorText);
 
+        // Quick hosted-page URL navigation row (←, ↻, URL bar)
+        LinearLayout quickNavRow = new LinearLayout(this);
+        quickNavRow.setOrientation(LinearLayout.HORIZONTAL);
+        quickNavRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        Button quickBackBtn = makeCompactActionBtn("←", v -> {
+            BridgeService srv = BridgeService.getActiveInstance();
+            if (srv != null) srv.navigateFromActivity("back", null);
+        });
+        LinearLayout.LayoutParams qBackLp = new LinearLayout.LayoutParams(dp(36), dp(34));
+        qBackLp.rightMargin = dp(5);
+        quickNavRow.addView(quickBackBtn, qBackLp);
+
+        Button quickReloadBtn = makeCompactActionBtn("↻", v -> {
+            BridgeService srv = BridgeService.getActiveInstance();
+            if (srv != null) srv.navigateFromActivity("reload", null);
+        });
+        LinearLayout.LayoutParams qReloadLp = new LinearLayout.LayoutParams(dp(36), dp(34));
+        qReloadLp.rightMargin = dp(5);
+        quickNavRow.addView(quickReloadBtn, qReloadLp);
+
+        pageUrlInput = new EditText(this);
+        pageUrlInput.setSingleLine(true);
+        pageUrlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        pageUrlInput.setImeOptions(EditorInfo.IME_ACTION_GO);
+        pageUrlInput.setText(BridgeState.get().url);
+        pageUrlInput.setHint("https://...");
+        pageUrlInput.setHintTextColor(Color.parseColor("#64748B"));
+        pageUrlInput.setTextColor(Color.parseColor("#E2E8F0"));
+        pageUrlInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        pageUrlInput.setTypeface(Typeface.MONOSPACE);
+        pageUrlInput.setPadding(dp(9), dp(6), dp(9), dp(6));
+        pageUrlInput.setBackground(makeRoundedBg("#10131A", "#2D3343", 8));
+        pageUrlInput.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
+                String target = v.getText().toString().trim();
+                if (!target.isEmpty()) {
+                    BridgeService srv = BridgeService.getActiveInstance();
+                    if (srv != null) {
+                        srv.navigateFromActivity("goto", target);
+                    } else {
+                        BridgeService.startBridge(this, BridgeState.DEFAULT_PORT, target);
+                    }
+                }
+                v.clearFocus();
+                return true;
+            }
+            return false;
+        });
+        quickNavRow.addView(pageUrlInput, new LinearLayout.LayoutParams(0, dp(34), 1f));
+
+        LinearLayout.LayoutParams qnrLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        qnrLp.topMargin = dp(10);
+        card.addView(quickNavRow, qnrLp);
+
+        // Viewport & User-Agent parity toggles (Square 1:1 + Desktop site)
+        LinearLayout modeRow = new LinearLayout(this);
+        modeRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        squareToggleBtn = makeCompactActionBtn("Square 1:1", v -> {
+            BridgeState.Snapshot cur = BridgeState.get();
+            boolean nextSquare = !cur.squareViewport;
+            int nextW = nextSquare ? cur.squareSize : BridgeState.WIDE_WIDTH;
+            int nextH = nextSquare ? cur.squareSize : BridgeState.WIDE_HEIGHT;
+            BridgeState.update(
+                    null, null, null, null, null,
+                    null, null, nextW, nextH, nextSquare, cur.squareSize, null,
+                    null, false
+            );
+            BridgeService srv = BridgeService.getActiveInstance();
+            if (srv != null) {
+                srv.setViewportFromActivity(nextSquare, cur.squareSize, false);
+            }
+        });
+        LinearLayout.LayoutParams sqLp = new LinearLayout.LayoutParams(0, dp(34), 1f);
+        sqLp.rightMargin = dp(6);
+        modeRow.addView(squareToggleBtn, sqLp);
+
+        desktopUaBtn = makeCompactActionBtn("Desktop site", v -> {
+            boolean nextDesktop = !BridgeState.get().desktopUa;
+            getSharedPreferences(BridgeState.PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(BridgeState.PREF_DESKTOP_UA, nextDesktop)
+                    .apply();
+            BridgeState.setDesktopUa(nextDesktop);
+            BridgeService srv = BridgeService.getActiveInstance();
+            if (srv != null) {
+                srv.setDesktopUaFromActivity(nextDesktop);
+            }
+        });
+        modeRow.addView(desktopUaBtn, new LinearLayout.LayoutParams(0, dp(34), 1f));
+
+        LinearLayout.LayoutParams mrLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        mrLp.topMargin = dp(8);
+        card.addView(modeRow, mrLp);
+
         LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         );
-        cardLp.bottomMargin = dp(16);
+        cardLp.bottomMargin = dp(12);
         controlView.addView(card, cardLp);
 
         // Primary Start/Stop button
@@ -365,16 +494,6 @@ public final class MainActivity extends Activity {
         );
         cupLp.bottomMargin = dp(10);
         castActiveBox.addView(castUrlPreview, cupLp);
-
-        castErrorText = new TextView(this);
-        castErrorText.setTextColor(Color.parseColor("#F87171"));
-        castErrorText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        castErrorText.setVisibility(View.GONE);
-        LinearLayout.LayoutParams ceLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-        );
-        ceLp.bottomMargin = dp(10);
-        castActiveBox.addView(castErrorText, ceLp);
 
         LinearLayout castActions = new LinearLayout(this);
         castActions.setOrientation(LinearLayout.HORIZONTAL);
@@ -544,6 +663,174 @@ public final class MainActivity extends Activity {
         cauLp.topMargin = dp(7);
         castCard.addView(castAppUrlInput, cauLp);
         syncCastPresetControls(BridgeState.get().castAppUrl);
+
+        // Collapsible Cast Error Details dropdown (mirrors extension popup)
+        castErrorBox = new LinearLayout(this);
+        castErrorBox.setOrientation(LinearLayout.VERTICAL);
+        castErrorBox.setPadding(dp(10), dp(8), dp(10), dp(8));
+        castErrorBox.setBackground(makeRoundedBg("#241418", "#7F1D1D", 9));
+        castErrorBox.setVisibility(View.GONE);
+
+        castErrorSummary = new TextView(this);
+        castErrorSummary.setTextColor(Color.parseColor("#FCA5A5"));
+        castErrorSummary.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        castErrorSummary.setTypeface(Typeface.DEFAULT_BOLD);
+        castErrorSummary.setSingleLine(true);
+        castErrorSummary.setEllipsize(TextUtils.TruncateAt.END);
+        castErrorSummary.setOnClickListener(v -> {
+            castErrorExpanded = !castErrorExpanded;
+            syncCastErrorDropdown(BridgeState.get());
+        });
+        castErrorBox.addView(castErrorSummary, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+
+        castErrorDetailsWrap = new LinearLayout(this);
+        castErrorDetailsWrap.setOrientation(LinearLayout.VERTICAL);
+        castErrorDetailsWrap.setVisibility(View.GONE);
+
+        castErrorDetailsView = new TextView(this);
+        castErrorDetailsView.setTextColor(Color.parseColor("#FECACA"));
+        castErrorDetailsView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        castErrorDetailsView.setTypeface(Typeface.MONOSPACE);
+        castErrorDetailsView.setTextIsSelectable(true);
+        castErrorDetailsView.setPadding(dp(8), dp(7), dp(8), dp(7));
+        castErrorDetailsView.setBackground(makeRoundedBg("#10131A", "#4C1D24", 7));
+        LinearLayout.LayoutParams edvLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        edvLp.topMargin = dp(6);
+        castErrorDetailsWrap.addView(castErrorDetailsView, edvLp);
+
+        LinearLayout errActions = new LinearLayout(this);
+        errActions.setOrientation(LinearLayout.HORIZONTAL);
+        castErrorCopyBtn = makeCompactActionBtn("Copy error", v -> copyCastError());
+        LinearLayout.LayoutParams ecLp = new LinearLayout.LayoutParams(0, dp(32), 1f);
+        ecLp.rightMargin = dp(6);
+        errActions.addView(castErrorCopyBtn, ecLp);
+
+        Button castRetryBtn = makeCompactActionBtn("Retry", v -> {
+            BridgeService.stopCastService(this);
+            castCard.postDelayed(() -> BridgeService.startCastService(
+                    this, BridgeState.DEFAULT_PORT, resolveCurrentCastAppUrl(), null
+            ), 250L);
+        });
+        castRetryBtn.setTextColor(Color.parseColor("#E0F2FE"));
+        castRetryBtn.setBackground(makeRoundedBg("#12263A", "#0284C7", 8));
+        errActions.addView(castRetryBtn, new LinearLayout.LayoutParams(0, dp(32), 1f));
+
+        LinearLayout.LayoutParams eaLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        eaLp.topMargin = dp(6);
+        castErrorDetailsWrap.addView(errActions, eaLp);
+        castErrorBox.addView(castErrorDetailsWrap, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+
+        LinearLayout.LayoutParams cebLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        cebLp.topMargin = dp(8);
+        castCard.addView(castErrorBox, cebLp);
+
+        // Collapsible Offline Manual Pairing section (mirrors extension popup)
+        manualSection = new LinearLayout(this);
+        manualSection.setOrientation(LinearLayout.VERTICAL);
+        manualSection.setVisibility(View.GONE);
+
+        View divider = new View(this);
+        divider.setBackgroundColor(Color.parseColor("#263042"));
+        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1)
+        );
+        divLp.topMargin = dp(10);
+        divLp.bottomMargin = dp(8);
+        manualSection.addView(divider, divLp);
+
+        manualToggle = new TextView(this);
+        manualToggle.setText("▸ Offline manual pairing");
+        manualToggle.setTextColor(Color.parseColor("#94A3B8"));
+        manualToggle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        manualToggle.setTypeface(Typeface.DEFAULT_BOLD);
+        manualToggle.setPadding(0, dp(2), 0, dp(2));
+        manualToggle.setOnClickListener(v -> {
+            manualExpanded = !manualExpanded;
+            manualToggle.setText(manualExpanded ? "▾ Offline manual pairing" : "▸ Offline manual pairing");
+            manualBody.setVisibility(manualExpanded ? View.VISIBLE : View.GONE);
+        });
+        manualSection.addView(manualToggle, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+
+        manualBody = new LinearLayout(this);
+        manualBody.setOrientation(LinearLayout.VERTICAL);
+        manualBody.setVisibility(View.GONE);
+
+        manualOfferBtn = makeCompactActionBtn("Generate & copy offer", v -> generateManualOffer());
+        LinearLayout.LayoutParams mobLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(36)
+        );
+        mobLp.topMargin = dp(8);
+        manualBody.addView(manualOfferBtn, mobLp);
+
+        manualOfferBox = new EditText(this);
+        manualOfferBox.setKeyListener(null);
+        manualOfferBox.setMaxLines(2);
+        manualOfferBox.setTextColor(Color.parseColor("#CBD5E1"));
+        manualOfferBox.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        manualOfferBox.setTypeface(Typeface.MONOSPACE);
+        manualOfferBox.setPadding(dp(8), dp(6), dp(8), dp(6));
+        manualOfferBox.setBackground(makeRoundedBg("#10131A", "#2D3343", 8));
+        manualOfferBox.setVisibility(View.GONE);
+        LinearLayout.LayoutParams moxLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        moxLp.topMargin = dp(6);
+        manualBody.addView(manualOfferBox, moxLp);
+
+        LinearLayout answerRow = new LinearLayout(this);
+        answerRow.setOrientation(LinearLayout.HORIZONTAL);
+        answerRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        manualAnswerInput = new EditText(this);
+        manualAnswerInput.setSingleLine(true);
+        manualAnswerInput.setHint("Paste receiver answer code…");
+        manualAnswerInput.setHintTextColor(Color.parseColor("#64748B"));
+        manualAnswerInput.setTextColor(Color.parseColor("#E2E8F0"));
+        manualAnswerInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        manualAnswerInput.setTypeface(Typeface.MONOSPACE);
+        manualAnswerInput.setPadding(dp(8), dp(6), dp(8), dp(6));
+        manualAnswerInput.setBackground(makeRoundedBg("#10131A", "#2D3343", 8));
+        LinearLayout.LayoutParams maiLp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        maiLp.rightMargin = dp(6);
+        answerRow.addView(manualAnswerInput, maiLp);
+
+        manualPairBtn = makeCompactActionBtn("Pair", v -> submitManualAnswer());
+        answerRow.addView(manualPairBtn, new LinearLayout.LayoutParams(dp(64), dp(36)));
+
+        LinearLayout.LayoutParams arLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        arLp.topMargin = dp(6);
+        manualBody.addView(answerRow, arLp);
+
+        manualStatusText = new TextView(this);
+        manualStatusText.setTextColor(Color.parseColor("#94A3B8"));
+        manualStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        manualStatusText.setVisibility(View.GONE);
+        LinearLayout.LayoutParams mstLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        mstLp.topMargin = dp(5);
+        manualBody.addView(manualStatusText, mstLp);
+
+        manualSection.addView(manualBody, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
+        castCard.addView(manualSection, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ));
 
         LinearLayout.LayoutParams castCardLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -770,6 +1057,13 @@ public final class MainActivity extends Activity {
                 urlInput.setText(snap.url);
             }
         }
+        if (pageUrlInput != null && !pageUrlInput.hasFocus() && !TextUtils.isEmpty(snap.url)) {
+            if (!snap.url.equals(pageUrlInput.getText().toString())) {
+                pageUrlInput.setText(snap.url);
+            }
+        }
+        styleToggleBtn(squareToggleBtn, snap.squareViewport, snap.squareViewport ? "Square 1:1 ●" : "Wide 16:9");
+        styleToggleBtn(desktopUaBtn, snap.desktopUa, snap.desktopUa ? "Desktop UA ●" : "Mobile UA");
 
         renderCastCard(snap);
     }
@@ -830,10 +1124,12 @@ public final class MainActivity extends Activity {
 
     private void renderCastCard(BridgeState.Snapshot snap) {
         syncCastPresetControls(snap.castAppUrl);
+        syncCastErrorDropdown(snap);
         boolean castActive = !"idle".equals(snap.castState);
         if (!castActive) {
             lastCastActive = false;
             castActiveBox.setVisibility(View.GONE);
+            manualSection.setVisibility(View.GONE);
             castBtn.setVisibility(View.VISIBLE);
             castBtn.setText("Cast to Another Device (iOS / QR)");
             castBtn.setTextColor(Color.parseColor("#E0F2FE"));
@@ -845,6 +1141,7 @@ public final class MainActivity extends Activity {
         boolean justOpened = !lastCastActive;
         lastCastActive = true;
         castActiveBox.setVisibility(View.VISIBLE);
+        manualSection.setVisibility(View.VISIBLE);
         castBtn.setVisibility(View.GONE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (justOpened && controlScroll != null) {
@@ -863,7 +1160,7 @@ public final class MainActivity extends Activity {
             castStatusText.setText("Connecting to device…");
         } else if ("error".equals(snap.castState)) {
             castStatusDot.setBackground(makeRoundedBg("#F87171", "#F87171", 99));
-            castStatusText.setText("Cast error");
+            castStatusText.setText("Cast failed — expand error below");
         } else if (snap.castRelays > 0) {
             castStatusDot.setBackground(makeRoundedBg("#F59E0B", "#F59E0B", 99));
             castStatusText.setText("Waiting for scan • " + snap.castRelays + (snap.castRelays == 1 ? " relay" : " relays"));
@@ -883,12 +1180,125 @@ public final class MainActivity extends Activity {
         castUrlPreview.setText(hasUrl ? snap.castUrl : "Generating encrypted room…");
         castCopyBtn.setEnabled(hasUrl);
         castShareBtn.setEnabled(hasUrl);
+    }
 
-        if (!TextUtils.isEmpty(snap.castError)) {
-            castErrorText.setText(snap.castError);
-            castErrorText.setVisibility(View.VISIBLE);
+    private void syncCastErrorDropdown(BridgeState.Snapshot snap) {
+        if (castErrorBox == null) return;
+        if (TextUtils.isEmpty(snap.castError)) {
+            castErrorBox.setVisibility(View.GONE);
+            castErrorExpanded = false;
+            lastCastErrorDetails = "";
+            return;
+        }
+        String details = !TextUtils.isEmpty(snap.castErrorDetails) ? snap.castErrorDetails : snap.castError;
+        lastCastErrorDetails = details;
+        castErrorBox.setVisibility(View.VISIBLE);
+        castErrorSummary.setText((castErrorExpanded ? "▾ " : "▸ ") + "Error: " + snap.castError);
+        castErrorDetailsView.setText(details);
+        castErrorDetailsWrap.setVisibility(castErrorExpanded ? View.VISIBLE : View.GONE);
+    }
+
+    private void copyCastError() {
+        if (TextUtils.isEmpty(lastCastErrorDetails)) return;
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText("Ghost Cube Cast Error", lastCastErrorDetails));
+            castErrorCopyBtn.setText("Copied!");
+            castErrorCopyBtn.removeCallbacks(resetErrCopyBtnLabel);
+            castErrorCopyBtn.postDelayed(resetErrCopyBtnLabel, 1500L);
+        }
+    }
+
+    private void generateManualOffer() {
+        if (manualBusy) return;
+        BridgeService srv = BridgeService.getActiveInstance();
+        if (srv == null) return;
+        manualBusy = true;
+        manualOfferBtn.setEnabled(false);
+        manualOfferBtn.setText("Generating…");
+        manualStatusText.setVisibility(View.GONE);
+        String appUrl = resolveCurrentCastAppUrl();
+        new Thread(() -> {
+            String offer = srv.createManualOfferBlocking(appUrl);
+            runOnUiThread(() -> {
+                manualBusy = false;
+                if (isFinishing() || isDestroyed()) return;
+                manualOfferBtn.setEnabled(true);
+                if (TextUtils.isEmpty(offer)) {
+                    manualOfferBtn.setText("Generate & copy offer");
+                    manualStatusText.setTextColor(Color.parseColor("#F87171"));
+                    manualStatusText.setText("Unable to generate offline offer.");
+                    manualStatusText.setVisibility(View.VISIBLE);
+                } else {
+                    manualOfferBox.setText(offer);
+                    manualOfferBox.setVisibility(View.VISIBLE);
+                    ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("Ghost Cube Manual Offer", offer));
+                    }
+                    manualOfferBtn.setText("Offer copied!");
+                    manualOfferBtn.removeCallbacks(resetManualOfferBtnLabel);
+                    manualOfferBtn.postDelayed(resetManualOfferBtnLabel, 1600L);
+                }
+            });
+        }, "ManualOfferGen").start();
+    }
+
+    private void submitManualAnswer() {
+        if (manualBusy) return;
+        String answer = manualAnswerInput != null ? manualAnswerInput.getText().toString().trim() : "";
+        if (answer.isEmpty()) return;
+        BridgeService srv = BridgeService.getActiveInstance();
+        if (srv == null) return;
+        manualBusy = true;
+        manualPairBtn.setEnabled(false);
+        manualStatusText.setVisibility(View.GONE);
+        new Thread(() -> {
+            boolean ok = srv.acceptManualAnswerBlocking(answer);
+            runOnUiThread(() -> {
+                manualBusy = false;
+                if (isFinishing() || isDestroyed()) return;
+                manualPairBtn.setEnabled(true);
+                if (ok) {
+                    manualAnswerInput.setText("");
+                    manualStatusText.setTextColor(Color.parseColor("#34D399"));
+                    manualStatusText.setText("Answer accepted — connecting P2P…");
+                    manualStatusText.setVisibility(View.VISIBLE);
+                } else {
+                    manualStatusText.setTextColor(Color.parseColor("#F87171"));
+                    manualStatusText.setText("Invalid answer code.");
+                    manualStatusText.setVisibility(View.VISIBLE);
+                }
+            });
+        }, "ManualAnswerApply").start();
+    }
+
+    private Button makeCompactActionBtn(String label, View.OnClickListener onClick) {
+        Button b = new Button(this);
+        b.setAllCaps(false);
+        b.setText(label);
+        b.setSingleLine(true);
+        b.setPadding(dp(8), 0, dp(8), 0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setTextColor(Color.parseColor("#E2E8F0"));
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        b.setBackground(makeRoundedBg("#1D2433", "#334155", 8));
+        b.setOnClickListener(onClick);
+        return b;
+    }
+
+    private void styleToggleBtn(Button b, boolean active, String label) {
+        if (b == null) return;
+        b.setText(label);
+        if (active) {
+            b.setTextColor(Color.parseColor("#11131A"));
+            b.setTypeface(Typeface.DEFAULT_BOLD);
+            b.setBackground(makeRoundedBg("#E2E8F0", "#F8FAFC", 8));
         } else {
-            castErrorText.setVisibility(View.GONE);
+            b.setTextColor(Color.parseColor("#CBD5E1"));
+            b.setTypeface(Typeface.DEFAULT);
+            b.setBackground(makeRoundedBg("#1D2433", "#334155", 8));
         }
     }
 

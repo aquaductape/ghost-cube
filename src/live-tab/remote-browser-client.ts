@@ -7,7 +7,7 @@
 // - Decodes binary JPEG screencast frames off the main thread via `createImageBitmap`
 //   with latest-frame drop-stale backpressure so mobile GPUs never queue lag.
 
-import type { LiveTabInputEvent } from './live-tab-bridge';
+import type { LiveTabEditableRect, LiveTabInputEvent } from './live-tab-bridge';
 
 export const ANDROID_BRIDGE_PORT = 17420;
 export const ANDROID_BRIDGE_ORIGIN = `http://127.0.0.1:${ANDROID_BRIDGE_PORT}`;
@@ -50,6 +50,12 @@ export interface RemoteEditableFocus {
   readonly enterKeyHint: string;
   readonly multiline: boolean;
   readonly seq: number;
+  readonly rect?: {
+    readonly u0: number;
+    readonly v0: number;
+    readonly u1: number;
+    readonly v1: number;
+  } | null;
 }
 
 export interface RemoteBrowserState {
@@ -67,7 +73,7 @@ export interface RemoteBrowserState {
 export interface RemoteBrowserSession {
   start(url?: string, options?: { square?: boolean; size?: number }): Promise<boolean>;
   navigate(action: 'back' | 'forward' | 'reload' | 'goto', url?: string): void;
-  setSquareViewport(enabled: boolean, size?: number): void;
+  setSquareViewport(enabled: boolean, size?: number, forceResync?: boolean): void;
   pause(): void;
   resume(): void;
   sendInput(event: RemoteBrowserInputEvent): void;
@@ -298,6 +304,7 @@ export function createRemoteBrowserSession(
     onFrame: (bitmap: ImageBitmap) => void;
     onState: (state: RemoteBrowserState) => void;
     onInputFocus?: (focus: RemoteEditableFocus) => void;
+    onEditableRects?: (rects: readonly LiveTabEditableRect[]) => void;
     onClose: (reason?: string) => void;
   },
 ): RemoteBrowserSession {
@@ -440,6 +447,16 @@ export function createRemoteBrowserSession(
                 error: typeof msg.error === 'string' && msg.error ? msg.error : null,
               });
             } else if (msg.type === 'input-focus') {
+              const rawRect = msg.rect && typeof msg.rect === 'object'
+                ? (msg.rect as Record<string, unknown>)
+                : null;
+              const rect = rawRect
+                && typeof rawRect.u0 === 'number'
+                && typeof rawRect.v0 === 'number'
+                && typeof rawRect.u1 === 'number'
+                && typeof rawRect.v1 === 'number'
+                ? { u0: rawRect.u0, v0: rawRect.v0, u1: rawRect.u1, v1: rawRect.v1 }
+                : null;
               callbacks.onInputFocus?.({
                 editable: Boolean(msg.editable),
                 inputType: typeof msg.inputType === 'string' ? msg.inputType : '',
@@ -447,7 +464,32 @@ export function createRemoteBrowserSession(
                 enterKeyHint: typeof msg.enterKeyHint === 'string' ? msg.enterKeyHint : '',
                 multiline: Boolean(msg.multiline),
                 seq: typeof msg.seq === 'number' ? msg.seq : 0,
+                rect,
               });
+            } else if (msg.type === 'editable-rects' && Array.isArray(msg.rects)) {
+              const rects: LiveTabEditableRect[] = [];
+              for (const item of msg.rects) {
+                if (!item || typeof item !== 'object') continue;
+                const r = item as Record<string, unknown>;
+                if (
+                  typeof r.u0 === 'number'
+                  && typeof r.v0 === 'number'
+                  && typeof r.u1 === 'number'
+                  && typeof r.v1 === 'number'
+                ) {
+                  rects.push({
+                    u0: r.u0,
+                    v0: r.v0,
+                    u1: r.u1,
+                    v1: r.v1,
+                    inputType: typeof r.inputType === 'string' ? r.inputType : 'text',
+                    inputMode: typeof r.inputMode === 'string' ? r.inputMode : '',
+                    enterKeyHint: typeof r.enterKeyHint === 'string' ? r.enterKeyHint : '',
+                    multiline: Boolean(r.multiline),
+                  });
+                }
+              }
+              callbacks.onEditableRects?.(rects);
             }
           } catch { /* ignore */ }
         }
@@ -487,11 +529,12 @@ export function createRemoteBrowserSession(
     navigate(action, url) {
       sendJson({ type: 'navigate', action, ...(url ? { url } : {}) });
     },
-    setSquareViewport(enabled, size) {
+    setSquareViewport(enabled, size, forceResync) {
       sendJson({
         type: 'set-viewport',
         square: enabled,
         ...(typeof size === 'number' && Number.isFinite(size) ? { size } : {}),
+        ...(forceResync ? { forceResync: true } : {}),
       });
     },
     pause() {

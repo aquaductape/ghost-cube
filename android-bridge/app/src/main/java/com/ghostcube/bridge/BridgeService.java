@@ -116,11 +116,12 @@ public final class BridgeService extends Service implements LocalBridgeServer.Se
     public void onCreate() {
         super.onCreate();
         activeInstance = this;
-        String savedAppUrl = getSharedPreferences(BridgeState.PREFS_NAME, MODE_PRIVATE)
-                .getString(BridgeState.PREF_CAST_APP_URL, null);
+        android.content.SharedPreferences prefs = getSharedPreferences(BridgeState.PREFS_NAME, MODE_PRIVATE);
+        String savedAppUrl = prefs.getString(BridgeState.PREF_CAST_APP_URL, null);
         if (savedAppUrl != null) {
             BridgeState.setCastAppUrl(savedAppUrl);
         }
+        BridgeState.setDesktopUa(prefs.getBoolean(BridgeState.PREF_DESKTOP_UA, false));
         ensureNotificationChannel();
     }
 
@@ -330,6 +331,32 @@ public final class BridgeService extends Service implements LocalBridgeServer.Se
         }
     }
 
+    public void setViewportFromActivity(Boolean square, Integer size, boolean forceResync) {
+        ensureHost();
+        if (webViewHost != null) {
+            webViewHost.setViewport(square, size, forceResync);
+        }
+    }
+
+    public void setDesktopUaFromActivity(boolean enabled) {
+        getSharedPreferences(BridgeState.PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putBoolean(BridgeState.PREF_DESKTOP_UA, enabled)
+                .apply();
+        BridgeState.setDesktopUa(enabled);
+        if (webViewHost != null) {
+            webViewHost.setDesktopUa(enabled);
+        }
+    }
+
+    public String createManualOfferBlocking(String appUrl) {
+        return createCastManualOfferFromHttp(appUrl);
+    }
+
+    public boolean acceptManualAnswerBlocking(String answerCode) {
+        return acceptCastManualAnswerFromHttp(answerCode);
+    }
+
     private void stopServerOnly() {
         LocalBridgeServer srv = server;
         server = null;
@@ -429,6 +456,7 @@ public final class BridgeService extends Service implements LocalBridgeServer.Se
             obj.put("height", host != null ? host.getHeight() : BridgeState.DEFAULT_SQUARE_SIZE);
             obj.put("squareViewport", host == null || host.isSquareViewport());
             obj.put("squareSize", host != null ? host.getSquareSize() : BridgeState.DEFAULT_SQUARE_SIZE);
+            obj.put("desktopUa", host != null ? host.isDesktopUa() : BridgeState.get().desktopUa);
             obj.put("backend", "android-webview");
             if (error != null && !error.isEmpty()) {
                 obj.put("error", error);
@@ -552,7 +580,8 @@ public final class BridgeService extends Service implements LocalBridgeServer.Se
         if (webViewHost == null) return;
         Boolean square = msg.has("square") ? msg.optBoolean("square", true) : null;
         Integer size = msg.has("size") ? msg.optInt("size", 0) : null;
-        webViewHost.setViewport(square, size);
+        boolean forceResync = msg.optBoolean("forceResync", false);
+        webViewHost.setViewport(square, size, forceResync);
     }
 
     @Override

@@ -25,6 +25,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class JpegFrameTransport implements FrameTransport {
     private static final String TAG = "GhostCubeJpeg";
     private static final int DEFAULT_JPEG_QUALITY = 80;
+    private static final int SETTLE_JPEG_QUALITY = 94;
+    private static final long SETTLE_DELAY_MS = 280L;
     private static final long MIN_FRAME_INTERVAL_MS = 16L; // Cap at ~60fps
     private static final int MAX_IMAGES = 3;
 
@@ -40,12 +42,16 @@ public final class JpegFrameTransport implements FrameTransport {
     // Reusable encoder buffers (accessed only on encoderThread).
     private Bitmap rawBitmap;
     private Bitmap croppedBitmap;
+    private Bitmap lastCompressedBitmap;
+    private int lastCompressedW = 0;
+    private int lastCompressedH = 0;
     private Canvas cropCanvas;
     private final Rect cropRect = new Rect();
     private final ByteArrayOutputStream jpegStream = new ByteArrayOutputStream(65536);
     private long lastEmitMs = 0L;
     private long fpsWindowStartMs = 0L;
     private int fpsFrameCount = 0;
+    private final Runnable settleRunnable = this::emitSettleFrameOnEncoderThread;
 
     private final AtomicBoolean active = new AtomicBoolean(false);
     private final AtomicBoolean released = new AtomicBoolean(false);
@@ -90,6 +96,12 @@ public final class JpegFrameTransport implements FrameTransport {
             currentWidth = width;
             currentHeight = height;
             lastFrame = null;
+            encoderHandler.removeCallbacks(settleRunnable);
+            encoderHandler.post(() -> {
+                lastCompressedBitmap = null;
+                lastCompressedW = 0;
+                lastCompressedH = 0;
+            });
             if (oldReader != null) {
                 encoderHandler.post(() -> {
                     try {
@@ -105,6 +117,9 @@ public final class JpegFrameTransport implements FrameTransport {
     @Override
     public void setActive(boolean isActive) {
         boolean prev = active.getAndSet(isActive);
+        if (!isActive) {
+            encoderHandler.removeCallbacks(settleRunnable);
+        }
         if (!isActive && prev) {
             FpsListener fl = fpsListener;
             if (fl != null) fl.onFpsSample(0);
@@ -204,13 +219,20 @@ public final class JpegFrameTransport implements FrameTransport {
 
             lastFrame = jpeg;
             lastEmitMs = now;
+            lastCompressedBitmap = toCompress;
+            lastCompressedW = width;
+            lastCompressedH = height;
 
+            encoderHandler.removeCallbacks(settleRunnable);
             if (isActive) {
                 FrameListener listener = frameListener;
                 if (listener != null) {
                     listener.onEncodedFrame(jpeg, width, height);
                 }
                 updateFps(now);
+                if (jpegQuality < SETTLE_JPEG_QUALITY) {
+                    encoderHandler.postDelayed(settleRunnable, SETTLE_DELAY_MS);
+                }
             }
         } catch (Throwable t) {
             Log.w(TAG, "Frame encode skipped: " + t.getMessage());
@@ -221,6 +243,28 @@ public final class JpegFrameTransport implements FrameTransport {
                 } catch (Throwable ignored) {
                 }
             }
+        }
+    }
+
+    private void emitSettleFrameOnEncoderThread() {
+        if (released.get() || !active.get()) return;
+        Bitmap bmp = lastCompressedBitmap;
+        int w = lastCompressedW;
+        int h = lastCompressedH;
+        if (bmp == null || bmp.isRecycled() || w <= 0 || h <= 0) return;
+        try {
+            jpegStream.reset();
+            if (!bmp.compress(Bitmap.CompressFormat.JPEG, SETTLE_JPEG_QUALITY, jpegStream)) {
+                return;
+            }
+            byte[] jpeg = jpegStream.toByteArray();
+            if (jpeg.length < 4) return;
+            lastFrame = jpeg;
+            FrameListener listener = frameListener;
+            if (listener != null && active.get()) {
+                listener.onEncodedFrame(jpeg, w, h);
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -259,10 +303,14 @@ public final class JpegFrameTransport implements FrameTransport {
         active.set(false);
         frameListener = null;
         fpsListener = null;
+        encoderHandler.removeCallbacks(settleRunnable);
         synchronized (readerLock) {
             final ImageReader r = imageReader;
             imageReader = null;
             encoderHandler.post(() -> {
+                lastCompressedBitmap = null;
+                lastCompressedW = 0;
+                lastCompressedH = 0;
                 if (r != null) {
                     try {
                         r.close();
