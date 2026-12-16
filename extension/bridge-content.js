@@ -4,7 +4,7 @@
 
 (() => {
   const CHANNEL = 'ghost-cube-live-bridge';
-  const VERSION = '0.4.7';
+  const VERSION = '0.4.8';
 
   if (typeof window.__ghostCubeBridgePing === 'function' && chrome.runtime?.id) {
     window.__ghostCubeBridgePing();

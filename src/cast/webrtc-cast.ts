@@ -6,7 +6,7 @@
 //   and immediately closes all relays once direct P2P WebRTC connects.
 // - Also includes a pure-offline manual copy/paste Offer/Answer fallback.
 
-import type { LiveTabEditableFocus, LiveTabInputEvent } from '../live-tab/live-tab-bridge';
+import type { LiveTabEditableFocus, LiveTabEditableRect, LiveTabInputEvent } from '../live-tab/live-tab-bridge';
 import {
   buildCastUrl,
   fromBase64Url,
@@ -52,6 +52,7 @@ export interface CastHostCallbacks {
   onRemoteInput(event: LiveTabInputEvent): void;
   onRemoteNavigate(action: 'back' | 'forward' | 'reload' | 'goto', url?: string): void;
   onRemoteSquare(enabled: boolean, size?: number, forceResync?: boolean): void;
+  onDataChannelOpen?(): void;
   onStatusChange(status: CastHostStatus): void;
 }
 
@@ -60,6 +61,7 @@ export interface CastHostController {
   replaceStream(stream: MediaStream | null): void;
   sendMeta(meta: CastHostMeta): void;
   sendInputFocus(focus: LiveTabEditableFocus): void;
+  sendEditableRects(rects: readonly LiveTabEditableRect[]): void;
   createManualOffer(): Promise<string>;
   acceptManualAnswer(code: string): Promise<boolean>;
   close(): void;
@@ -69,6 +71,7 @@ export interface CastReceiverCallbacks {
   onStream(stream: MediaStream): void;
   onMeta(meta: CastHostMeta): void;
   onInputFocus?(focus: LiveTabEditableFocus): void;
+  onEditableRects?(rects: readonly LiveTabEditableRect[]): void;
   onStateChange(state: CastConnectionState, error?: string | null, errorDetails?: string | null): void;
   onEnded(reason?: string, errorDetails?: string | null): void;
 }
@@ -83,6 +86,7 @@ export interface CastReceiverController {
 type DataChannelMessage =
   | { readonly t: 'meta'; readonly meta: CastHostMeta }
   | { readonly t: 'input-focus'; readonly focus: LiveTabEditableFocus }
+  | { readonly t: 'editable-rects'; readonly rects: readonly LiveTabEditableRect[] }
   | { readonly t: 'input'; readonly event: LiveTabInputEvent }
   | { readonly t: 'nav'; readonly action: 'back' | 'forward' | 'reload' | 'goto'; readonly url?: string }
   | { readonly t: 'square'; readonly enabled: boolean; readonly size?: number; readonly forceResync?: boolean }
@@ -310,6 +314,7 @@ export async function createCastHost(callbacks: CastHostCallbacks): Promise<Cast
     nextDc.addEventListener('open', () => {
       if (closed || dc !== nextDc) return;
       sendDc({ t: 'meta', meta: callbacks.getMeta() });
+      callbacks.onDataChannelOpen?.();
     });
     nextDc.addEventListener('message', (ev) => {
       if (closed || typeof ev.data !== 'string') return;
@@ -478,6 +483,9 @@ export async function createCastHost(callbacks: CastHostCallbacks): Promise<Cast
     sendInputFocus(focus: LiveTabEditableFocus) {
       sendDc({ t: 'input-focus', focus });
     },
+    sendEditableRects(rects: readonly LiveTabEditableRect[]) {
+      sendDc({ t: 'editable-rects', rects });
+    },
     async createManualOffer(): Promise<string> {
       const nextPc = await createPeerConnection(false);
       if (!nextPc || closed || pc !== nextPc) {
@@ -580,6 +588,7 @@ export function createCastReceiver(
       try { msg = JSON.parse(msgEv.data) as DataChannelMessage; } catch { return; }
       if (msg.t === 'meta') callbacks.onMeta(msg.meta);
       else if (msg.t === 'input-focus') callbacks.onInputFocus?.(msg.focus);
+      else if (msg.t === 'editable-rects') callbacks.onEditableRects?.(msg.rects);
       else if (msg.t === 'bye') {
         callbacks.onEnded('Desktop ended cast.');
       }
@@ -744,6 +753,7 @@ export async function createManualCastReceiver(
       try { msg = JSON.parse(msgEv.data) as DataChannelMessage; } catch { return; }
       if (msg.t === 'meta') callbacks.onMeta(msg.meta);
       else if (msg.t === 'input-focus') callbacks.onInputFocus?.(msg.focus);
+      else if (msg.t === 'editable-rects') callbacks.onEditableRects?.(msg.rects);
       else if (msg.t === 'bye') callbacks.onEnded('Desktop ended cast.');
     });
   });

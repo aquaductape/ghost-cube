@@ -16,7 +16,7 @@
 
 import { STICKER_TEX_SIZE } from '../renderer';
 import type { HtmlStickerDraw, HtmlStickerScene } from '../renderer';
-import type { LiveTabBridge, LiveTabInputEvent } from './live-tab-bridge';
+import type { LiveTabBridge, LiveTabEditableFocus, LiveTabEditableRect, LiveTabInputEvent } from './live-tab-bridge';
 import type {
   CastConnectionState,
   CastHostController,
@@ -30,6 +30,13 @@ import {
 } from './remote-browser-client';
 import type { RemoteBrowserBackend, RemoteBrowserInputEvent, RemoteBrowserSession } from './remote-browser-client';
 import { createMobileImeProxy } from './mobile-ime-proxy';
+
+function isAppleTouchDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /iPhone|iPad|iPod/i.test(ua)
+    || (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints ?? 0) > 1);
+}
 import {
   DEFAULT_LIVE_TAB_SETTINGS,
   isLiveTabCaptureSupported,
@@ -178,6 +185,8 @@ export function attachLiveTabStickerHost(
   let castErrorDetails: string | null = null;
   let castCanInput = false;
   let castCanSquare = false;
+  let cachedEditableRects: LiveTabEditableRect[] = [];
+  let lastBridgeEditableRects: readonly LiveTabEditableRect[] = [];
 
   let stream: MediaStream | null = null;
   let videoTrack: MediaStreamTrack | null = null;
@@ -241,6 +250,7 @@ export function attachLiveTabStickerHost(
     startV: number;
     scrolled: boolean;
     dragKey: string;
+    hitEditable: LiveTabEditableFocus | null;
   } | null = null;
   let lastMoveSentAt = 0;
   let lastWheelSentAt = 0;
@@ -371,7 +381,73 @@ export function attachLiveTabStickerHost(
     (performance.now() - lastTouchTapAt) < 4000
     || window.innerWidth <= 640
     || (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches)
+    || isAppleTouchDevice()
   );
+
+  const findCachedEditableAt = (u: number, v: number): LiveTabEditableFocus | null => {
+    if (cachedEditableRects.length === 0) return null;
+    const pad = 0.018;
+    let best: LiveTabEditableRect | null = null;
+    let bestDist = Infinity;
+    for (const r of cachedEditableRects) {
+      if (u >= r.u0 && u <= r.u1 && v >= r.v0 && v <= r.v1) {
+        return {
+          editable: true,
+          inputType: r.inputType,
+          inputMode: r.inputMode,
+          enterKeyHint: r.enterKeyHint,
+          multiline: r.multiline,
+          seq: 0,
+          rect: { u0: r.u0, v0: r.v0, u1: r.u1, v1: r.v1 },
+        };
+      }
+      if (u >= r.u0 - pad && u <= r.u1 + pad && v >= r.v0 - pad && v <= r.v1 + pad) {
+        const dx = u < r.u0 ? r.u0 - u : u > r.u1 ? u - r.u1 : 0;
+        const dy = v < r.v0 ? r.v0 - v : v > r.v1 ? v - r.v1 : 0;
+        const d = Math.hypot(dx, dy);
+        if (d < bestDist) {
+          bestDist = d;
+          best = r;
+        }
+      }
+    }
+    if (!best) return null;
+    return {
+      editable: true,
+      inputType: best.inputType,
+      inputMode: best.inputMode,
+      enterKeyHint: best.enterKeyHint,
+      multiline: best.multiline,
+      seq: 0,
+      rect: { u0: best.u0, v0: best.v0, u1: best.u1, v1: best.v1 },
+    };
+  };
+
+  const mergeEditableFocusRect = (focus: LiveTabEditableFocus): void => {
+    if (!focus.editable || !focus.rect) return;
+    const fr = focus.rect;
+    const exists = cachedEditableRects.some((r) => (
+      Math.abs(r.u0 - fr.u0) < 0.02
+      && Math.abs(r.v0 - fr.v0) < 0.02
+      && Math.abs(r.u1 - fr.u1) < 0.02
+      && Math.abs(r.v1 - fr.v1) < 0.02
+    ));
+    if (!exists) {
+      cachedEditableRects = [
+        ...cachedEditableRects.slice(-47),
+        {
+          u0: fr.u0,
+          v0: fr.v0,
+          u1: fr.u1,
+          v1: fr.v1,
+          inputType: focus.inputType,
+          inputMode: focus.inputMode,
+          enterKeyHint: focus.enterKeyHint,
+          multiline: focus.multiline,
+        },
+      ];
+    }
+  };
 
   const mobileImeProxy = createMobileImeProxy({
     sendInput: (ev) => sendForwardInput(ev),
@@ -1174,6 +1250,7 @@ export function attachLiveTabStickerHost(
       castCanInput = false;
       castCanSquare = false;
     }
+    cachedEditableRects = [];
     remoteUrl = null;
     transport = null;
     if (videoTrack) {
@@ -1578,6 +1655,11 @@ export function attachLiveTabStickerHost(
         if (forceResync && enabled) bridge.resyncSquareViewport();
         else bridge.setSquareViewport(enabled, size);
       },
+      onDataChannelOpen: () => {
+        if (castHost && lastBridgeEditableRects.length > 0) {
+          castHost.sendEditableRects(lastBridgeEditableRects);
+        }
+      },
       onStatusChange: (st) => {
         if (disposed || (hostRef && castHost !== hostRef)) return;
         castState = st.state;
@@ -1677,11 +1759,16 @@ export function attachLiveTabStickerHost(
         },
         onInputFocus: (focus) => {
           if (seq !== startSeq || disposed || (recvRef && castReceiver !== recvRef)) return;
+          mergeEditableFocusRect(focus);
           if (focus.editable && state === 'live' && getStickerInteractMode() !== 'cube' && isMobileKeyboardContext()) {
             mobileImeProxy.open(focus);
           } else if (!focus.editable) {
             mobileImeProxy.close({ blurRemote: false });
           }
+        },
+        onEditableRects: (rects) => {
+          if (seq !== startSeq || disposed || (recvRef && castReceiver !== recvRef)) return;
+          cachedEditableRects = [...rects];
         },
         onStateChange: (nextState, errMsg, errDetails) => {
           if (seq !== startSeq || disposed || (recvRef && castReceiver !== recvRef)) return;
@@ -1760,11 +1847,16 @@ export function attachLiveTabStickerHost(
       },
       onInputFocus: (focus) => {
         if (seq !== startSeq || disposed) return;
+        mergeEditableFocusRect(focus);
         if (focus.editable && state === 'live' && getStickerInteractMode() !== 'cube' && isMobileKeyboardContext()) {
           mobileImeProxy.open(focus);
         } else if (!focus.editable) {
           mobileImeProxy.close({ blurRemote: false });
         }
+      },
+      onEditableRects: (rects) => {
+        if (seq !== startSeq || disposed) return;
+        cachedEditableRects = [...rects];
       },
       onStateChange: (nextState, errMsg, errDetails) => {
         if (seq !== startSeq || disposed) return;
@@ -2298,8 +2390,15 @@ export function attachLiveTabStickerHost(
     const mapped = mapClientToTabUv(hit, scene, rect, touch.clientX, touch.clientY);
     if (!mapped) return;
 
+    const hitEditable = transport === 'cast' ? findCachedEditableAt(mapped.u, mapped.v) : null;
     if (mode === 'sticker') {
-      event.preventDefault();
+      // On iOS Safari, calling preventDefault() on touchstart/touchend over an editable hit
+      // severs the trusted user gesture needed for synchronous input.focus() to open the
+      // soft keyboard. Stopping propagation still blocks cube controls while touch-action:none
+      // keeps the page from scrolling or zooming.
+      if (!(hitEditable && isAppleTouchDevice())) {
+        event.preventDefault();
+      }
       event.stopImmediatePropagation();
     }
     flushPendingWheel();
@@ -2317,6 +2416,7 @@ export function attachLiveTabStickerHost(
       startV: mapped.v,
       scrolled: false,
       dragKey: activeDragKey,
+      hitEditable,
     };
     syncFocusState();
   };
@@ -2386,11 +2486,22 @@ export function attachLiveTabStickerHost(
     touchGesture = null;
     activeDragKey = null;
     const mode = getStickerInteractMode();
+    const isTap = mode !== 'cube' && !g.scrolled && isInteractiveReady();
+    const syncEditable = isTap && transport === 'cast' && isMobileKeyboardContext()
+      ? (g.hitEditable ?? findCachedEditableAt(g.startU, g.startV))
+      : null;
+    if (syncEditable) {
+      // Open the mobile IME proxy synchronously inside touchend so iOS Safari (which blocks
+      // async input.focus() from WebRTC DataChannel callbacks) raises the soft keyboard.
+      mobileImeProxy.open(syncEditable, { fromGesture: true });
+    }
     if (mode === 'sticker') {
-      event.preventDefault();
+      if (!(syncEditable && isAppleTouchDevice())) {
+        event.preventDefault();
+      }
       event.stopImmediatePropagation();
     }
-    if (mode !== 'cube' && !g.scrolled && isInteractiveReady()) {
+    if (isTap) {
       const now = performance.now();
       lastTouchTapAt = now;
       if (
@@ -2452,6 +2563,7 @@ export function attachLiveTabStickerHost(
 
   const onWindowPointerDown = (event: PointerEvent): void => {
     if (event.pointerType === 'touch') return;
+    if (performance.now() - lastTouchTapAt < 650) return;
     const mode = getStickerInteractMode();
     if (mode === 'cube' || !isInteractiveReady()) return;
 
@@ -2800,6 +2912,13 @@ export function attachLiveTabStickerHost(
     }
   });
 
+  const unsubBridgeRects = bridge.onEditableRects((rects) => {
+    lastBridgeEditableRects = rects;
+    if (castHost) {
+      castHost.sendEditableRects(rects);
+    }
+  });
+
   const unsubInteractMode = onStickerInteractModeChange((mode) => {
     if (mode === 'cube') {
       clearPendingWheel();
@@ -2962,6 +3081,7 @@ export function attachLiveTabStickerHost(
       clearPendingWheel();
       unsubBridge();
       unsubBridgeFocus();
+      unsubBridgeRects();
       unsubInteractMode();
       window.removeEventListener('touchstart', onWindowTouchStart, { capture: true });
       window.removeEventListener('touchmove', onWindowTouchMove, { capture: true });

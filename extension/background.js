@@ -4,7 +4,7 @@
 //   - 'dom' mode: chrome.scripting content agent (no Chrome debugging banner)
 //   - 'cdp' mode: chrome.debugger CDP Input.dispatch* (full native isTrusted:true fidelity)
 
-const VERSION = '0.4.7';
+const VERSION = '0.4.8';
 const MODE_STORAGE_KEY = 'ghost-live-input-mode-v2';
 const CAST_APP_URL_KEY = 'ghost-cast-app-url-v1';
 const DEFAULT_CAST_APP_URL = 'https://aquaductape.github.io/ghost-cube/';
@@ -1075,10 +1075,12 @@ function scheduleCastSquareResync(tabId, delayMs = 420) {
   }, delayMs);
 }
 
-// Editable input focus detection for Desktop -> Mobile Chrome Cast (triggers Android soft keyboard).
+// Editable input focus detection for Desktop -> Mobile Cast (triggers Android & iOS soft keyboards).
 const INSPECT_EDITABLE_EXPR = `(() => {
   try {
     let el = document.activeElement;
+    let offX = 0;
+    let offY = 0;
     for (let depth = 0; depth < 8 && el; depth++) {
       if (el.shadowRoot && el.shadowRoot.activeElement) {
         el = el.shadowRoot.activeElement;
@@ -1087,7 +1089,13 @@ const INSPECT_EDITABLE_EXPR = `(() => {
       if (el.tagName === 'IFRAME') {
         try {
           const inner = el.contentDocument && el.contentDocument.activeElement;
-          if (inner && inner !== el) { el = inner; continue; }
+          if (inner && inner !== el) {
+            const fr = el.getBoundingClientRect();
+            offX += fr.left;
+            offY += fr.top;
+            el = inner;
+            continue;
+          }
         } catch {}
       }
       break;
@@ -1103,20 +1111,130 @@ const INSPECT_EDITABLE_EXPR = `(() => {
       || (tag === 'input' && !skip[type] && !el.disabled && !el.readOnly)
       || (role === 'textbox' && !el.hasAttribute('aria-readonly') && !el.hasAttribute('aria-disabled'));
     if (!editable) return { editable: false };
+    let rect = null;
+    try {
+      const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1);
+      const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1);
+      const r = el.getBoundingClientRect();
+      if (r.width >= 4 && r.height >= 4) {
+        const u0 = Math.max(0, Math.min(1, (r.left + offX) / vw));
+        const v0 = Math.max(0, Math.min(1, (r.top + offY) / vh));
+        const u1 = Math.max(0, Math.min(1, (r.right + offX) / vw));
+        const v1 = Math.max(0, Math.min(1, (r.bottom + offY) / vh));
+        if (u1 > u0 && v1 > v0) {
+          rect = {
+            u0: Math.round(u0 * 1000) / 1000,
+            v0: Math.round(v0 * 1000) / 1000,
+            u1: Math.round(u1 * 1000) / 1000,
+            v1: Math.round(v1 * 1000) / 1000,
+          };
+        }
+      }
+    } catch {}
     return {
       editable: true,
       inputType: type || (tag === 'textarea' ? 'textarea' : 'text'),
       inputMode: (el.getAttribute && el.getAttribute('inputmode')) || '',
       enterKeyHint: (el.getAttribute && el.getAttribute('enterkeyhint')) || '',
       multiline: tag === 'textarea' || ce,
+      rect,
     };
   } catch { return { editable: false }; }
+})()`;
+
+// Visible editable bounding boxes (normalized [0..1] viewport coords) so iOS Safari can
+// call hiddenInput.focus() synchronously inside touchend (WebKit blocks async focus()).
+const INSPECT_EDITABLE_RECTS_EXPR = `(() => {
+  try {
+    const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1);
+    const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1);
+    const skip = { button:1, submit:1, reset:1, checkbox:1, radio:1, range:1, color:1, file:1, image:1, hidden:1 };
+    const out = [];
+    const seen = new Set();
+    let visited = 0;
+    const MAX_NODES = 6000;
+    const MAX_RECTS = 48;
+
+    const checkEl = (el, offX, offY) => {
+      if (!el || seen.has(el) || out.length >= MAX_RECTS) return;
+      const tag = (el.tagName || '').toLowerCase();
+      const ce = Boolean(el.isContentEditable);
+      const role = ((el.getAttribute && el.getAttribute('role')) || '').toLowerCase();
+      const type = tag === 'input' ? String(el.type || 'text').toLowerCase() : '';
+      const editable = ce
+        || tag === 'textarea'
+        || (tag === 'input' && !skip[type] && !el.disabled && !el.readOnly)
+        || (role === 'textbox' && !el.hasAttribute('aria-readonly') && !el.hasAttribute('aria-disabled'));
+      if (!editable) return;
+      seen.add(el);
+      const r = el.getBoundingClientRect();
+      if (r.width < 4 || r.height < 4) return;
+      const left = r.left + offX;
+      const top = r.top + offY;
+      const right = r.right + offX;
+      const bottom = r.bottom + offY;
+      if (right <= 0 || bottom <= 0 || left >= vw || top >= vh) return;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.01) return;
+      const u0 = Math.max(0, Math.min(1, left / vw));
+      const v0 = Math.max(0, Math.min(1, top / vh));
+      const u1 = Math.max(0, Math.min(1, right / vw));
+      const v1 = Math.max(0, Math.min(1, bottom / vh));
+      if (u1 - u0 < 0.004 || v1 - v0 < 0.004) return;
+      out.push({
+        u0: Math.round(u0 * 1000) / 1000,
+        v0: Math.round(v0 * 1000) / 1000,
+        u1: Math.round(u1 * 1000) / 1000,
+        v1: Math.round(v1 * 1000) / 1000,
+        inputType: type || (tag === 'textarea' ? 'textarea' : 'text'),
+        inputMode: (el.getAttribute && el.getAttribute('inputmode')) || '',
+        enterKeyHint: (el.getAttribute && el.getAttribute('enterkeyhint')) || '',
+        multiline: tag === 'textarea' || ce,
+      });
+    };
+
+    const scanRoot = (root, offX, offY, depth) => {
+      if (!root || depth > 5 || out.length >= MAX_RECTS || visited >= MAX_NODES) return;
+      try {
+        const direct = root.querySelectorAll('input, textarea, [contenteditable], [role="textbox"]');
+        for (let i = 0; i < direct.length && out.length < MAX_RECTS; i++) {
+          checkEl(direct[i], offX, offY);
+        }
+      } catch {}
+      try {
+        const all = root.querySelectorAll('*');
+        for (let i = 0; i < all.length && visited < MAX_NODES && out.length < MAX_RECTS; i++) {
+          visited++;
+          const node = all[i];
+          if (node.shadowRoot) {
+            scanRoot(node.shadowRoot, offX, offY, depth + 1);
+          } else if (node.tagName === 'IFRAME') {
+            try {
+              const doc = node.contentDocument;
+              if (doc) {
+                const fr = node.getBoundingClientRect();
+                if (fr.width >= 4 && fr.height >= 4) {
+                  scanRoot(doc, offX + fr.left, offY + fr.top, depth + 1);
+                }
+              }
+            } catch {}
+          }
+        }
+      } catch {}
+    };
+
+    scanRoot(document, 0, 0, 0);
+    return out;
+  } catch { return []; }
 })()`;
 
 let focusProbeToken = 0;
 let focusProbeTimer = null;
 let focusFollowUpTimer = null;
 let castFocusSeq = 0;
+let editableRectsToken = 0;
+let editableRectsTimer = null;
+let lastEditableRectsKey = '';
 let lastCastFocus = {
   editable: false,
   inputType: '',
@@ -1127,6 +1245,8 @@ let lastCastFocus = {
 
 function cancelFocusProbes() {
   focusProbeToken++;
+  editableRectsToken++;
+  lastEditableRectsKey = '';
   if (focusProbeTimer !== null) {
     clearTimeout(focusProbeTimer);
     focusProbeTimer = null;
@@ -1134,6 +1254,10 @@ function cancelFocusProbes() {
   if (focusFollowUpTimer !== null) {
     clearTimeout(focusFollowUpTimer);
     focusFollowUpTimer = null;
+  }
+  if (editableRectsTimer !== null) {
+    clearTimeout(editableRectsTimer);
+    editableRectsTimer = null;
   }
 }
 
@@ -1146,6 +1270,7 @@ function emitEditableFocus(info, forceBump = false) {
     enterKeyHint: editable ? String(info.enterKeyHint || '') : '',
     multiline: editable && Boolean(info.multiline),
   };
+  const rect = editable && info && info.rect && typeof info.rect === 'object' ? info.rect : null;
   const changed = next.editable !== lastCastFocus.editable
     || next.inputType !== lastCastFocus.inputType
     || next.inputMode !== lastCastFocus.inputMode
@@ -1154,13 +1279,134 @@ function emitEditableFocus(info, forceBump = false) {
   if (!changed && !(editable && forceBump)) return;
   lastCastFocus = next;
   castFocusSeq++;
-  const focus = { ...next, seq: castFocusSeq };
+  const focus = { ...next, seq: castFocusSeq, ...(rect ? { rect } : {}) };
   if (castActive && offscreenPort) {
     try { offscreenPort.postMessage({ type: 'cast-input-focus', focus }); } catch { /* ignore */ }
   }
   for (const port of pagePorts.keys()) {
     try { port.postMessage({ type: 'input-focus', focus }); } catch { /* ignore */ }
   }
+}
+
+async function inspectTabEditableRects(tabId) {
+  if (cdpAttachedTabId === tabId) {
+    const res = await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
+      expression: INSPECT_EDITABLE_RECTS_EXPR,
+      returnByValue: true,
+    });
+    return Array.isArray(res?.result?.value) ? res.result.value : [];
+  }
+  const [res] = await chrome.scripting.executeScript({
+    target: { tabId },
+    func: () => {
+      try {
+        const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1);
+        const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1);
+        const skip = { button: 1, submit: 1, reset: 1, checkbox: 1, radio: 1, range: 1, color: 1, file: 1, image: 1, hidden: 1 };
+        const out = [];
+        const seen = new Set();
+        let visited = 0;
+        const checkEl = (el, offX, offY) => {
+          if (!el || seen.has(el) || out.length >= 48) return;
+          const tag = (el.tagName || '').toLowerCase();
+          const ce = Boolean(el.isContentEditable);
+          const role = ((el.getAttribute && el.getAttribute('role')) || '').toLowerCase();
+          const type = tag === 'input' ? String(el.type || 'text').toLowerCase() : '';
+          const editable = ce
+            || tag === 'textarea'
+            || (tag === 'input' && !skip[type] && !el.disabled && !el.readOnly)
+            || (role === 'textbox' && !el.hasAttribute('aria-readonly') && !el.hasAttribute('aria-disabled'));
+          if (!editable) return;
+          seen.add(el);
+          const r = el.getBoundingClientRect();
+          if (r.width < 4 || r.height < 4) return;
+          const left = r.left + offX;
+          const top = r.top + offY;
+          const right = r.right + offX;
+          const bottom = r.bottom + offY;
+          if (right <= 0 || bottom <= 0 || left >= vw || top >= vh) return;
+          const cs = getComputedStyle(el);
+          if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.01) return;
+          const u0 = Math.max(0, Math.min(1, left / vw));
+          const v0 = Math.max(0, Math.min(1, top / vh));
+          const u1 = Math.max(0, Math.min(1, right / vw));
+          const v1 = Math.max(0, Math.min(1, bottom / vh));
+          if (u1 - u0 < 0.004 || v1 - v0 < 0.004) return;
+          out.push({
+            u0: Math.round(u0 * 1000) / 1000,
+            v0: Math.round(v0 * 1000) / 1000,
+            u1: Math.round(u1 * 1000) / 1000,
+            v1: Math.round(v1 * 1000) / 1000,
+            inputType: type || (tag === 'textarea' ? 'textarea' : 'text'),
+            inputMode: (el.getAttribute && el.getAttribute('inputmode')) || '',
+            enterKeyHint: (el.getAttribute && el.getAttribute('enterkeyhint')) || '',
+            multiline: tag === 'textarea' || ce,
+          });
+        };
+        const scanRoot = (root, offX, offY, depth) => {
+          if (!root || depth > 5 || out.length >= 48 || visited >= 6000) return;
+          try {
+            const direct = root.querySelectorAll('input, textarea, [contenteditable], [role="textbox"]');
+            for (let i = 0; i < direct.length && out.length < 48; i++) checkEl(direct[i], offX, offY);
+          } catch { /* ignore */ }
+          try {
+            const all = root.querySelectorAll('*');
+            for (let i = 0; i < all.length && visited < 6000 && out.length < 48; i++) {
+              visited++;
+              const node = all[i];
+              if (node.shadowRoot) {
+                scanRoot(node.shadowRoot, offX, offY, depth + 1);
+              } else if (node.tagName === 'IFRAME') {
+                try {
+                  const doc = node.contentDocument;
+                  if (doc) {
+                    const fr = node.getBoundingClientRect();
+                    if (fr.width >= 4 && fr.height >= 4) scanRoot(doc, offX + fr.left, offY + fr.top, depth + 1);
+                  }
+                } catch { /* cross-origin */ }
+              }
+            }
+          } catch { /* ignore */ }
+        };
+        scanRoot(document, 0, 0, 0);
+        return out;
+      } catch {
+        return [];
+      }
+    },
+  });
+  return Array.isArray(res?.result) ? res.result : [];
+}
+
+async function runCastEditableRectsSync(tabId, token, force = false) {
+  if (token !== editableRectsToken || boundTabId !== tabId || !streamingActive) return;
+  if (!castActive && pagePorts.size === 0) return;
+  try {
+    const rects = await inspectTabEditableRects(tabId);
+    if (token !== editableRectsToken || boundTabId !== tabId) return;
+    const key = JSON.stringify(rects);
+    if (!force && key === lastEditableRectsKey) return;
+    lastEditableRectsKey = key;
+    if (castActive && offscreenPort) {
+      try { offscreenPort.postMessage({ type: 'cast-editable-rects', rects }); } catch { /* ignore */ }
+    }
+    for (const port of pagePorts.keys()) {
+      try { port.postMessage({ type: 'editable-rects', rects }); } catch { /* ignore */ }
+    }
+  } catch { /* ignore during navigation */ }
+}
+
+function scheduleCastEditableRectsSync(tabId, delayMs = 150, force = false) {
+  if (typeof tabId !== 'number' || (!castActive && pagePorts.size === 0)) return;
+  const token = ++editableRectsToken;
+  if (editableRectsTimer !== null) {
+    clearTimeout(editableRectsTimer);
+    editableRectsTimer = null;
+  }
+  editableRectsTimer = setTimeout(() => {
+    editableRectsTimer = null;
+    void runCastEditableRectsSync(tabId, token, force);
+  }, delayMs);
 }
 
 async function inspectTabEditableFocus(tabId) {
@@ -1279,6 +1525,7 @@ async function applySquareViewportOverride(tabId, force = false) {
     squareAppliedTabId = tabId;
     squareAppliedSize = size;
     viewportCache.set(tabId, { w: size, h: size, ts: Date.now() });
+    scheduleCastEditableRectsSync(tabId, 140, true);
     return true;
   } catch (err) {
     squareAppliedTabId = null;
@@ -1301,6 +1548,7 @@ async function clearSquareViewportOverride(tabId) {
       // Tab closed or debugger already detached.
     }
     void refreshTabCssViewport(targetId);
+    scheduleCastEditableRectsSync(targetId, 160, true);
   }
 }
 
@@ -1792,8 +2040,12 @@ async function pumpInputQueue() {
         }
         if (next.kind === 'up' && (next.button === 0 || next.button === undefined)) {
           scheduleCastFocusProbe(tabId, true, 30);
+          scheduleCastEditableRectsSync(tabId, 200, false);
+        } else if (next.kind === 'wheel') {
+          scheduleCastEditableRectsSync(tabId, 240, false);
         } else if (next.kind === 'keydown' && (next.key === 'Enter' || next.key === 'Escape' || next.key === 'Tab')) {
           scheduleCastFocusProbe(tabId, false, 60);
+          scheduleCastEditableRectsSync(tabId, 200, false);
         } else if (next.kind === 'blur') {
           cancelFocusProbes();
           lastCastFocus = { editable: false, inputType: '', inputMode: '', enterKeyHint: '', multiline: false };
@@ -2427,6 +2679,10 @@ chrome.runtime.onConnect.addListener((port) => {
             diag,
           });
         })();
+      } else if (msg.type === 'cast-dc-open') {
+        if (castTabId !== null) {
+          scheduleCastEditableRectsSync(castTabId, 60, true);
+        }
       } else if (msg.type === 'cast-stream-live') {
         // Phone already scanned the QR code and tab capture started: attach CDP and
         // apply Square 1:1 immediately, then bounce once after Chrome's debugging infobar
@@ -2451,6 +2707,9 @@ chrome.runtime.onConnect.addListener((port) => {
             await syncCdpLifecycle(true);
             if (squareViewport && castTabId !== null && boundTabId === castTabId && cdpAttachedTabId === castTabId) {
               scheduleCastSquareResync(castTabId, 380);
+            }
+            if (castTabId !== null) {
+              scheduleCastEditableRectsSync(castTabId, 120, true);
             }
             void broadcastState();
           })();
@@ -2627,8 +2886,11 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   }
   if (changeInfo.status === 'complete' || changeInfo.title || changeInfo.url) {
     viewportCache.delete(tabId);
-    if (changeInfo.status === 'complete' && tabId === boundTabId && squareViewport && streamingActive && cdpAttachedTabId === tabId) {
-      void syncSquareViewportOverride(true);
+    if (changeInfo.status === 'complete' && tabId === boundTabId && streamingActive) {
+      if (squareViewport && cdpAttachedTabId === tabId) {
+        void syncSquareViewportOverride(true);
+      }
+      scheduleCastEditableRectsSync(tabId, 180, true);
     }
     if (tabId === boundTabId || pagePorts.size > 0 || popupPorts.size > 0) {
       void broadcastState();

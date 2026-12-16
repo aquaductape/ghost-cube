@@ -86,6 +86,17 @@ export type LiveTabInputEvent =
   | LiveTabTextInput
   | LiveTabBlurInput;
 
+export interface LiveTabEditableRect {
+  readonly u0: number;
+  readonly v0: number;
+  readonly u1: number;
+  readonly v1: number;
+  readonly inputType: string;
+  readonly inputMode: string;
+  readonly enterKeyHint: string;
+  readonly multiline: boolean;
+}
+
 export interface LiveTabEditableFocus {
   readonly editable: boolean;
   readonly inputType: string;
@@ -93,12 +104,14 @@ export interface LiveTabEditableFocus {
   readonly enterKeyHint: string;
   readonly multiline: boolean;
   readonly seq: number;
+  readonly rect?: { readonly u0: number; readonly v0: number; readonly u1: number; readonly v1: number } | null;
 }
 
 export interface LiveTabBridge {
   getState(): LiveTabBridgeState;
   onStateChange(listener: (state: LiveTabBridgeState) => void): () => void;
   onInputFocus(listener: (focus: LiveTabEditableFocus) => void): () => void;
+  onEditableRects(listener: (rects: readonly LiveTabEditableRect[]) => void): () => void;
   ping(): void;
   refreshTabs(): void;
   openUrl(url: string, reuseBound?: boolean): void;
@@ -146,6 +159,7 @@ export function createLiveTabBridge(): LiveTabBridge {
 
   const listeners = new Set<(next: LiveTabBridgeState) => void>();
   const focusListeners = new Set<(focus: LiveTabEditableFocus) => void>();
+  const editableRectsListeners = new Set<(rects: readonly LiveTabEditableRect[]) => void>();
   let nextRequestId = 1;
   const pendingCaptureRequests = new Map<number, (result: OpenAndCaptureResult) => void>();
 
@@ -194,6 +208,12 @@ export function createLiveTabBridge(): LiveTabBridge {
 
     if (data.type === 'input-focus' && data.focus && typeof data.focus === 'object') {
       const f = data.focus as Record<string, unknown>;
+      const rawRect = f.rect && typeof f.rect === 'object' ? f.rect as Record<string, unknown> : null;
+      const rect = rawRect
+        && typeof rawRect.u0 === 'number' && typeof rawRect.v0 === 'number'
+        && typeof rawRect.u1 === 'number' && typeof rawRect.v1 === 'number'
+        ? { u0: rawRect.u0, v0: rawRect.v0, u1: rawRect.u1, v1: rawRect.v1 }
+        : null;
       const focus: LiveTabEditableFocus = {
         editable: Boolean(f.editable),
         inputType: typeof f.inputType === 'string' ? f.inputType : 'text',
@@ -201,8 +221,33 @@ export function createLiveTabBridge(): LiveTabBridge {
         enterKeyHint: typeof f.enterKeyHint === 'string' ? f.enterKeyHint : '',
         multiline: Boolean(f.multiline),
         seq: typeof f.seq === 'number' ? f.seq : 0,
+        rect,
       };
       for (const fn of focusListeners) fn(focus);
+      return;
+    }
+
+    if (data.type === 'editable-rects' && Array.isArray(data.rects)) {
+      const rects: LiveTabEditableRect[] = [];
+      for (const item of data.rects) {
+        if (!item || typeof item !== 'object') continue;
+        const r = item as Record<string, unknown>;
+        if (
+          typeof r.u0 !== 'number' || typeof r.v0 !== 'number'
+          || typeof r.u1 !== 'number' || typeof r.v1 !== 'number'
+        ) continue;
+        rects.push({
+          u0: r.u0,
+          v0: r.v0,
+          u1: r.u1,
+          v1: r.v1,
+          inputType: typeof r.inputType === 'string' ? r.inputType : 'text',
+          inputMode: typeof r.inputMode === 'string' ? r.inputMode : '',
+          enterKeyHint: typeof r.enterKeyHint === 'string' ? r.enterKeyHint : '',
+          multiline: Boolean(r.multiline),
+        });
+      }
+      for (const fn of editableRectsListeners) fn(rects);
       return;
     }
 
@@ -249,6 +294,10 @@ export function createLiveTabBridge(): LiveTabBridge {
     onInputFocus(listener) {
       focusListeners.add(listener);
       return () => { focusListeners.delete(listener); };
+    },
+    onEditableRects(listener) {
+      editableRectsListeners.add(listener);
+      return () => { editableRectsListeners.delete(listener); };
     },
     ping() {
       post({ type: 'ping' });
@@ -319,6 +368,7 @@ export function createLiveTabBridge(): LiveTabBridge {
       pendingCaptureRequests.clear();
       listeners.clear();
       focusListeners.clear();
+      editableRectsListeners.clear();
     },
   };
 }

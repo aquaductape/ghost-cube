@@ -276,6 +276,9 @@
             ...(forceResync ? { forceResync: true } : {}),
           });
         },
+        onDataChannelOpen: () => {
+          post({ type: 'cast-dc-open' });
+        },
         onStatusChange: (st) => {
           if (seq !== castSessionSeq || (hostRef && castHost !== hostRef)) return;
           post({
@@ -340,6 +343,10 @@
     } else if (msg.type === 'cast-input-focus') {
       if (msg.focus && typeof msg.focus === 'object' && castHost) {
         castHost.sendInputFocus(msg.focus);
+      }
+    } else if (msg.type === 'cast-editable-rects') {
+      if (Array.isArray(msg.rects) && castHost) {
+        castHost.sendEditableRects(msg.rects);
       }
     } else if (msg.type === 'cast-stop') {
       stopCast(true);

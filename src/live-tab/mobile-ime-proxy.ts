@@ -12,8 +12,8 @@ const PROXY_STYLE = [
   'position:fixed',
   'top:0',
   'left:0',
-  'width:1px',
-  'height:1px',
+  'width:2px',
+  'height:2px',
   'padding:0',
   'margin:0',
   'border:0',
@@ -27,14 +27,14 @@ const PROXY_STYLE = [
   'pointer-events:none',
   'resize:none',
   'overflow:hidden',
-  'z-index:-1',
+  'z-index:0',
 ].join(';');
 
 const VALID_INPUT_MODES = new Set(['none', 'text', 'decimal', 'numeric', 'tel', 'search', 'email', 'url']);
 const VALID_ENTER_HINTS = new Set(['enter', 'done', 'go', 'next', 'previous', 'search', 'send']);
 
 export interface MobileImeProxy {
-  open(focus: RemoteEditableFocus): void;
+  open(focus: RemoteEditableFocus, opts?: { fromGesture?: boolean }): void;
   close(options?: { blurRemote?: boolean }): void;
   isOpen(): boolean;
   dispose(): void;
@@ -289,11 +289,16 @@ export function createMobileImeProxy(options: {
     if (el instanceof HTMLInputElement) {
       // Avoid `type="email"` and `type="number"` because the HTML spec disallows `setSelectionRange` on them;
       // use `type="text"` + `inputMode` to get the exact mobile keypad while keeping sentinel selection intact.
-      if (rawType === 'password') el.type = 'password';
-      else if (rawType === 'search') el.type = 'search';
-      else if (rawType === 'tel') el.type = 'tel';
-      else if (rawType === 'url') el.type = 'url';
-      else el.type = 'text';
+      const nextType = rawType === 'password'
+        ? 'password'
+        : rawType === 'search'
+          ? 'search'
+          : rawType === 'tel'
+            ? 'tel'
+            : rawType === 'url'
+              ? 'url'
+              : 'text';
+      if (el.type !== nextType) el.type = nextType;
     }
 
     let mode = VALID_INPUT_MODES.has(rawMode) ? rawMode : '';
@@ -334,12 +339,22 @@ export function createMobileImeProxy(options: {
   window.visualViewport?.addEventListener('resize', onViewportResize);
   window.addEventListener('resize', onViewportResize);
 
-  const open = (focus: RemoteEditableFocus): void => {
+  const open = (focus: RemoteEditableFocus, opts?: { fromGesture?: boolean }): void => {
     if (disposed || !focus.editable) return;
     const { input, textarea } = ensureElements();
     const target = focus.multiline ? textarea : input;
     const other = focus.multiline ? input : textarea;
     const wasAlreadyOpen = openState;
+    const fromGesture = Boolean(opts?.fromGesture);
+
+    // If the proxy is already open & focused on this exact element (e.g. an async
+    // desktop input-focus confirmation arriving right after a synchronous touchend
+    // focus on iOS Safari), never blur/refocus — doing so asynchronously dismisses
+    // the iOS keyboard.
+    if (wasAlreadyOpen && activeEl === target && document.activeElement === target && !fromGesture) {
+      currentFocus = focus;
+      return;
+    }
 
     currentFocus = focus;
     applyInputHints(target, focus);
@@ -350,7 +365,7 @@ export function createMobileImeProxy(options: {
     try {
       if (document.activeElement === other) {
         other.blur();
-      } else if (document.activeElement === target) {
+      } else if (document.activeElement === target && !fromGesture) {
         // Re-focusing an already-focused element nudges Android Chrome to re-show the soft keyboard
         // if the user previously hid it without triggering a DOM blur.
         target.blur();
@@ -376,6 +391,9 @@ export function createMobileImeProxy(options: {
       target.focus({ preventScroll: true });
       target.setSelectionRange(1, 1);
     } catch { /* ignore */ }
+    if (window.scrollY !== 0) {
+      try { window.scrollTo(0, 0); } catch { /* ignore */ }
+    }
     try {
       const vk = (navigator as Navigator & { virtualKeyboard?: { show?: () => void } }).virtualKeyboard;
       vk?.show?.();
