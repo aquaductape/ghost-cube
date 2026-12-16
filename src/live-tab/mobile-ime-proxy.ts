@@ -5,6 +5,7 @@
 // hide the bottom navigation bar until the keyboard is dismissed.
 
 import type { RemoteBrowserInputEvent, RemoteEditableFocus } from './remote-browser-client';
+import { debugIosKb } from '../dev/ios-kb-debug';
 
 const SENTINEL = '\u200B';
 
@@ -235,6 +236,15 @@ export function createMobileImeProxy(options: {
     });
 
     el.addEventListener('blur', () => {
+      if (import.meta.env.DEV) {
+        debugIosKb('ime.blur', {
+          id: el.id,
+          guard: internalBlurGuard,
+          openState,
+          elapsedMs: Math.round(performance.now() - openedAt),
+          activeAfter: document.activeElement?.id || document.activeElement?.tagName || 'none',
+        });
+      }
       if (internalBlurGuard) return;
       if (openState && activeEl === el) {
         close({ blurRemote: false });
@@ -326,6 +336,15 @@ export function createMobileImeProxy(options: {
     const vv = window.visualViewport;
     const curH = vv ? Math.min(window.innerHeight, vv.height) : window.innerHeight;
     const delta = baseViewportHeight - curH;
+    if (import.meta.env.DEV) {
+      debugIosKb('ime.vv', {
+        innerH: window.innerHeight,
+        vvH: vv ? Math.round(vv.height) : null,
+        baseH: Math.round(baseViewportHeight),
+        delta: Math.round(delta),
+        shrunk: keyboardSeenShrunk,
+      });
+    }
     if (delta >= 120) {
       keyboardSeenShrunk = true;
       return;
@@ -352,9 +371,16 @@ export function createMobileImeProxy(options: {
     // focus on iOS Safari), never blur/refocus — doing so asynchronously dismisses
     // the iOS keyboard.
     if (wasAlreadyOpen && activeEl === target && document.activeElement === target && !fromGesture) {
+      if (import.meta.env.DEV) {
+        debugIosKb('ime.open-skip-already-focused', { id: target.id, focus });
+      }
       currentFocus = focus;
       return;
     }
+
+    const activeBefore = import.meta.env.DEV
+      ? (document.activeElement?.id || document.activeElement?.tagName || 'none')
+      : '';
 
     currentFocus = focus;
     applyInputHints(target, focus);
@@ -398,6 +424,19 @@ export function createMobileImeProxy(options: {
       const vk = (navigator as Navigator & { virtualKeyboard?: { show?: () => void } }).virtualKeyboard;
       vk?.show?.();
     } catch { /* ignore */ }
+    if (import.meta.env.DEV) {
+      debugIosKb('ime.open', {
+        fromGesture,
+        wasAlreadyOpen,
+        targetId: target.id,
+        type: target instanceof HTMLInputElement ? target.type : 'textarea',
+        inputMode: target.inputMode,
+        activeBefore,
+        activeAfter: document.activeElement?.id || document.activeElement?.tagName || 'none',
+        innerH: window.innerHeight,
+        vvH: window.visualViewport ? Math.round(window.visualViewport.height) : null,
+      });
+    }
   };
 
   const close = (opts?: { blurRemote?: boolean }): void => {

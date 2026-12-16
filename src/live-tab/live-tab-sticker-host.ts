@@ -30,6 +30,7 @@ import {
 } from './remote-browser-client';
 import type { RemoteBrowserBackend, RemoteBrowserInputEvent, RemoteBrowserSession } from './remote-browser-client';
 import { createMobileImeProxy } from './mobile-ime-proxy';
+import { debugIosKb } from '../dev/ios-kb-debug';
 
 function isAppleTouchDevice(): boolean {
   if (typeof navigator === 'undefined') return false;
@@ -386,7 +387,7 @@ export function attachLiveTabStickerHost(
 
   const findCachedEditableAt = (u: number, v: number): LiveTabEditableFocus | null => {
     if (cachedEditableRects.length === 0) return null;
-    const pad = 0.018;
+    const pad = 0.008;
     let best: LiveTabEditableRect | null = null;
     let bestDist = Infinity;
     for (const r of cachedEditableRects) {
@@ -1752,6 +1753,17 @@ export function attachLiveTabStickerHost(
           remoteSquareSize = meta.squareSize;
           castCanInput = meta.canInput;
           castCanSquare = meta.canSquare;
+          if (import.meta.env.DEV) {
+            debugIosKb('cast.meta', {
+              meta,
+              isApple: isAppleTouchDevice(),
+              isMobileKb: isMobileKeyboardContext(),
+              mode: getStickerInteractMode(),
+              ua: navigator.userAgent,
+              platform: navigator.platform,
+              mtp: navigator.maxTouchPoints,
+            });
+          }
           notifyStatus();
           if (meta.squareViewport && meta.canSquare) {
             scheduleCastSquareAspectCheck(550);
@@ -1759,6 +1771,14 @@ export function attachLiveTabStickerHost(
         },
         onInputFocus: (focus) => {
           if (seq !== startSeq || disposed || (recvRef && castReceiver !== recvRef)) return;
+          if (import.meta.env.DEV) {
+            debugIosKb('cast.input-focus', {
+              focus,
+              imeOpen: mobileImeProxy.isOpen(),
+              state,
+              mode: getStickerInteractMode(),
+            });
+          }
           mergeEditableFocusRect(focus);
           if (focus.editable && state === 'live' && getStickerInteractMode() !== 'cube' && isMobileKeyboardContext()) {
             mobileImeProxy.open(focus);
@@ -1769,6 +1789,12 @@ export function attachLiveTabStickerHost(
         onEditableRects: (rects) => {
           if (seq !== startSeq || disposed || (recvRef && castReceiver !== recvRef)) return;
           cachedEditableRects = [...rects];
+          if (import.meta.env.DEV) {
+            debugIosKb('cast.editable-rects', {
+              count: rects.length,
+              rects: rects.slice(0, 8),
+            });
+          }
         },
         onStateChange: (nextState, errMsg, errDetails) => {
           if (seq !== startSeq || disposed || (recvRef && castReceiver !== recvRef)) return;
@@ -2391,6 +2417,18 @@ export function attachLiveTabStickerHost(
     if (!mapped) return;
 
     const hitEditable = transport === 'cast' ? findCachedEditableAt(mapped.u, mapped.v) : null;
+    if (import.meta.env.DEV) {
+      debugIosKb('touch.start', {
+        u: Math.round(mapped.u * 1000) / 1000,
+        v: Math.round(mapped.v * 1000) / 1000,
+        transport,
+        mode,
+        cachedCount: cachedEditableRects.length,
+        hitEditable: Boolean(hitEditable),
+        isApple: isAppleTouchDevice(),
+        willPreventStart: mode === 'sticker' && !(hitEditable && isAppleTouchDevice()),
+      });
+    }
     if (mode === 'sticker') {
       // On iOS Safari, calling preventDefault() on touchstart/touchend over an editable hit
       // severs the trusted user gesture needed for synchronous input.focus() to open the
@@ -2501,6 +2539,19 @@ export function attachLiveTabStickerHost(
       }
       event.stopImmediatePropagation();
     }
+    if (import.meta.env.DEV) {
+      debugIosKb('touch.end', {
+        u: Math.round(g.startU * 1000) / 1000,
+        v: Math.round(g.startV * 1000) / 1000,
+        scrolled: g.scrolled,
+        isTap,
+        syncEditable: Boolean(syncEditable),
+        willPreventEnd: mode === 'sticker' && !(syncEditable && isAppleTouchDevice()),
+        activeAfter: document.activeElement?.id || document.activeElement?.tagName || 'none',
+        vvH: window.visualViewport ? Math.round(window.visualViewport.height) : null,
+        innerH: window.innerHeight,
+      });
+    }
     if (isTap) {
       const now = performance.now();
       lastTouchTapAt = now;
@@ -2558,6 +2609,39 @@ export function attachLiveTabStickerHost(
         syncFocusState();
         return;
       }
+    }
+  };
+
+  const onWindowMouseDown = (event: MouseEvent): void => {
+    const targetEl = event.target instanceof Element ? event.target : null;
+    if (isUiTarget(targetEl)) return;
+    // Prevent iOS Safari's synthetic mousedown (~45-170ms after touchend when preventDefault
+    // was skipped to keep the trusted gesture) from blurring our active mobile IME proxy.
+    if (mobileImeProxy.isOpen() || performance.now() - lastTouchTapAt < 650) {
+      if (import.meta.env.DEV) {
+        debugIosKb('mouse.down-prevented', {
+          imeOpen: mobileImeProxy.isOpen(),
+          dtMs: Math.round(performance.now() - lastTouchTapAt),
+          target: targetEl?.tagName || 'none',
+        });
+      }
+      event.preventDefault();
+    }
+  };
+
+  const onWindowClick = (event: MouseEvent): void => {
+    const targetEl = event.target instanceof Element ? event.target : null;
+    if (isUiTarget(targetEl)) return;
+    if (mobileImeProxy.isOpen() || performance.now() - lastTouchTapAt < 650) {
+      if (import.meta.env.DEV) {
+        debugIosKb('mouse.click', {
+          imeOpen: mobileImeProxy.isOpen(),
+          dtMs: Math.round(performance.now() - lastTouchTapAt),
+          target: targetEl?.tagName || 'none',
+          active: document.activeElement?.id || document.activeElement?.tagName || 'none',
+        });
+      }
+      event.preventDefault();
     }
   };
 
@@ -2933,6 +3017,8 @@ export function attachLiveTabStickerHost(
   window.addEventListener('touchmove', onWindowTouchMove, { capture: true, passive: false });
   window.addEventListener('touchend', onWindowTouchEnd, { capture: true, passive: false });
   window.addEventListener('touchcancel', onWindowTouchCancel, { capture: true, passive: false });
+  window.addEventListener('mousedown', onWindowMouseDown, { capture: true });
+  window.addEventListener('click', onWindowClick, { capture: true });
   window.addEventListener('pointerdown', onWindowPointerDown, { capture: true });
   window.addEventListener('pointermove', onWindowPointerMove, { capture: true });
   window.addEventListener('pointerup', onWindowPointerUp, { capture: true });
@@ -3087,6 +3173,8 @@ export function attachLiveTabStickerHost(
       window.removeEventListener('touchmove', onWindowTouchMove, { capture: true });
       window.removeEventListener('touchend', onWindowTouchEnd, { capture: true });
       window.removeEventListener('touchcancel', onWindowTouchCancel, { capture: true });
+      window.removeEventListener('mousedown', onWindowMouseDown, { capture: true });
+      window.removeEventListener('click', onWindowClick, { capture: true });
       window.removeEventListener('pointerdown', onWindowPointerDown, { capture: true });
       window.removeEventListener('pointermove', onWindowPointerMove, { capture: true });
       window.removeEventListener('pointerup', onWindowPointerUp, { capture: true });
