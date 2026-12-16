@@ -1,6 +1,8 @@
 (() => {
-  const GH_URL = 'https://aquaductape.github.io/ghost-cube/';
+  const LIVE_URL = 'https://aquaductape.github.io/ghost-cube/';
   const LOCAL_URL = 'http://localhost:5173/';
+  const DEFAULT_LAN_URL = 'http://192.168.1.195:5173/';
+  let lanUrl = DEFAULT_LAN_URL;
 
   const port = chrome.runtime.connect({ name: 'ghost-cube-popup' });
   port.onDisconnect.addListener(() => {
@@ -19,8 +21,8 @@
   const castSquareBtn = document.getElementById('cast-square-btn');
   const castCopyBtn = document.getElementById('cast-copy-btn');
   const castStopBtn = document.getElementById('cast-stop-btn');
-  const presetGhBtn = document.getElementById('preset-gh');
-  const presetLocalBtn = document.getElementById('preset-local');
+  const presetSelect = document.getElementById('cast-app-preset');
+  const presetLanOpt = document.getElementById('preset-lan-opt');
   const appUrlInput = document.getElementById('cast-app-url');
 
   const castErrDetails = document.getElementById('cast-err-details');
@@ -51,7 +53,7 @@
   let activeTab = null;
   let lastState = null;
   let lastQrUrl = '';
-  let currentAppUrl = GH_URL;
+  let currentAppUrl = LIVE_URL;
   let copyTimer = null;
   let castErrCopyTimer = null;
   let bridgeErrCopyTimer = null;
@@ -68,16 +70,45 @@
     }
   }
 
-  function syncPresetButtons() {
+  function syncPresetSelect() {
     const norm = normalizeAppUrl(currentAppUrl) || currentAppUrl;
-    presetGhBtn.classList.toggle('active', norm === GH_URL);
-    presetLocalBtn.classList.toggle('active', norm === LOCAL_URL);
+    if (norm === LIVE_URL) {
+      presetSelect.value = 'live';
+    } else if (norm === LOCAL_URL) {
+      presetSelect.value = 'local';
+    } else if (norm === lanUrl) {
+      presetSelect.value = 'lan';
+    } else {
+      presetSelect.value = 'custom';
+    }
   }
+
+  // Refresh LAN preset host dynamically if a local Vite dev server is running.
+  (() => {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 400) : 0;
+    fetch('http://localhost:5173/__cast-signal/status', {
+      cache: 'no-store',
+      ...(controller ? { signal: controller.signal } : {}),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data && typeof data.lanIp === 'string' && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(data.lanIp)) {
+          lanUrl = `http://${data.lanIp}:5173/`;
+          if (presetLanOpt) presetLanOpt.textContent = `LAN (${data.lanIp}:5173)`;
+          syncPresetSelect();
+        }
+      })
+      .catch(() => { /* fallback to DEFAULT_LAN_URL */ })
+      .finally(() => {
+        if (timer) clearTimeout(timer);
+      });
+  })();
 
   function activeShareUrl() {
     const cast = lastState?.cast;
     if (!cast || !cast.active || !cast.creds) return null;
-    const base = normalizeAppUrl(currentAppUrl) || cast.appUrl || GH_URL;
+    const base = normalizeAppUrl(currentAppUrl) || cast.appUrl || LIVE_URL;
     return globalThis.GhostCast.buildCastUrl(base, cast.creds);
   }
 
@@ -148,12 +179,12 @@
   function render(state) {
     if (!state) return;
     lastState = state;
-    const cast = state.cast || { active: false, state: 'idle', appUrl: GH_URL, relays: 0, error: null, errorDetails: null };
+    const cast = state.cast || { active: false, state: 'idle', appUrl: LIVE_URL, relays: 0, error: null, errorDetails: null };
 
     if (cast.appUrl && document.activeElement !== appUrlInput) {
       currentAppUrl = cast.appUrl;
       appUrlInput.value = cast.appUrl;
-      syncPresetButtons();
+      syncPresetSelect();
     }
 
     const streaming = Boolean(state.streamingActive);
@@ -238,7 +269,7 @@
     if (!norm) return;
     currentAppUrl = norm;
     appUrlInput.value = norm;
-    syncPresetButtons();
+    syncPresetSelect();
     renderQrIfNeeded();
     port.postMessage({ type: 'cast-set-app-url', appUrl: norm });
   }
@@ -246,7 +277,7 @@
   function startCastForTab(tabId) {
     if (typeof tabId !== 'number') return;
     setLocalCastError(null);
-    const appUrl = normalizeAppUrl(appUrlInput.value) || currentAppUrl || GH_URL;
+    const appUrl = normalizeAppUrl(appUrlInput.value) || currentAppUrl || LIVE_URL;
     // Do NOT mint tabCapture streamId prematurely here — background.js mints a fresh
     // single-use streamId right when the phone scans the QR code and requests the stream,
     // so the ID never expires while scanning and the popup never closes early.
@@ -257,8 +288,16 @@
     });
   }
 
-  presetGhBtn.addEventListener('click', () => applyAppUrl(GH_URL));
-  presetLocalBtn.addEventListener('click', () => applyAppUrl(LOCAL_URL));
+  presetSelect.addEventListener('change', () => {
+    const val = presetSelect.value;
+    if (val === 'live') applyAppUrl(LIVE_URL);
+    else if (val === 'local') applyAppUrl(LOCAL_URL);
+    else if (val === 'lan') applyAppUrl(lanUrl);
+    else if (val === 'custom') {
+      appUrlInput.focus();
+      appUrlInput.select();
+    }
+  });
   appUrlInput.addEventListener('change', () => applyAppUrl(appUrlInput.value));
   appUrlInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') applyAppUrl(appUrlInput.value);

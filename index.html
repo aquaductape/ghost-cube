@@ -8,6 +8,18 @@
   <title>Ghost Cube</title>
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
   <script>
+    // Prevent iOS Safari from auto-zooming when focusing compact (<16px) UI inputs
+    // without changing input styles. iOS Safari still permits manual pinch-zoom with
+    // maximum-scale=1, and scoping to Apple touch devices leaves Android/desktop untouched.
+    if (/iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) {
+      const vp = document.querySelector('meta[name="viewport"]');
+      if (vp) {
+        const content = vp.getAttribute('content') || '';
+        if (!/\bmaximum-scale\s*=/.test(content)) {
+          vp.setAttribute('content', content ? `${content}, maximum-scale=1` : 'width=device-width, initial-scale=1, maximum-scale=1');
+        }
+      }
+    }
     // Apply a remembered light or dark choice before the page first paints.
     try {
       const scheme = localStorage.getItem('ghost-cube-scheme');

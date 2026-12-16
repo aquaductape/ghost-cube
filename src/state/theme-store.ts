@@ -964,16 +964,17 @@ export function createThemeStore(engine: GhostEngine, say: (text: string) => voi
     const tryJoinCastFromHash = (): void => {
       const cast = parseCastUrlHash(location.hash);
       if (!cast) return;
+      if (engine.story.playing) engine.story.stop();
       try {
         history.replaceState(null, '', stripCastHashFromUrl(location.href));
       } catch { /* ignore history restrictions */ }
-      say('Connecting to desktop cast…');
+      say('Connecting to live cast…');
       void engine.liveTabHost.joinCast(cast.roomId, cast.key).then((ok) => {
         if (ok) {
-          say('Connected to desktop cast.');
+          say('Connected to live cast.');
         } else {
           const st = engine.liveTabHost.getStatus();
-          say(st.error || 'Could not connect to desktop cast.');
+          say(st.error || 'Could not connect to live cast.');
           openSurfaceMenu('stickers');
         }
       });

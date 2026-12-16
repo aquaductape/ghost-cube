@@ -1,3 +1,7 @@
 import type { Plugin } from 'vite';
 
-export function remoteBrowserVitePlugin(): Plugin;
+export interface RemoteBrowserVitePluginOptions {
+  readonly enableRemoteBrowser?: boolean;
+}
+
+export function remoteBrowserVitePlugin(options?: RemoteBrowserVitePluginOptions): Plugin;

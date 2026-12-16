@@ -922,9 +922,12 @@ const CAST_SIGNAL_STATUS_PATH = '/__cast-signal/status';
  * and a lightweight local dev/LAN WebRTC cast signaling room relay (`/__cast-signal`)
  * to an existing HTTP server (e.g. Vite's dev server) without interfering with HMR.
  */
-export function attachRemoteBrowserToServer(httpServer, { mountMiddleware } = {}) {
-  const sharedBrowser = new SharedHeadlessBrowser();
-  const wss = new WebSocketServer({ noServer: true });
+export function attachRemoteBrowserToServer(
+  httpServer,
+  { mountMiddleware, enableRemoteBrowser = true } = {},
+) {
+  const sharedBrowser = enableRemoteBrowser ? new SharedHeadlessBrowser() : null;
+  const wss = enableRemoteBrowser ? new WebSocketServer({ noServer: true }) : null;
   const castWss = new WebSocketServer({ noServer: true });
   /** @type {Map<string, { clients: Set<WebSocket>, recent: string[], timer: any }>} */
   const castRooms = new Map();
@@ -984,7 +987,7 @@ export function attachRemoteBrowserToServer(httpServer, { mountMiddleware } = {}
   if (typeof mountMiddleware === 'function') {
     mountMiddleware((req, res, next) => {
       const path = (req.url || '').split('?')[0];
-      if (path === REMOTE_STATUS_PATH) {
+      if (enableRemoteBrowser && path === REMOTE_STATUS_PATH) {
         res.statusCode = 200;
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
         res.setHeader('Cache-Control', 'no-store');
@@ -1007,7 +1010,7 @@ export function attachRemoteBrowserToServer(httpServer, { mountMiddleware } = {}
   const onUpgrade = (req, socket, head) => {
     const rawUrl = req.url || '';
     const path = rawUrl.split('?')[0];
-    if (path === REMOTE_WS_PATH) {
+    if (enableRemoteBrowser && wss && sharedBrowser && path === REMOTE_WS_PATH) {
       wss.handleUpgrade(req, socket, head, (ws) => {
         handleClientSocket(ws, sharedBrowser);
       });
@@ -1029,8 +1032,10 @@ export function attachRemoteBrowserToServer(httpServer, { mountMiddleware } = {}
 
   const dispose = () => {
     httpServer.off('upgrade', onUpgrade);
-    for (const client of wss.clients) {
-      try { client.close(); } catch { /* ignore */ }
+    if (wss) {
+      for (const client of wss.clients) {
+        try { client.close(); } catch { /* ignore */ }
+      }
     }
     for (const client of castWss.clients) {
       try { client.close(); } catch { /* ignore */ }
@@ -1039,23 +1044,26 @@ export function attachRemoteBrowserToServer(httpServer, { mountMiddleware } = {}
       if (entry.timer) clearTimeout(entry.timer);
     }
     castRooms.clear();
-    try { wss.close(); } catch { /* ignore */ }
+    if (wss) {
+      try { wss.close(); } catch { /* ignore */ }
+    }
     try { castWss.close(); } catch { /* ignore */ }
-    sharedBrowser.shutdown();
+    if (sharedBrowser) sharedBrowser.shutdown();
   };
 
   httpServer.once('close', dispose);
   return { dispose, sharedBrowser };
 }
 
-/** Vite dev-server plugin exposing `/__remote-browser` on the same port (works over LAN/Tailscale). */
-export function remoteBrowserVitePlugin() {
+/** Vite dev-server plugin exposing `/__cast-signal` (and opt-in `/__remote-browser`) on the same port. */
+export function remoteBrowserVitePlugin({ enableRemoteBrowser = true } = {}) {
   return {
     name: 'ghost-cube-remote-browser',
     configureServer(server) {
       if (!server.httpServer) return;
       attachRemoteBrowserToServer(server.httpServer, {
         mountMiddleware: (fn) => server.middlewares.use(fn),
+        enableRemoteBrowser,
       });
     },
   };

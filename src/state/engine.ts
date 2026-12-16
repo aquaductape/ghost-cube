@@ -7,13 +7,24 @@ import { loadConsoleBundle, watchDevToolsOpen, welcome } from '../console/consol
 import type { ColorCommand, ColorConsoleApi } from '../console/color-console';
 import { ORBIT_MODES, PICK_MODES, attachControls } from '../controls';
 import type { ControlSettings, OrbitMode, PickMode } from '../controls';
-import { GhostCube, parseCubeSize } from '../cube';
+import {
+  GhostCube,
+  RESET_FLOOR_RATIO_MAX,
+  RESET_FLOOR_RATIO_MIN,
+  RESET_RAMP_MAX,
+  RESET_RAMP_MIN,
+  RESET_STEADY_MAX,
+  RESET_STEADY_MIN,
+  TURN_SPEED_MAX,
+  TURN_SPEED_MIN,
+  parseCubeSize,
+} from '../cube';
 import type { CubeSize } from '../cube';
 import { createLazyHtmlInCanvas, isHtmlInCanvasSupported } from '../textures/html-in-canvas-loader';
 import type { HtmlInCanvasController, HtmlInCanvasMode, HtmlInCanvasStatus } from '../textures/html-in-canvas-loader';
 import { createLazyShaderStickerHost } from '../textures/shader-sticker-loader';
 import type { ShaderStickerHost } from '../textures/shader-sticker-loader';
-import { createLazyLiveTabStickerHost } from '../live-tab/live-tab-loader';
+import { createLazyLiveTabStickerHost, parseCastUrlHash } from '../live-tab/live-tab-loader';
 import type { LiveTabStickerHost } from '../live-tab/live-tab-loader';
 import type { StickerCubeBridge } from '../textures/sticker-cube-api';
 import { Story } from '../sequences/story';
@@ -80,7 +91,8 @@ export function getOrCreateEngine(): GhostEngine {
   const svg = requireEl<SVGSVGElement>('#cube');
   const sharedSize = requestedUrlSize();
   const sharedCustomSize = sharedSize !== null && sharedSize !== '3x3';
-  const cube = new GhostCube(svg, sharedCustomSize ? { opening: false } : undefined);
+  const hasCastHash = parseCastUrlHash(location.hash) !== null;
+  const cube = new GhostCube(svg, (sharedCustomSize || hasCastHash) ? { opening: false } : undefined);
   let cubeBridge: StickerCubeBridge | null = null;
   let cubeBridgePromise: Promise<StickerCubeBridge> | null = null;
   const loadCubeBridge = (): Promise<StickerCubeBridge> => {
@@ -187,6 +199,24 @@ export function getOrCreateEngine(): GhostEngine {
       if (savedOrbit && savedOrbit in ORBIT_MODES) initialControls.orbitMode = savedOrbit as OrbitMode;
       const savedPick = localStorage.getItem('ghost-cube-dev-pick');
       if (savedPick && savedPick in PICK_MODES) initialControls.pickMode = savedPick as PickMode;
+      const readDevNum = (key: string, min: number, max: number, step: number): number | null => {
+        const raw = localStorage.getItem(key);
+        if (raw === null || raw === '') return null;
+        const n = Number(raw);
+        if (!Number.isFinite(n)) return null;
+        const clamped = Math.min(max, Math.max(min, n));
+        return Math.round(clamped / step) * step;
+      };
+      const savedShuffleSpeed = readDevNum('ghost-cube-dev-shuffle-speed', TURN_SPEED_MIN, TURN_SPEED_MAX, 1);
+      if (savedShuffleSpeed !== null) cube.shuffleSpeed = savedShuffleSpeed;
+      const savedResetSpeed = readDevNum('ghost-cube-dev-reset-start-speed', TURN_SPEED_MIN, TURN_SPEED_MAX, 1);
+      if (savedResetSpeed !== null) cube.resetStartSpeed = savedResetSpeed;
+      const savedResetSteady = readDevNum('ghost-cube-dev-reset-steady', RESET_STEADY_MIN, RESET_STEADY_MAX, 1);
+      if (savedResetSteady !== null) cube.resetSteady = savedResetSteady;
+      const savedResetRamp = readDevNum('ghost-cube-dev-reset-ramp', RESET_RAMP_MIN, RESET_RAMP_MAX, 0.01);
+      if (savedResetRamp !== null) cube.resetRamp = Math.round(savedResetRamp * 100) / 100;
+      const savedResetFloor = readDevNum('ghost-cube-dev-reset-floor', RESET_FLOOR_RATIO_MIN, RESET_FLOOR_RATIO_MAX, 0.01);
+      if (savedResetFloor !== null) cube.resetFloorRatio = Math.round(savedResetFloor * 100) / 100;
     } catch { /* storage unavailable */ }
   }
   const input = attachControls(cube, svg, initialControls);

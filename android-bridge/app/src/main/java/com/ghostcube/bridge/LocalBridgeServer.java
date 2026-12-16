@@ -38,12 +38,26 @@ public final class LocalBridgeServer {
     private static final String WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     private static final String REMOTE_WS_PATH = "/__remote-browser";
     private static final String REMOTE_STATUS_PATH = "/__remote-browser/status";
+    private static final String CAST_HOST_HTML_PATH = "/__cast-host";
+    private static final String CAST_HOST_BUNDLE_PATH = "/__cast-host/cast-bundle.js";
+    private static final String CAST_STATUS_PATH = "/__remote-browser/cast/status";
+    private static final String CAST_START_PATH = "/__remote-browser/cast/start";
+    private static final String CAST_STOP_PATH = "/__remote-browser/cast/stop";
+    private static final String CAST_MANUAL_OFFER_PATH = "/__remote-browser/cast/manual-offer";
+    private static final String CAST_MANUAL_ANSWER_PATH = "/__remote-browser/cast/manual-answer";
     private static final int MAX_WS_PAYLOAD_BYTES = 1024 * 1024;
+    private static final int MAX_HTTP_BODY_BYTES = 128 * 1024;
 
     public interface SessionDelegate {
         String getTransportId();
         JSONObject buildStatePayload(boolean streaming, String error);
         byte[] getLastEncodedFrame();
+        byte[] loadAssetBytes(String assetPath);
+        JSONObject getCastStatusJson();
+        JSONObject startCastFromHttp(String appUrl);
+        void stopCastFromHttp();
+        String createCastManualOfferFromHttp(String appUrl);
+        boolean acceptCastManualAnswerFromHttp(String answerCode);
         void onClientStart(WsClient client, JSONObject msg);
         void onClientNavigate(WsClient client, JSONObject msg);
         void onClientSetViewport(WsClient client, JSONObject msg);
@@ -239,6 +253,65 @@ public final class LocalBridgeServer {
                 return;
             }
 
+            if ("GET".equals(method) && CAST_HOST_HTML_PATH.equals(path)) {
+                byte[] html = delegate.loadAssetBytes("cast-host.html");
+                if (html != null) {
+                    writeHttpResponse(out, 200, "OK", "text/html; charset=utf-8", html);
+                    return;
+                }
+            }
+
+            if ("GET".equals(method) && CAST_HOST_BUNDLE_PATH.equals(path)) {
+                byte[] js = delegate.loadAssetBytes("cast-bundle.js");
+                if (js != null) {
+                    writeHttpResponse(out, 200, "OK", "application/javascript; charset=utf-8", js);
+                    return;
+                }
+            }
+
+            if ("GET".equals(method) && CAST_STATUS_PATH.equals(path)) {
+                JSONObject castSt = delegate.getCastStatusJson();
+                byte[] body = (castSt != null ? castSt.toString() : "{\"state\":\"idle\"}").getBytes(StandardCharsets.UTF_8);
+                writeHttpResponse(out, 200, "OK", "application/json; charset=utf-8", body);
+                return;
+            }
+
+            if ("POST".equals(method) && CAST_START_PATH.equals(path)) {
+                JSONObject reqBody = readJsonBody(in, headers);
+                String appUrl = reqBody != null ? reqBody.optString("appUrl", null) : null;
+                JSONObject castSt = delegate.startCastFromHttp(appUrl);
+                byte[] body = (castSt != null ? castSt.toString() : "{\"state\":\"idle\"}").getBytes(StandardCharsets.UTF_8);
+                writeHttpResponse(out, 200, "OK", "application/json; charset=utf-8", body);
+                return;
+            }
+
+            if ("POST".equals(method) && CAST_STOP_PATH.equals(path)) {
+                readJsonBody(in, headers);
+                delegate.stopCastFromHttp();
+                writeHttpResponse(out, 200, "OK", "application/json; charset=utf-8", "{\"ok\":true}".getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+
+            if ("POST".equals(method) && CAST_MANUAL_OFFER_PATH.equals(path)) {
+                JSONObject reqBody = readJsonBody(in, headers);
+                String appUrl = reqBody != null ? reqBody.optString("appUrl", null) : null;
+                String offer = delegate.createCastManualOfferFromHttp(appUrl);
+                JSONObject resp = new JSONObject();
+                resp.put("offer", offer != null ? offer : "");
+                writeHttpResponse(out, 200, "OK", "application/json; charset=utf-8", resp.toString().getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+
+            if ("POST".equals(method) && CAST_MANUAL_ANSWER_PATH.equals(path)) {
+                JSONObject reqBody = readJsonBody(in, headers);
+                String answer = reqBody != null ? reqBody.optString("answer", "") : "";
+                boolean ok = delegate.acceptCastManualAnswerFromHttp(answer);
+                JSONObject resp = new JSONObject();
+                resp.put("ok", ok);
+                writeHttpResponse(out, 200, "OK", "application/json; charset=utf-8", resp.toString().getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+
             writeHttpResponse(out, 404, "Not Found", "text/plain; charset=utf-8", "Not found".getBytes(StandardCharsets.UTF_8));
         } catch (Throwable t) {
             if (running.get()) {
@@ -260,6 +333,7 @@ public final class LocalBridgeServer {
             caps.put("textInput", true);
             caps.put("squareViewport", true);
             caps.put("signinView", true);
+            caps.put("castHost", true);
 
             JSONArray transports = new JSONArray();
             transports.put(delegate.getTransportId());
@@ -284,7 +358,7 @@ public final class LocalBridgeServer {
                 : "Content-Type";
         String resp = "HTTP/1.1 204 No Content\r\n"
                 + "Access-Control-Allow-Origin: *\r\n"
-                + "Access-Control-Allow-Methods: GET, OPTIONS\r\n"
+                + "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
                 + "Access-Control-Allow-Headers: " + allowHeaders + "\r\n"
                 + "Access-Control-Allow-Private-Network: true\r\n"
                 + "Access-Control-Max-Age: 86400\r\n"
@@ -294,6 +368,25 @@ public final class LocalBridgeServer {
                 + "\r\n";
         out.write(resp.getBytes(StandardCharsets.US_ASCII));
         out.flush();
+    }
+
+    private static JSONObject readJsonBody(InputStream in, Map<String, String> headers) throws IOException {
+        String lenStr = headers.get("content-length");
+        if (lenStr == null || lenStr.isEmpty()) return null;
+        int len;
+        try {
+            len = Integer.parseInt(lenStr.trim());
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+        if (len <= 0 || len > MAX_HTTP_BODY_BYTES) return null;
+        byte[] buf = new byte[len];
+        readFully(in, buf, len);
+        try {
+            return new JSONObject(new String(buf, StandardCharsets.UTF_8));
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private static void writeHttpResponse(
@@ -308,7 +401,7 @@ public final class LocalBridgeServer {
                 + "Content-Length: " + body.length + "\r\n"
                 + "Cache-Control: no-store\r\n"
                 + "Access-Control-Allow-Origin: *\r\n"
-                + "Access-Control-Allow-Methods: GET, OPTIONS\r\n"
+                + "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
                 + "Access-Control-Allow-Headers: Content-Type\r\n"
                 + "Access-Control-Allow-Private-Network: true\r\n"
                 + "Connection: close\r\n"

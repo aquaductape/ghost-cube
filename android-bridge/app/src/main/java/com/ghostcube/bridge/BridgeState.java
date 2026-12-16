@@ -10,9 +10,14 @@ import java.util.concurrent.CopyOnWriteArraySet;
  * Thread-safe; listeners are always dispatched on the Android main thread.
  */
 public final class BridgeState {
-    public static final String VERSION = "0.2.0";
+    public static final String VERSION = "0.3.0";
     public static final int DEFAULT_PORT = 17420;
     public static final String DEFAULT_URL = "https://www.google.com/";
+    public static final String DEFAULT_CAST_APP_URL = "https://aquaductape.github.io/ghost-cube/";
+    public static final String LOCAL_CAST_APP_URL = "http://localhost:5173/";
+    public static final String LAN_CAST_APP_URL = "http://192.168.1.195:5173/";
+    public static final String PREFS_NAME = "ghost_cube_bridge_prefs";
+    public static final String PREF_CAST_APP_URL = "cast_app_url";
     public static final int DEFAULT_SQUARE_SIZE = 900;
     public static final int WIDE_WIDTH = 1280;
     public static final int WIDE_HEIGHT = 720;
@@ -35,6 +40,16 @@ public final class BridgeState {
         public final int fps;
         public final String error;
 
+        // Cross-device P2P WebRTC Cast state (e.g. Android Bridge -> iOS Safari)
+        public final String castAppUrl;
+        public final String castState; // idle | waiting | connecting | connected | error
+        public final String castUrl;
+        public final int castRelays;
+        public final int castQrViewSize;
+        public final String castQrPath;
+        public final String castError;
+        public final String castErrorDetails;
+
         public Snapshot(
                 boolean running,
                 int port,
@@ -48,7 +63,15 @@ public final class BridgeState {
                 boolean squareViewport,
                 int squareSize,
                 int fps,
-                String error
+                String error,
+                String castAppUrl,
+                String castState,
+                String castUrl,
+                int castRelays,
+                int castQrViewSize,
+                String castQrPath,
+                String castError,
+                String castErrorDetails
         ) {
             this.running = running;
             this.port = port;
@@ -63,6 +86,14 @@ public final class BridgeState {
             this.squareSize = squareSize;
             this.fps = fps;
             this.error = error;
+            this.castAppUrl = (castAppUrl != null && !castAppUrl.isEmpty()) ? castAppUrl : DEFAULT_CAST_APP_URL;
+            this.castState = castState != null ? castState : "idle";
+            this.castUrl = castUrl != null ? castUrl : "";
+            this.castRelays = castRelays;
+            this.castQrViewSize = castQrViewSize;
+            this.castQrPath = castQrPath != null ? castQrPath : "";
+            this.castError = castError;
+            this.castErrorDetails = castErrorDetails;
         }
     }
 
@@ -86,6 +117,14 @@ public final class BridgeState {
             true,
             DEFAULT_SQUARE_SIZE,
             0,
+            null,
+            DEFAULT_CAST_APP_URL,
+            "idle",
+            "",
+            0,
+            0,
+            "",
+            null,
             null
     );
 
@@ -103,6 +142,19 @@ public final class BridgeState {
 
     public static void removeListener(Listener listener) {
         LISTENERS.remove(listener);
+    }
+
+    private static void publish(Snapshot next) {
+        current = next;
+        MAIN.post(() -> {
+            for (Listener l : LISTENERS) {
+                try {
+                    l.onStateChanged(next);
+                } catch (Throwable ignored) {
+                    // Keep notifying remaining listeners.
+                }
+            }
+        });
     }
 
     public static synchronized void update(
@@ -135,17 +187,104 @@ public final class BridgeState {
                 squareViewport != null ? squareViewport : prev.squareViewport,
                 squareSize != null ? squareSize : prev.squareSize,
                 fps != null ? fps : prev.fps,
-                clearError ? null : (error != null ? error : prev.error)
+                clearError ? null : (error != null ? error : prev.error),
+                prev.castAppUrl,
+                prev.castState,
+                prev.castUrl,
+                prev.castRelays,
+                prev.castQrViewSize,
+                prev.castQrPath,
+                prev.castError,
+                prev.castErrorDetails
         );
-        current = next;
-        MAIN.post(() -> {
-            for (Listener l : LISTENERS) {
-                try {
-                    l.onStateChanged(next);
-                } catch (Throwable ignored) {
-                    // Keep notifying remaining listeners.
-                }
-            }
-        });
+        publish(next);
+    }
+
+    public static synchronized void updateCast(
+            String castState,
+            String castUrl,
+            int castRelays,
+            int castQrViewSize,
+            String castQrPath,
+            String castError,
+            String castErrorDetails
+    ) {
+        Snapshot prev = current;
+        String nextState = (castState != null && !castState.isEmpty()) ? castState : "idle";
+        boolean idle = "idle".equals(nextState);
+        Snapshot next = new Snapshot(
+                prev.running,
+                prev.port,
+                prev.clientCount,
+                prev.streaming,
+                prev.signinOpen,
+                prev.url,
+                prev.title,
+                prev.width,
+                prev.height,
+                prev.squareViewport,
+                prev.squareSize,
+                prev.fps,
+                prev.error,
+                prev.castAppUrl,
+                nextState,
+                idle ? "" : (castUrl != null ? castUrl : prev.castUrl),
+                idle ? 0 : Math.max(0, castRelays),
+                idle ? 0 : (castQrViewSize > 0 ? castQrViewSize : prev.castQrViewSize),
+                idle ? "" : (castQrPath != null && !castQrPath.isEmpty() ? castQrPath : prev.castQrPath),
+                idle ? null : (castError != null && !castError.isEmpty() ? castError : null),
+                idle ? null : (castErrorDetails != null && !castErrorDetails.isEmpty() ? castErrorDetails : null)
+        );
+        publish(next);
+    }
+
+    public static String normalizeCastAppUrl(String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        if (!trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
+            return null;
+        }
+        try {
+            java.net.URI uri = new java.net.URI(trimmed);
+            String scheme = uri.getScheme();
+            String authority = uri.getRawAuthority();
+            if (scheme == null || authority == null || authority.isEmpty()) return null;
+            String path = uri.getRawPath();
+            if (path == null || path.isEmpty()) path = "/";
+            return scheme.toLowerCase(java.util.Locale.US) + "://" + authority + path;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    public static synchronized void setCastAppUrl(String castAppUrl) {
+        String norm = normalizeCastAppUrl(castAppUrl);
+        if (norm == null) return;
+        Snapshot prev = current;
+        if (norm.equals(prev.castAppUrl)) return;
+        Snapshot next = new Snapshot(
+                prev.running,
+                prev.port,
+                prev.clientCount,
+                prev.streaming,
+                prev.signinOpen,
+                prev.url,
+                prev.title,
+                prev.width,
+                prev.height,
+                prev.squareViewport,
+                prev.squareSize,
+                prev.fps,
+                prev.error,
+                norm,
+                prev.castState,
+                prev.castUrl,
+                prev.castRelays,
+                prev.castQrViewSize,
+                prev.castQrPath,
+                prev.castError,
+                prev.castErrorDetails
+        );
+        publish(next);
     }
 }

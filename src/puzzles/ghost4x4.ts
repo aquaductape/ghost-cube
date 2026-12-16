@@ -3,9 +3,10 @@
 // derivatives for 2×2, 6×6, 8×8, ...), even-order scramble generator, and
 // bare-minimum analytic break/repair export.
 
-import { DEG, QUARTER, clamp } from '../math';
+import { DEG, clamp } from '../math';
 import type { Mat3 } from '../math';
 import type { GhostConfig } from './geometry';
+import { composeParallelAxisTwist } from './parallel-scramble';
 import type { Puzzle } from './puzzle';
 import type { Twist } from '../cube';
 
@@ -115,11 +116,12 @@ export function ghostEvenConfig(size: number): GhostConfig {
   };
 }
 
-// WCA-style random move scramble across all 3 axes and outer/inner/wide slices
-// for any even-order N×N Ghost Cube (2×2, 4×4, 6×6, ...).
+// Parallel Axial random scramble across all 3 axes and outer/inner/wide slices
+// for any even-order N×N Ghost Cube (2×2 single-layer, 4×4, 6×6, 8×8, ...
+// turning multiple disjoint layers simultaneously per step).
 export function scrambleEven(puzzle: Puzzle, count?: number): Twist[] {
   const n = puzzle.size;
-  const total = count ?? (n === 2 ? 14 : Math.min(90, 10 + n * 5));
+  const total = count ?? (n === 2 ? 14 : Math.min(52, Math.ceil((10 + n * 5) / 1.6)));
   const masks: number[][] = [];
   if (n === 2) {
     masks.push([1, 0], [0, 1]);
@@ -145,27 +147,17 @@ export function scrambleEven(puzzle: Puzzle, count?: number): Twist[] {
 
   const moves: Twist[] = [];
   let prevAxis = -1;
-  let prevKey = '';
-  const turnsPool = [1, -1, 2];
 
   while (moves.length < total) {
-    const axis = Math.floor(Math.random() * 3);
-    const maskIdx = Math.floor(Math.random() * masks.length);
-    const key = `${axis}:${maskIdx}`;
-    if (axis === prevAxis && (key === prevKey || Math.random() < (n === 2 ? 1 : 0.72))) continue;
-    const turns = turnsPool[Math.floor(Math.random() * turnsPool.length)];
-    moves.push({
-      axis,
-      signs: [...masks[maskIdx]],
-      viewSign: 0,
-      angle: turns * QUARTER,
-    });
+    const axis = prevAxis < 0
+      ? Math.floor(Math.random() * 3)
+      : (prevAxis + 1 + Math.floor(Math.random() * 2)) % 3;
+    moves.push(composeParallelAxisTwist(axis, n, n, 1, masks));
     prevAxis = axis;
-    prevKey = key;
   }
   return moves;
 }
 
-export function scramble4x4(puzzle: Puzzle, count = 30): Twist[] {
+export function scramble4x4(puzzle: Puzzle, count?: number): Twist[] {
   return scrambleEven(puzzle, count);
 }

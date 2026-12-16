@@ -24,11 +24,21 @@ import type {
   CastReceiverController,
 } from '../cast/webrtc-cast';
 import {
+  acceptAndroidBridgeManualAnswer,
+  createAndroidBridgeManualOffer,
   createRemoteBrowserSession,
   discoverRemoteBrowser,
+  fetchAndroidBridgeCastStatus,
   isAndroidBrowser,
+  startAndroidBridgeCast,
+  stopAndroidBridgeCast,
 } from './remote-browser-client';
-import type { RemoteBrowserBackend, RemoteBrowserInputEvent, RemoteBrowserSession } from './remote-browser-client';
+import type {
+  AndroidBridgeCastStatus,
+  RemoteBrowserBackend,
+  RemoteBrowserInputEvent,
+  RemoteBrowserSession,
+} from './remote-browser-client';
 import { createMobileImeProxy } from './mobile-ime-proxy';
 import { debugIosKb } from '../dev/ios-kb-debug';
 
@@ -166,6 +176,7 @@ export function attachLiveTabStickerHost(
   // Local headless Chromium / Android WebView bridge state (Mobile Chrome / LAN).
   let remoteWsUrl: string | null = null;
   let remoteBackend: RemoteBrowserBackend | null = null;
+  let remoteCastHost = false;
   let remoteProbePromise: Promise<boolean> | null = null;
   let lastAutoRemoteProbeAt = 0;
   let remoteSession: RemoteBrowserSession | null = null;
@@ -174,9 +185,12 @@ export function attachLiveTabStickerHost(
   let remoteSquareViewport = true;
   let remoteSquareSize = 900;
 
-  // Desktop-to-Phone P2P WebRTC cast state (Option 2: 1-way QR).
+  // Cross-device P2P WebRTC cast state (Option 2: 1-way QR).
   let castHost: CastHostController | null = null;
   let castReceiver: CastReceiverController | null = null;
+  let androidCastActive = false;
+  let androidCastPollTimer = 0;
+  let androidCastPollInFlight = false;
   let castState: CastConnectionState = 'idle';
   let castUrl: string | null = null;
   let castLanUrl: string | null = null;
@@ -578,6 +592,7 @@ export function attachLiveTabStickerHost(
     transport,
     remoteAvailable: remoteWsUrl !== null,
     remoteBackend,
+    remoteCastHost,
     remoteUrl,
     remoteSquareViewport,
     remoteSquareSize,
@@ -1211,11 +1226,75 @@ export function attachLiveTabStickerHost(
     };
   };
 
+  const DEFAULT_PUBLIC_CAST_APP_URL = 'https://aquaductape.github.io/ghost-cube/';
+
+  const resolveAndroidCastAppUrl = (): string => {
+    if (typeof location === 'undefined') return DEFAULT_PUBLIC_CAST_APP_URL;
+    const host = location.hostname;
+    const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+    if (isLoopback || (location.protocol !== 'https:' && location.protocol !== 'http:')) {
+      return DEFAULT_PUBLIC_CAST_APP_URL;
+    }
+    return `${location.origin}${location.pathname}`;
+  };
+
+  const stopAndroidCastPolling = (): void => {
+    if (androidCastPollTimer) {
+      clearInterval(androidCastPollTimer);
+      androidCastPollTimer = 0;
+    }
+    androidCastPollInFlight = false;
+  };
+
+  const applyAndroidBridgeCastStatus = (st: AndroidBridgeCastStatus): void => {
+    castState = st.state;
+    castUrl = st.url;
+    castLanUrl = null;
+    castRelays = st.relays;
+    castLanHint = false;
+    castError = st.error;
+    castErrorDetails = st.errorDetails;
+    if (st.state === 'idle') {
+      androidCastActive = false;
+      stopAndroidCastPolling();
+    }
+    notifyStatus();
+  };
+
+  const pollAndroidBridgeCastOnce = async (): Promise<void> => {
+    if (disposed || androidCastPollInFlight) return;
+    androidCastPollInFlight = true;
+    try {
+      const st = await fetchAndroidBridgeCastStatus();
+      if (disposed || !androidCastActive) return;
+      if (st) applyAndroidBridgeCastStatus(st);
+    } finally {
+      androidCastPollInFlight = false;
+    }
+  };
+
+  const startAndroidCastPolling = (): void => {
+    if (androidCastPollTimer) return;
+    androidCastPollTimer = window.setInterval(() => {
+      if (disposed || !androidCastActive) {
+        stopAndroidCastPolling();
+        return;
+      }
+      void pollAndroidBridgeCastOnce();
+    }, 1200);
+  };
+
   const stopCastHost = (): void => {
     if (castHost) {
       const h = castHost;
       castHost = null;
       h.close();
+    }
+    const hadAndroidCast = androidCastActive || (transport === 'remote' && remoteBackend === 'android-webview' && castState !== 'idle');
+    androidCastActive = false;
+    stopAndroidCastPolling();
+    if (hadAndroidCast) {
+      void stopAndroidBridgeCast();
     }
     if (transport !== 'cast') {
       castState = 'idle';
@@ -1285,6 +1364,18 @@ export function attachLiveTabStickerHost(
       const h = castHost;
       castHost = null;
       h.close();
+      castState = 'idle';
+      castUrl = null;
+      castLanUrl = null;
+      castRelays = 0;
+      castLanHint = false;
+      castError = null;
+      castErrorDetails = null;
+    }
+    if (androidCastActive) {
+      // Stop local UI polling without killing the Android Bridge's independent Cast service.
+      androidCastActive = false;
+      stopAndroidCastPolling();
       castState = 'idle';
       castUrl = null;
       castLanUrl = null;
@@ -1416,9 +1507,11 @@ export function attachLiveTabStickerHost(
         if (disposed) return false;
         const nextUrl = found?.wsUrl ?? null;
         const nextBackend = found?.backend ?? null;
-        const changed = nextUrl !== remoteWsUrl || nextBackend !== remoteBackend;
+        const nextCastHost = Boolean(found?.castHost);
+        const changed = nextUrl !== remoteWsUrl || nextBackend !== remoteBackend || nextCastHost !== remoteCastHost;
         remoteWsUrl = nextUrl;
         remoteBackend = nextBackend;
+        remoteCastHost = nextCastHost;
         if (changed) notifyStatus();
         return remoteWsUrl !== null;
       })
@@ -1454,7 +1547,7 @@ export function attachLiveTabStickerHost(
     if (!remoteWsUrl) {
       error = isAndroidBrowser()
         ? 'Android Bridge not running. Tap Start Bridge or toggle the Ghost Bridge Quick Settings tile.'
-        : 'Local remote browser server not running. Run npm run dev:lan on your computer.';
+        : 'Local remote browser server not running. Run npm run dev:lan:remote on your computer.';
       if (!hadActiveStream) state = 'error';
       notifyStatus();
       return false;
@@ -1548,6 +1641,7 @@ export function attachLiveTabStickerHost(
       releaseCurrentStream();
       remoteWsUrl = null;
       remoteBackend = null;
+      remoteCastHost = false;
       state = 'error';
       error = errMsg;
       notifyStatus();
@@ -1561,6 +1655,16 @@ export function attachLiveTabStickerHost(
     notifyStatus();
     paintOverlayOrHost();
     notifySnapshot(true);
+    if (remoteBackend === 'android-webview' && remoteCastHost) {
+      void fetchAndroidBridgeCastStatus().then((st) => {
+        if (disposed || transport !== 'remote' || remoteBackend !== 'android-webview' || !st) return;
+        if (st.state !== 'idle') {
+          androidCastActive = true;
+          applyAndroidBridgeCastStatus(st);
+          startAndroidCastPolling();
+        }
+      });
+    }
     return true;
   };
 
@@ -1614,7 +1718,7 @@ export function attachLiveTabStickerHost(
     videoH = nextVideo.videoHeight;
     videoFrameSeq++;
     transport = 'cast';
-    if (!label) label = 'Desktop cast';
+    if (!label) label = 'Live cast';
     error = null;
     errorDetails = null;
     state = 'live';
@@ -1630,6 +1734,39 @@ export function attachLiveTabStickerHost(
   };
 
   const startCastHost = async (): Promise<string | null> => {
+    if (transport === 'remote' && remoteBackend === 'android-webview' && (state === 'live' || state === 'paused')) {
+      if (androidCastActive && castUrl && castState !== 'idle' && castState !== 'error') {
+        startAndroidCastPolling();
+        return castUrl;
+      }
+      if (!remoteCastHost) {
+        castState = 'error';
+        castError = 'Update Ghost Cube Bridge APK (v0.3.0+) to cast to another device.';
+        castErrorDetails = castError;
+        notifyStatus();
+        return null;
+      }
+      castState = 'waiting';
+      castError = null;
+      castErrorDetails = null;
+      notifyStatus();
+      const st = await startAndroidBridgeCast(resolveAndroidCastAppUrl());
+      if (disposed || transport !== 'remote' || remoteBackend !== 'android-webview') return null;
+      if (!st) {
+        castState = 'error';
+        castError = 'Could not start Android Bridge cast host on 127.0.0.1:17420.';
+        castErrorDetails = castError;
+        notifyStatus();
+        return null;
+      }
+      androidCastActive = st.state !== 'idle';
+      applyAndroidBridgeCastStatus(st);
+      if (androidCastActive) {
+        startAndroidCastPolling();
+      }
+      return st.url;
+    }
+
     if (transport !== 'capture' || !stream || (state !== 'live' && state !== 'paused')) {
       castError = 'Start a live tab capture first.';
       castErrorDetails = castError;
@@ -1692,6 +1829,16 @@ export function attachLiveTabStickerHost(
   };
 
   const createCastManualOffer = async (): Promise<string | null> => {
+    if (transport === 'remote' && remoteBackend === 'android-webview') {
+      if (!remoteCastHost) return null;
+      const offer = await createAndroidBridgeManualOffer(resolveAndroidCastAppUrl());
+      if (offer && !disposed) {
+        androidCastActive = true;
+        startAndroidCastPolling();
+        void pollAndroidBridgeCastOnce();
+      }
+      return offer;
+    }
     if (!castHost) {
       const url = await startCastHost();
       if (!url || !castHost) return null;
@@ -1700,6 +1847,15 @@ export function attachLiveTabStickerHost(
   };
 
   const acceptCastManualAnswer = async (answerCode: string): Promise<boolean> => {
+    if (transport === 'remote' && remoteBackend === 'android-webview') {
+      const ok = await acceptAndroidBridgeManualAnswer(answerCode);
+      if (ok && !disposed) {
+        androidCastActive = true;
+        startAndroidCastPolling();
+        void pollAndroidBridgeCastOnce();
+      }
+      return ok;
+    }
     if (!castHost) return false;
     return castHost.acceptManualAnswer(answerCode);
   };
@@ -1724,7 +1880,7 @@ export function attachLiveTabStickerHost(
     castErrorDetails = null;
     castCanInput = false;
     castCanSquare = false;
-    label = 'Desktop cast';
+    label = 'Live cast';
     error = null;
     errorDetails = null;
     notifyStatus();
@@ -1748,7 +1904,7 @@ export function attachLiveTabStickerHost(
         },
         onMeta: (meta) => {
           if (seq !== startSeq || disposed || (recvRef && castReceiver !== recvRef)) return;
-          label = meta.label || 'Desktop cast';
+          label = meta.label || 'Live cast';
           remoteSquareViewport = meta.squareViewport;
           remoteSquareSize = meta.squareSize;
           castCanInput = meta.canInput;
@@ -1812,7 +1968,7 @@ export function attachLiveTabStickerHost(
           if (seq !== startSeq || disposed || (recvRef && castReceiver !== recvRef)) return;
           const prevErrDetails = errDetails || errorDetails || castErrorDetails;
           const err = (state === 'starting' || state === 'error')
-            ? (reason || error || 'Could not connect to desktop cast.')
+            ? (reason || error || 'Could not connect to live cast.')
             : null;
           stop();
           if (err) {
@@ -1846,7 +2002,7 @@ export function attachLiveTabStickerHost(
     castErrorDetails = null;
     castCanInput = false;
     castCanSquare = false;
-    label = 'Desktop cast';
+    label = 'Live cast';
     error = null;
     errorDetails = null;
     notifyStatus();
@@ -1861,7 +2017,7 @@ export function attachLiveTabStickerHost(
       },
       onMeta: (meta) => {
         if (seq !== startSeq || disposed) return;
-        label = meta.label || 'Desktop cast';
+        label = meta.label || 'Live cast';
         remoteSquareViewport = meta.squareViewport;
         remoteSquareSize = meta.squareSize;
         castCanInput = meta.canInput;
@@ -3163,6 +3319,7 @@ export function attachLiveTabStickerHost(
     },
     dispose() {
       disposed = true;
+      stopAndroidCastPolling();
       mobileImeProxy.dispose();
       clearPendingWheel();
       unsubBridge();

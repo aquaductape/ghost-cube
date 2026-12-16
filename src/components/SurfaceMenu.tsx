@@ -568,7 +568,7 @@ export const SurfaceMenu: VoidComponent = () => {
           fallback={
             <span
               class="inline-flex items-center gap-[5px] text-[0.8rem] font-medium text-ink flex-1 min-w-0"
-              title={isRemoteOrCastLive() ? (liveStatus().label || liveStatus().remoteUrl || (isCastLive() ? 'Desktop cast' : 'Remote tab')) : (liveBridge().boundTab?.title || liveStatus().label || 'Live tab')}
+              title={isRemoteOrCastLive() ? (liveStatus().label || liveStatus().remoteUrl || (isCastLive() ? 'Live cast' : 'Remote tab')) : (liveBridge().boundTab?.title || liveStatus().label || 'Live tab')}
             >
               <span
                 class={[
@@ -577,7 +577,7 @@ export const SurfaceMenu: VoidComponent = () => {
                 ]}
               />
               <span class="truncate">
-                {isRemoteOrCastLive() ? (liveStatus().label || (isCastLive() ? 'Desktop cast' : 'Remote tab')) : (liveBridge().boundTab?.title || liveStatus().label || 'Live tab')}
+                {isRemoteOrCastLive() ? (liveStatus().label || (isCastLive() ? 'Live cast' : 'Remote tab')) : (liveBridge().boundTab?.title || liveStatus().label || 'Live tab')}
               </span>
             </span>
           }
@@ -607,7 +607,7 @@ export const SurfaceMenu: VoidComponent = () => {
             <Show when={!mobileLiveCompact()}>
               <span
                 class="inline-flex items-center gap-[5px] text-[0.76rem] font-medium text-ink mr-auto min-w-0"
-                title={isRemoteOrCastLive() ? (liveStatus().label || liveStatus().remoteUrl || (isCastLive() ? 'Desktop cast' : 'Remote tab')) : (liveBridge().boundTab?.title || liveStatus().label || 'Live tab')}
+                title={isRemoteOrCastLive() ? (liveStatus().label || liveStatus().remoteUrl || (isCastLive() ? 'Live cast' : 'Remote tab')) : (liveBridge().boundTab?.title || liveStatus().label || 'Live tab')}
               >
                 <span
                   class={[
@@ -616,7 +616,7 @@ export const SurfaceMenu: VoidComponent = () => {
                   ]}
                 />
                 <span class="truncate">
-                  {isRemoteOrCastLive() ? (liveStatus().label || (isCastLive() ? 'Desktop cast' : 'Remote tab')) : (liveBridge().boundTab?.title || liveStatus().label || 'Live tab')}
+                  {isRemoteOrCastLive() ? (liveStatus().label || (isCastLive() ? 'Live cast' : 'Remote tab')) : (liveBridge().boundTab?.title || liveStatus().label || 'Live tab')}
                 </span>
                 <Show when={liveStatus().width > 0 && liveStatus().height > 0}>
                   <span class="text-muted font-mono text-[0.7rem] flex-none">
@@ -708,6 +708,38 @@ export const SurfaceMenu: VoidComponent = () => {
                     >
                       Sign in
                     </button>
+                    <Show when={liveStatus().remoteCastHost}>
+                      <button
+                        ref={(el) => { castBtnEl = el; }}
+                        type="button"
+                        id="surface-live-tab-cast"
+                        data-popover-trigger="true"
+                        aria-haspopup="dialog"
+                        aria-expanded={ariaBool(isCastOpen())}
+                        aria-pressed={ariaBool(liveStatus().castState !== 'idle')}
+                        title="Cast Android Bridge to iOS Safari or another device via 1-way QR (P2P WebRTC)"
+                        class={[
+                          BTN_LIVE_MD,
+                          'gap-[4px]',
+                          liveStatus().castState === 'connected'
+                            ? '!border-emerald-400/70'
+                            : '',
+                        ]}
+                        onClick={() => {
+                          if (!castBtnEl) return;
+                          if (isCastOpen()) {
+                            theme.closePopover();
+                            return;
+                          }
+                          theme.openPopover({ kind: 'cast', anchor: castBtnEl });
+                        }}
+                      >
+                        <Show when={liveStatus().castState === 'connected'}>
+                          <span class="w-[6px] h-[6px] rounded-full bg-emerald-400 flex-none" />
+                        </Show>
+                        <span>Cast</span>
+                      </button>
+                    </Show>
                   </Show>
                 </Show>
               </Show>

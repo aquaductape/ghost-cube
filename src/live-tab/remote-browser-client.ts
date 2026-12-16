@@ -14,12 +14,24 @@ export const ANDROID_BRIDGE_ORIGIN = `http://127.0.0.1:${ANDROID_BRIDGE_PORT}`;
 export const ANDROID_BRIDGE_STATUS_URL = `${ANDROID_BRIDGE_ORIGIN}/__remote-browser/status`;
 export const ANDROID_BRIDGE_DEEP_LINK_START = 'ghostcube-bridge://start';
 export const ANDROID_BRIDGE_DEEP_LINK_SIGNIN = 'ghostcube-bridge://signin';
+export const ANDROID_BRIDGE_DEEP_LINK_CAST = 'ghostcube-bridge://cast';
 
 export type RemoteBrowserBackend = 'android-webview' | 'remote-browser';
 
 export interface DiscoveredRemoteBrowser {
   readonly wsUrl: string;
   readonly backend: RemoteBrowserBackend;
+  readonly castHost: boolean;
+}
+
+export type AndroidBridgeCastState = 'idle' | 'waiting' | 'connecting' | 'connected' | 'error';
+
+export interface AndroidBridgeCastStatus {
+  readonly state: AndroidBridgeCastState;
+  readonly url: string | null;
+  readonly relays: number;
+  readonly error: string | null;
+  readonly errorDetails: string | null;
 }
 
 export function isAndroidBrowser(): boolean {
@@ -109,7 +121,12 @@ async function probeRemoteStatus(
     if (!res.ok) return null;
     const ct = res.headers.get('content-type') || '';
     if (!ct.includes('application/json')) return null;
-    const data = await res.json() as { ok?: boolean; wsPath?: string; backend?: string };
+    const data = await res.json() as {
+      ok?: boolean;
+      wsPath?: string;
+      backend?: string;
+      capabilities?: { castHost?: boolean };
+    };
     if (!data?.ok) return null;
     const wsPath = typeof data.wsPath === 'string' && data.wsPath.startsWith('/')
       ? data.wsPath
@@ -120,6 +137,7 @@ async function probeRemoteStatus(
     return {
       wsUrl: `${wsOrigin}${wsPath}`,
       backend,
+      castHost: Boolean(data.capabilities?.castHost),
     };
   } catch {
     return null;
@@ -135,7 +153,7 @@ async function probeRemoteStatus(
 export async function discoverRemoteBrowser(): Promise<DiscoveredRemoteBrowser | null> {
   const explicit = parseExplicitRemoteWsUrl();
   if (explicit) {
-    return { wsUrl: explicit, backend: 'remote-browser' };
+    return { wsUrl: explicit, backend: 'remote-browser', castHost: false };
   }
   if (typeof location === 'undefined' || (location.protocol !== 'http:' && location.protocol !== 'https:')) {
     return null;
@@ -167,6 +185,92 @@ export async function discoverRemoteBrowser(): Promise<DiscoveredRemoteBrowser |
 export async function discoverRemoteBrowserWsUrl(): Promise<string | null> {
   const discovered = await discoverRemoteBrowser();
   return discovered ? discovered.wsUrl : null;
+}
+
+function parseAndroidBridgeCastStatus(raw: unknown): AndroidBridgeCastStatus | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const rawState = typeof obj.state === 'string' ? obj.state : 'idle';
+  const state: AndroidBridgeCastState = (
+    rawState === 'waiting'
+    || rawState === 'connecting'
+    || rawState === 'connected'
+    || rawState === 'error'
+  ) ? rawState : 'idle';
+  const url = typeof obj.url === 'string' && obj.url ? obj.url : null;
+  const relays = typeof obj.relays === 'number' && Number.isFinite(obj.relays) ? obj.relays : 0;
+  const error = typeof obj.error === 'string' && obj.error ? obj.error : null;
+  const errorDetails = typeof obj.errorDetails === 'string' && obj.errorDetails ? obj.errorDetails : error;
+  return { state, url, relays, error, errorDetails };
+}
+
+async function fetchBridgeJson(
+  path: string,
+  options: { method?: 'GET' | 'POST'; body?: Record<string, unknown>; timeoutMs?: number } = {},
+): Promise<Record<string, unknown> | null> {
+  const method = options.method ?? 'GET';
+  const timeoutMs = options.timeoutMs ?? 8000;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? window.setTimeout(() => controller.abort(), timeoutMs) : 0;
+  try {
+    const res = await fetch(`${ANDROID_BRIDGE_ORIGIN}${path}`, {
+      method,
+      cache: 'no-store',
+      credentials: 'omit',
+      ...(options.body ? {
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(options.body),
+      } : {}),
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data && typeof data === 'object' ? (data as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function fetchAndroidBridgeCastStatus(): Promise<AndroidBridgeCastStatus | null> {
+  const data = await fetchBridgeJson('/__remote-browser/cast/status', { timeoutMs: 2000 });
+  return parseAndroidBridgeCastStatus(data);
+}
+
+export async function startAndroidBridgeCast(appUrl?: string): Promise<AndroidBridgeCastStatus | null> {
+  const data = await fetchBridgeJson('/__remote-browser/cast/start', {
+    method: 'POST',
+    body: appUrl ? { appUrl } : {},
+    timeoutMs: 12_000,
+  });
+  return parseAndroidBridgeCastStatus(data);
+}
+
+export async function stopAndroidBridgeCast(): Promise<boolean> {
+  const data = await fetchBridgeJson('/__remote-browser/cast/stop', {
+    method: 'POST',
+    timeoutMs: 3000,
+  });
+  return Boolean(data?.ok);
+}
+
+export async function createAndroidBridgeManualOffer(appUrl?: string): Promise<string | null> {
+  const data = await fetchBridgeJson('/__remote-browser/cast/manual-offer', {
+    method: 'POST',
+    body: appUrl ? { appUrl } : {},
+    timeoutMs: 15_000,
+  });
+  return typeof data?.offer === 'string' && data.offer ? data.offer : null;
+}
+
+export async function acceptAndroidBridgeManualAnswer(answer: string): Promise<boolean> {
+  const data = await fetchBridgeJson('/__remote-browser/cast/manual-answer', {
+    method: 'POST',
+    body: { answer },
+    timeoutMs: 8000,
+  });
+  return Boolean(data?.ok);
 }
 
 export function createRemoteBrowserSession(

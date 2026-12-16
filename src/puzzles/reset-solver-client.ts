@@ -2,7 +2,8 @@ import type { SolverPuzzle, SolverTwist } from './solver';
 
 export type ResetSolverRequest =
   | { kind: 'prepare' }
-  | { kind: 'solve'; id: number; puzzle: SolverPuzzle };
+  | { kind: 'solve'; id: number; puzzle: SolverPuzzle }
+  | { kind: 'scramble'; id: number; puzzle: SolverPuzzle };
 
 export interface ResetSolverResult {
   id: number;
@@ -61,7 +62,7 @@ export function prepareResetSolver(): void {
   }
 }
 
-export function requestResetSolution(puzzle: SolverPuzzle): Promise<SolverTwist[]> | null {
+function requestWorkerMoves(kind: 'solve' | 'scramble', puzzle: SolverPuzzle): Promise<SolverTwist[]> | null {
   const worker = getSolver();
   if (!worker) return null;
   const id = ++nextId;
@@ -70,9 +71,17 @@ export function requestResetSolution(puzzle: SolverPuzzle): Promise<SolverTwist[
   return new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject });
     try {
-      worker.postMessage({ kind: 'solve', id, puzzle: { pieces } } satisfies ResetSolverRequest);
+      worker.postMessage({ kind, id, puzzle: { pieces } } satisfies ResetSolverRequest);
     } catch (error) {
       failWorker(worker, error);
     }
   });
+}
+
+export function requestResetSolution(puzzle: SolverPuzzle): Promise<SolverTwist[]> | null {
+  return requestWorkerMoves('solve', puzzle);
+}
+
+export function requestParallelScramble(puzzle: SolverPuzzle): Promise<SolverTwist[]> | null {
+  return requestWorkerMoves('scramble', puzzle);
 }

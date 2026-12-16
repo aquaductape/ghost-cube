@@ -142,26 +142,30 @@
         border-color: var(--good);
         color: var(--good);
       }
-      .presets {
-        display: flex;
-        gap: 4px;
-        padding: 3px;
-        border-radius: 8px;
-        background: var(--well);
-        border: 1px solid var(--line);
+      .preset-select {
+        width: 100%;
+        height: 30px;
         margin-top: 8px;
-      }
-      .presets button {
-        height: 24px;
-        border: 0;
-        background: transparent;
-        color: var(--muted);
-        font-size: 11px;
-        border-radius: 6px;
-      }
-      .presets button.active {
-        background: var(--surface);
+        padding: 0 28px 0 9px;
+        border-radius: 8px;
+        border: 1px solid var(--line);
+        background-color: var(--well);
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%23939db2' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+        background-repeat: no-repeat;
+        background-position: right 9px center;
         color: var(--ink);
+        font: 550 12px/1 inherit;
+        cursor: pointer;
+        outline: none;
+        appearance: none;
+        -webkit-appearance: none;
+      }
+      .preset-select:hover {
+        border-color: #4b556d;
+        background-color: #161a24;
+      }
+      .preset-select:focus {
+        border-color: var(--accent);
       }
       input[type="text"], textarea {
         width: 100%;
@@ -324,10 +328,12 @@
         </div>
       </div>
 
-      <div class="presets">
-        <button id="preset-gh" type="button" title="Use deployed GitHub Pages (zero local server)">GitHub Pages</button>
-        <button id="preset-local" type="button" title="Use localhost:5173 (regular npm run dev + adb)">localhost:5173</button>
-      </div>
+      <select id="cast-app-preset" class="preset-select" aria-label="Ghost Cube app URL preset">
+        <option value="live">Live (GitHub Pages)</option>
+        <option value="local">Local (localhost:5173)</option>
+        <option value="lan" id="preset-lan-opt">LAN (192.168.1.195:5173)</option>
+        <option value="custom">Custom URL</option>
+      </select>
       <input
         id="cast-app-url"
         class="url-input"

@@ -53,16 +53,23 @@ echo "[build-apk] Build-tools: $BUILD_TOOLS_DIR"
 rm -rf "$BUILD_DIR"
 mkdir -p "$GEN_DIR" "$RES_DIR" "$CLASSES_DIR" "$DEX_DIR"
 
-# 1. Compile Android XML resources
+# 1. Compile Android XML resources (strip any stray macOS .DS_Store files first)
+find "$APP_MAIN/res" -name ".DS_Store" -delete 2>/dev/null || true
 "$AAPT2" compile --dir "$APP_MAIN/res" -o "$RES_DIR/resources.zip"
 
-# 2. Link resources + manifest -> R.java + base APK
+# 2. Link resources + assets + manifest -> R.java + base APK
+ASSETS_ARGS=()
+if [[ -d "$APP_MAIN/assets" ]]; then
+  find "$APP_MAIN/assets" -name ".DS_Store" -delete 2>/dev/null || true
+  ASSETS_ARGS=(-A "$APP_MAIN/assets")
+fi
 "$AAPT2" link \
   -I "$PLATFORM_JAR" \
   --manifest "$APP_MAIN/AndroidManifest.xml" \
   --java "$GEN_DIR" \
   --min-sdk-version 26 \
   --target-sdk-version 33 \
+  "${ASSETS_ARGS[@]}" \
   -o "$BUILD_DIR/base.apk" \
   "$RES_DIR/resources.zip"
 

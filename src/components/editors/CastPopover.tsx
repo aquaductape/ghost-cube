@@ -67,8 +67,8 @@ export const CastPopover: VoidComponent<CastPopoverProps> = (props) => {
 
   const statusText = createMemo(() => {
     const st = liveStatus();
-    if (st.castState === 'connected') return 'Phone connected • P2P WebRTC';
-    if (st.castState === 'connecting') return 'Connecting to phone…';
+    if (st.castState === 'connected') return 'Device connected • P2P WebRTC';
+    if (st.castState === 'connecting') return 'Connecting to device…';
     if (st.castState === 'error') return 'Cast failed — expand error below';
     if (st.castRelays > 0) return `Waiting for scan • ${st.castRelays} relay${st.castRelays === 1 ? '' : 's'}`;
     return 'Opening signaling relays…';
@@ -131,13 +131,15 @@ export const CastPopover: VoidComponent<CastPopoverProps> = (props) => {
   return (
     <Popover
       anchor={props.anchor}
-      ariaLabel="Cast live tab to phone"
+      ariaLabel="Cast live tab to another device"
       mobilePlacement="above"
       onClose={props.onClose}
       class="w-[276px] max-w-[calc(100vw-24px)] p-[12px] flex flex-col gap-[10px]"
     >
       <div class="flex items-center justify-between gap-[8px]">
-        <span class="text-[0.84rem] font-[650] text-ink">Cast to phone</span>
+        <span class="text-[0.84rem] font-[650] text-ink">
+          {liveStatus().remoteBackend === 'android-webview' ? 'Cast to iOS / device' : 'Cast to device'}
+        </span>
         <button
           type="button"
           aria-label="Close cast dialog"
@@ -190,7 +192,7 @@ export const CastPopover: VoidComponent<CastPopoverProps> = (props) => {
       </Show>
 
       <p class="m-0 text-[0.72rem] leading-[1.38] text-muted text-center">
-        Scan once with your phone camera. Streams P2P via WebRTC with end-to-end encrypted pairing.
+        Scan once with another device’s camera (iOS Safari, Android, or desktop). Streams P2P via WebRTC with end-to-end encrypted pairing.
       </p>
 
       <Show when={liveStatus().castLanUrl}>
@@ -300,7 +302,7 @@ export const CastPopover: VoidComponent<CastPopoverProps> = (props) => {
           <div class="flex items-center gap-[5px]">
             <input
               type="text"
-              placeholder="Paste phone answer code…"
+              placeholder="Paste receiver answer code…"
               value={manualAnswer()}
               onInput={(e) => setManualAnswer(e.currentTarget.value)}
               class="flex-1 min-w-0 h-[30px] px-[8px] rounded-[7px] border border-line bg-well text-ink font-mono text-[0.7rem] outline-none focus:border-accent"

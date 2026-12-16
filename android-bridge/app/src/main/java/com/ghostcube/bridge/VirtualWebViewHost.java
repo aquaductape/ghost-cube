@@ -33,6 +33,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
@@ -52,7 +53,16 @@ public final class VirtualWebViewHost {
     public interface StateCallback {
         void onMetadataChanged(String url, String title, int width, int height, boolean squareViewport, int squareSize);
         void onError(String message);
-        void onInputFocusChanged(boolean editable, String inputType, String inputMode, String enterKeyHint, boolean multiline, int seq);
+        void onInputFocusChanged(
+                boolean editable,
+                String inputType,
+                String inputMode,
+                String enterKeyHint,
+                boolean multiline,
+                int seq,
+                JSONObject rect
+        );
+        void onEditableRectsChanged(JSONArray rects);
     }
 
     private final Context serviceContext;
@@ -89,6 +99,9 @@ public final class VirtualWebViewHost {
     private boolean editableMultiline = false;
     private int editableFocusSeq = 0;
     private int focusProbeToken = 0;
+    private int editableRectsToken = 0;
+    private String lastEditableRectsJson = "";
+    private JSONArray lastEditableRects = new JSONArray();
 
     private static final String INSPECT_EDITABLE_EXPR =
             "(() => {"
@@ -102,14 +115,95 @@ public final class VirtualWebViewHost {
             + "const type = tag === 'input' ? String(el.type || 'text').toLowerCase() : '';"
             + "const editable = ce || tag === 'textarea' || (tag === 'input' && !skip[type] && !el.disabled && !el.readOnly);"
             + "if (!editable) return { editable: false };"
+            + "let rect = null;"
+            + "try {"
+            + "  const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1);"
+            + "  const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1);"
+            + "  const r = el.getBoundingClientRect();"
+            + "  if (r.width >= 4 && r.height >= 4 && r.right > 0 && r.bottom > 0 && r.left < vw && r.top < vh) {"
+            + "    rect = {"
+            + "      u0: Math.round(Math.max(0, Math.min(1, r.left / vw)) * 1000) / 1000,"
+            + "      v0: Math.round(Math.max(0, Math.min(1, r.top / vh)) * 1000) / 1000,"
+            + "      u1: Math.round(Math.max(0, Math.min(1, r.right / vw)) * 1000) / 1000,"
+            + "      v1: Math.round(Math.max(0, Math.min(1, r.bottom / vh)) * 1000) / 1000"
+            + "    };"
+            + "  }"
+            + "} catch (_) {}"
             + "return {"
             + "  editable: true,"
             + "  inputType: type || (tag === 'textarea' ? 'textarea' : 'text'),"
             + "  inputMode: el.getAttribute('inputmode') || '',"
             + "  enterKeyHint: el.getAttribute('enterkeyhint') || '',"
-            + "  multiline: tag === 'textarea' || ce"
+            + "  multiline: tag === 'textarea' || ce,"
+            + "  rect"
             + "};"
             + "} catch (e) { return { editable: false }; }"
+            + "})()";
+
+    private static final String INSPECT_EDITABLE_RECTS_JSON_JS =
+            "(() => {"
+            + "try {"
+            + "const vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1);"
+            + "const vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1);"
+            + "const skip = { button:1, submit:1, reset:1, checkbox:1, radio:1, range:1, color:1, file:1, image:1, hidden:1 };"
+            + "const out = [];"
+            + "const seen = new Set();"
+            + "let visited = 0;"
+            + "const checkEl = (el, offX, offY) => {"
+            + "  if (!el || seen.has(el) || out.length >= 48) return;"
+            + "  const tag = (el.tagName || '').toLowerCase();"
+            + "  const ce = Boolean(el.isContentEditable);"
+            + "  const role = ((el.getAttribute && el.getAttribute('role')) || '').toLowerCase();"
+            + "  const type = tag === 'input' ? String(el.type || 'text').toLowerCase() : '';"
+            + "  const editable = ce || tag === 'textarea' || (tag === 'input' && !skip[type] && !el.disabled && !el.readOnly)"
+            + "    || (role === 'textbox' && !el.hasAttribute('aria-readonly') && !el.hasAttribute('aria-disabled'));"
+            + "  if (!editable) return;"
+            + "  seen.add(el);"
+            + "  const r = el.getBoundingClientRect();"
+            + "  if (r.width < 4 || r.height < 4) return;"
+            + "  const left = r.left + offX, top = r.top + offY, right = r.right + offX, bottom = r.bottom + offY;"
+            + "  if (right <= 0 || bottom <= 0 || left >= vw || top >= vh) return;"
+            + "  const cs = getComputedStyle(el);"
+            + "  if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') <= 0.01) return;"
+            + "  const u0 = Math.max(0, Math.min(1, left / vw)), v0 = Math.max(0, Math.min(1, top / vh));"
+            + "  const u1 = Math.max(0, Math.min(1, right / vw)), v1 = Math.max(0, Math.min(1, bottom / vh));"
+            + "  if (u1 - u0 < 0.004 || v1 - v0 < 0.004) return;"
+            + "  out.push({"
+            + "    u0: Math.round(u0 * 1000) / 1000, v0: Math.round(v0 * 1000) / 1000,"
+            + "    u1: Math.round(u1 * 1000) / 1000, v1: Math.round(v1 * 1000) / 1000,"
+            + "    inputType: type || (tag === 'textarea' ? 'textarea' : 'text'),"
+            + "    inputMode: (el.getAttribute && el.getAttribute('inputmode')) || '',"
+            + "    enterKeyHint: (el.getAttribute && el.getAttribute('enterkeyhint')) || '',"
+            + "    multiline: tag === 'textarea' || ce"
+            + "  });"
+            + "};"
+            + "const scanRoot = (root, offX, offY, depth) => {"
+            + "  if (!root || depth > 4 || out.length >= 48 || visited >= 4000) return;"
+            + "  try {"
+            + "    const direct = root.querySelectorAll('input, textarea, [contenteditable], [role=\"textbox\"]');"
+            + "    for (let i = 0; i < direct.length && out.length < 48; i++) checkEl(direct[i], offX, offY);"
+            + "  } catch (_) {}"
+            + "  try {"
+            + "    const all = root.querySelectorAll('*');"
+            + "    for (let i = 0; i < all.length && visited < 4000 && out.length < 48; i++) {"
+            + "      visited++;"
+            + "      const node = all[i];"
+            + "      if (node.shadowRoot) scanRoot(node.shadowRoot, offX, offY, depth + 1);"
+            + "      else if (node.tagName === 'IFRAME') {"
+            + "        try {"
+            + "          const doc = node.contentDocument;"
+            + "          if (doc) {"
+            + "            const fr = node.getBoundingClientRect();"
+            + "            if (fr.width >= 4 && fr.height >= 4) scanRoot(doc, offX + fr.left, offY + fr.top, depth + 1);"
+            + "          }"
+            + "        } catch (_) {}"
+            + "      }"
+            + "    }"
+            + "  } catch (_) {}"
+            + "};"
+            + "scanRoot(document, 0, 0, 0);"
+            + "return JSON.stringify(out);"
+            + "} catch (_) { return '[]'; }"
             + "})()";
 
     private static final String INSTALL_FOCUS_OBSERVER_JS =
@@ -122,9 +216,9 @@ public final class VirtualWebViewHost {
             + "  if (!b || typeof b.onFocusChanged !== 'function') return;"
             + "  const info = " + INSPECT_EDITABLE_EXPR + ";"
             + "  if (info && info.editable) {"
-            + "    b.onFocusChanged(true, info.inputType || 'text', info.inputMode || '', info.enterKeyHint || '', Boolean(info.multiline));"
+            + "    b.onFocusChanged(true, info.inputType || 'text', info.inputMode || '', info.enterKeyHint || '', Boolean(info.multiline), info.rect ? JSON.stringify(info.rect) : '');"
             + "  } else {"
-            + "    b.onFocusChanged(false, '', '', '', false);"
+            + "    b.onFocusChanged(false, '', '', '', false, '');"
             + "  }"
             + "};"
             + "document.addEventListener('focusin', () => { clearTimeout(blurTimer); report(); }, true);"
@@ -185,6 +279,41 @@ public final class VirtualWebViewHost {
 
     public boolean isAttachedToActivity() {
         return attachedToActivity;
+    }
+
+    public JSONArray getLastEditableRects() {
+        return lastEditableRects;
+    }
+
+    public Context getPresentationContext() {
+        return presentationContext != null ? presentationContext : serviceContext;
+    }
+
+    /**
+     * Mounts an auxiliary headless WebView (such as the WebRTC Cast host) at index 0
+     * behind the opaque primary WebView inside the VirtualDisplay Presentation so
+     * Android keeps its timers, WebRTC peer connection, and canvas.captureStream alive
+     * even while MainActivity is backgrounded.
+     */
+    public void attachBackgroundWebView(WebView auxWebView) {
+        mainHandler.post(() -> {
+            if (released || auxWebView == null) return;
+            ensureInitialized();
+            if (!initialized || presentationRoot == null) return;
+            if (auxWebView.getParent() instanceof ViewGroup) {
+                ((ViewGroup) auxWebView.getParent()).removeView(auxWebView);
+            }
+            presentationRoot.addView(auxWebView, 0, new FrameLayout.LayoutParams(1, 1));
+        });
+    }
+
+    public void detachBackgroundWebView(WebView auxWebView) {
+        mainHandler.post(() -> {
+            if (auxWebView == null) return;
+            if (auxWebView.getParent() instanceof ViewGroup) {
+                ((ViewGroup) auxWebView.getParent()).removeView(auxWebView);
+            }
+        });
     }
 
     /** Ensure VirtualDisplay, Presentation, and WebView are initialized on the main thread. */
@@ -313,7 +442,7 @@ public final class VirtualWebViewHost {
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
                 focusProbeToken++;
-                emitInputFocus(false, "", "", "", false, false);
+                emitInputFocus(false, "", "", "", false, false, null);
                 if (isHttpUrl(url)) {
                     currentUrl = url;
                     String host = extractHost(url);
@@ -338,6 +467,7 @@ public final class VirtualWebViewHost {
                 installFocusObserver(view);
                 notifyMetadata();
                 scheduleRepaintNudges();
+                scheduleEditableRectsScan(180L, true);
                 CookieManager.getInstance().flush();
             }
 
@@ -490,6 +620,7 @@ public final class VirtualWebViewHost {
             }
             notifyMetadata();
             scheduleRepaintNudges();
+            scheduleEditableRectsScan(220L, true);
         });
     }
 
@@ -506,19 +637,51 @@ public final class VirtualWebViewHost {
                     );
                 } catch (Throwable ignored) {
                 }
-                emitInputFocus(false, "", "", "", false, false);
+                emitInputFocus(false, "", "", "", false, false, null);
                 return;
             }
             inputInjector.dispatch(webView, msg, vpWidth, vpHeight);
             if ("up".equals(kind)) {
                 scheduleTapFocusProbe();
+                scheduleEditableRectsScan(220L, false);
+            } else if ("wheel".equals(kind)) {
+                scheduleEditableRectsScan(240L, false);
             } else if ("keydown".equals(kind)) {
                 String key = msg != null ? msg.optString("key", "") : "";
                 if ("Enter".equals(key) || "Escape".equals(key)) {
                     scheduleKeyFocusProbe();
+                    scheduleEditableRectsScan(260L, false);
                 }
             }
         });
+    }
+
+    public void scheduleEditableRectsScan(long delayMs, boolean force) {
+        final int token = ++editableRectsToken;
+        mainHandler.postDelayed(() -> {
+            if (released || attachedToActivity || webView == null || token != editableRectsToken) return;
+            try {
+                webView.evaluateJavascript(INSPECT_EDITABLE_RECTS_JSON_JS, raw -> {
+                    if (released || attachedToActivity || webView == null || token != editableRectsToken) return;
+                    if (raw == null || "null".equals(raw)) return;
+                    try {
+                        String jsonStr = raw;
+                        if (jsonStr.length() >= 2 && jsonStr.charAt(0) == '"' && jsonStr.charAt(jsonStr.length() - 1) == '"') {
+                            jsonStr = new JSONObject("{\"v\":" + jsonStr + "}").optString("v", "[]");
+                        }
+                        if (!force && jsonStr.equals(lastEditableRectsJson)) return;
+                        JSONArray arr = new JSONArray(jsonStr);
+                        lastEditableRectsJson = jsonStr;
+                        lastEditableRects = arr;
+                        if (stateCallback != null) {
+                            stateCallback.onEditableRectsChanged(arr);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                });
+            } catch (Throwable ignored) {
+            }
+        }, Math.max(0L, delayMs));
     }
 
     private void installFocusObserver(WebView view) {
@@ -590,6 +753,7 @@ public final class VirtualWebViewHost {
                 String jsMode = "";
                 String jsHint = "";
                 boolean jsMulti = false;
+                JSONObject jsRect = null;
                 if (raw != null && !"null".equals(raw)) {
                     try {
                         // evaluateJavascript wraps string return values in JSON quotes.
@@ -604,17 +768,18 @@ public final class VirtualWebViewHost {
                             jsMode = info.optString("inputMode", "");
                             jsHint = info.optString("enterKeyHint", "");
                             jsMulti = info.optBoolean("multiline", false);
+                            jsRect = info.optJSONObject("rect");
                         }
                     } catch (Throwable ignored) {
                     }
                 }
 
                 if (jsEditable) {
-                    emitInputFocus(true, jsType.isEmpty() ? "text" : jsType, jsMode, jsHint, jsMulti, fromTap);
+                    emitInputFocus(true, jsType.isEmpty() ? "text" : jsType, jsMode, jsHint, jsMulti, fromTap, jsRect);
                 } else if (fNativeEditable) {
-                    emitInputFocus(true, fNativeType, "", "", fNativeMultiline, fromTap);
+                    emitInputFocus(true, fNativeType, "", "", fNativeMultiline, fromTap, null);
                 } else {
-                    emitInputFocus(false, "", "", "", false, false);
+                    emitInputFocus(false, "", "", "", false, false, null);
                     if (allowFollowUp) {
                         // Some sites (YouTube/Wikipedia/storefronts) open & focus a search input on click asynchronously.
                         mainHandler.postDelayed(() -> {
@@ -626,7 +791,7 @@ public final class VirtualWebViewHost {
             });
         } catch (Throwable ignored) {
             if (fNativeEditable) {
-                emitInputFocus(true, fNativeType, "", "", fNativeMultiline, fromTap);
+                emitInputFocus(true, fNativeType, "", "", fNativeMultiline, fromTap, null);
             }
         }
     }
@@ -637,7 +802,8 @@ public final class VirtualWebViewHost {
             String inputMode,
             String enterKeyHint,
             boolean multiline,
-            boolean forceBump
+            boolean forceBump,
+            JSONObject rect
     ) {
         String normType = editable ? (inputType != null ? inputType : "text") : "";
         String normMode = editable ? (inputMode != null ? inputMode : "") : "";
@@ -668,7 +834,8 @@ public final class VirtualWebViewHost {
                     editableInputMode,
                     editableEnterKeyHint,
                     editableMultiline,
-                    editableFocusSeq
+                    editableFocusSeq,
+                    editable ? rect : null
             );
         }
     }
@@ -680,11 +847,19 @@ public final class VirtualWebViewHost {
                 String inputType,
                 String inputMode,
                 String enterKeyHint,
-                boolean multiline
+                boolean multiline,
+                String rectJson
         ) {
             mainHandler.post(() -> {
                 if (released || attachedToActivity) return;
-                emitInputFocus(editable, inputType, inputMode, enterKeyHint, multiline, false);
+                JSONObject rect = null;
+                if (rectJson != null && !rectJson.isEmpty()) {
+                    try {
+                        rect = new JSONObject(rectJson);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                emitInputFocus(editable, inputType, inputMode, enterKeyHint, multiline, false, rect);
             });
         }
     }
@@ -712,7 +887,7 @@ public final class VirtualWebViewHost {
             frameTransport.setActive(false);
             inputInjector.reset();
             focusProbeToken++;
-            emitInputFocus(false, "", "", "", false, false);
+            emitInputFocus(false, "", "", "", false, false, null);
 
             webViewContext.setBaseContext(activity);
             webView.setVirtualPresentationMode(false);
@@ -762,6 +937,7 @@ public final class VirtualWebViewHost {
 
             frameTransport.setActive(streaming);
             scheduleRepaintNudges();
+            scheduleEditableRectsScan(200L, true);
 
             BridgeState.update(
                     null, null, null, null, false,

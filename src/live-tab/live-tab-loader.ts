@@ -36,6 +36,7 @@ export interface LiveTabStatus {
   readonly transport: LiveTabTransport | null;
   readonly remoteAvailable: boolean;
   readonly remoteBackend: RemoteBrowserBackend | null;
+  readonly remoteCastHost: boolean;
   readonly remoteUrl: string | null;
   readonly remoteSquareViewport: boolean;
   readonly remoteSquareSize: number;
@@ -209,6 +210,7 @@ export function createLazyLiveTabStickerHost(
     transport: null,
     remoteAvailable: false,
     remoteBackend: null,
+    remoteCastHost: false,
     remoteUrl: null,
     remoteSquareViewport: pendingRemoteSquare?.enabled ?? true,
     remoteSquareSize: pendingRemoteSquare?.size ?? 900,

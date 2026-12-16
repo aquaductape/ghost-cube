@@ -19,8 +19,8 @@ import { BURST, BURST_SECONDS, KICK, KICK_AXIS, OPENING_SECONDS, SNAP, burstAt, 
 import { CELEBRATE_ECHOES, CELEBRATE_SECONDS, celebrateAt } from './sequences/celebration';
 import type { CubeletView, Facing, FacingFrame, SliceView } from './console/console';
 import { createSliceShim, getCubeletViews, runInspectCube, upgradeCubeSlices } from './console/console-loader';
-import { randomStateScramble, solveGhostCube } from './puzzles/solver';
-import { prepareResetSolver, requestResetSolution } from './puzzles/reset-solver-client';
+import { compressParallelTwists, randomStateScrambleParallel, solveGhostCubeParallel, twistExecutionCost } from './puzzles/parallel-solver';
+import { prepareResetSolver, requestParallelScramble, requestResetSolution } from './puzzles/reset-solver-client';
 import type { BreakController, BreakInit, BreakSimulation } from './physics/break-loader';
 import { getBreakPhysics, loadBreakPhysics } from './physics/break-loader';
 import { getGhost2x2x3, loadGhost2x2x3 } from './puzzles/ghost2x2x3-loader';
@@ -76,7 +76,7 @@ type Queued =
   | { kind: 'move'; letter: string; turns: number; depth: number; wide: boolean; fast: boolean; scramble: boolean }   // notation, read against the view when played
   | { kind: 'twist'; twist: Twist; fast: boolean; scramble: boolean }
   | { kind: 'shift' }
-  | { kind: 'shuffle' }
+  | { kind: 'shuffle'; moves?: Twist[]; solving?: boolean }
   | { kind: 'undo' }
   | { kind: 'rewind'; resetView: boolean; solution?: Twist[]; solving?: boolean }
   | { kind: 'back'; twist: Twist; pace: number }   // a turn of a reset, played as a shuffle's, in `pace` of its time
@@ -94,45 +94,38 @@ interface Batch {
   resetView: boolean;
 }
 
+export const DEFAULT_SHUFFLE_SPEED = 114;       // ms per 90° shuffle turn (0.44 × 260ms)
+export const DEFAULT_RESET_START_SPEED = 114;   // ms per 90° starting reset turn (matches shuffle speed)
+export const TURN_SPEED_MIN = 10;               // ms per 90° turn
+export const TURN_SPEED_MAX = 300;              // ms per 90° turn
+
+export const DEFAULT_RESET_STEADY = 6;          // opening parallel steps held at resetStartSpeed
+export const RESET_STEADY_MIN = 1;
+export const RESET_STEADY_MAX = 20;
+
+export const DEFAULT_RESET_RAMP = 0.90;         // per-step multiplier after steady steps (lower = faster ramp)
+export const RESET_RAMP_MIN = 0.50;
+export const RESET_RAMP_MAX = 1.00;
+
+export const DEFAULT_RESET_FLOOR_RATIO = 0.68;  // minimum fraction of resetStartSpeed reached by the ramp
+export const RESET_FLOOR_RATIO_MIN = 0.10;
+export const RESET_FLOOR_RATIO_MAX = 1.00;
+export const RESET_SPEED_FLOOR_RATIO = DEFAULT_RESET_FLOOR_RATIO;
+export const RESET_LOCK_PACE = 1.25;            // pace multiplier for the final ghost lock-in shift
+
 const REWIND_CAP_MOVES = 24;
-const REWIND_SOLVE_AFTER = 24;   // turns: past it, solve rather than play back
+const REWIND_SOLVE_AFTER = 24;   // batch-rewind turns: past it, solve rather than play back
+const RESET_SOLVE_AFTER = 6;     // reset parallel steps: past it, invoke the parallel axial solver
 // Expected weight sum of 24 random moves (avg quarters^0.7 ≈ 1.21) + 1 align shift.
 const REWIND_MAX_WEIGHT = REWIND_CAP_MOVES * 1.21 + 0.62;
 const moveWeight = (twist: Twist): number => Math.max(0.5, Math.abs(twist.angle) / QUARTER) ** 0.7;
 const isLayerTurn = (twist: Twist): boolean => twist.signs.some(Boolean) && Math.abs(twist.angle) >= QUARTER - 0.1;
-// How quickly a reset plays its turns, in parts of the time a shuffle gives
-// each. One of fewer than RESET_STEADY turns plays them as a shuffle does.
-// A longer one holds a steady pace for its first RESET_STEADY turns, then
-// speeds up, each turn taking RESET_RAMP of the time of the one before, down
-// to RESET_FLOOR of the steady pace.
-const RESET_STEADY = 12;
-const RESET_RAMP = 0.88;
-const RESET_FLOOR = 0.3 / 0.55;
-const resetShape = (turn: number): number =>
-  turn < RESET_STEADY ? 1 : Math.max(RESET_FLOOR, RESET_RAMP ** (turn - RESET_STEADY + 1));
-// The steady pace is RESET_PACE from RESET_FULL turns on. Between, it eases
-// in from a shuffle's, so that a turn more never makes a reset end sooner:
-// on average each adds a few milliseconds, from the time 11 turns take at a
-// shuffle's pace to the time RESET_FULL take at RESET_PACE. Reckoned in
-// quarter turns of a shuffle's time, for its usual two quarter turns to one
-// half, and a frame or so between one turn and the next.
-const RESET_PACE = 0.55;
-const RESET_FULL = 24;
-const AVERAGE_TURN = (2 + 2 ** 0.7) / 3;
-const BETWEEN_TURNS = 0.08;
-const shapeOf = (turns: number): number => {
-  let sum = 0;
-  for (let i = 0; i < turns; i++) sum += resetShape(i);
-  return sum;
-};
-const resetSteady = (turns: number): number => {
-  if (turns < RESET_STEADY) return 1;
-  if (turns >= RESET_FULL) return RESET_PACE;
-  const short = (RESET_STEADY - 1) * (AVERAGE_TURN + BETWEEN_TURNS);
-  const full = RESET_PACE * AVERAGE_TURN * shapeOf(RESET_FULL) + BETWEEN_TURNS * RESET_FULL;
-  const target = short + (full - short) * (turns - RESET_STEADY + 1) / (RESET_FULL - RESET_STEADY + 1);
-  return (target - BETWEEN_TURNS * turns) / (AVERAGE_TURN * shapeOf(turns));
-};
+// Purdubik-style high-speed reset ramp, relative to `resetStartSpeed`.
+// Holds `resetStartSpeed` for the first `resetSteady` parallel steps, then
+// accelerates by `resetRamp` per step down to `resetFloorRatio` of the
+// starting time, with zero dead frames between turns.
+export const resetShape = (turn: number, steady: number, ramp: number, floor: number): number =>
+  turn < steady ? 1 : Math.max(floor, ramp ** (turn - steady + 1));
 
 // 3D rotation-plane dial state for face-on / oblique layer drags: tracks the
 // pointer ray's exact unwrapped angle in the turning layer's plane so curving
@@ -302,7 +295,12 @@ export class GhostCube extends EventTarget {
   #homeView: Mat3;
   view: Mat3;
   explode = 0;
-  speed = 260;   // milliseconds per quarter turn
+  speed = 260;                                    // milliseconds per quarter turn
+  shuffleSpeed = DEFAULT_SHUFFLE_SPEED;           // ms per 90° shuffle turn
+  resetStartSpeed = DEFAULT_RESET_START_SPEED;    // ms per 90° starting reset turn
+  resetSteady = DEFAULT_RESET_STEADY;             // parallel steps held at resetStartSpeed before ramping
+  resetRamp = DEFAULT_RESET_RAMP;                 // per-step multiplier after resetSteady
+  resetFloorRatio = DEFAULT_RESET_FLOOR_RATIO;    // minimum fraction of resetStartSpeed reached by the ramp
   // For showing off, as the story does. With `flair`, a turn is a whip: drawn
   // back before it goes and carried past before it settles, the pieces
   // parting to let it through and clacking shut after. With `lively`, the
@@ -416,6 +414,11 @@ export class GhostCube extends EventTarget {
     }).observe(svg);
     const frame = (now: number) => { this.#tick(now); requestAnimationFrame(frame); };
     requestAnimationFrame(frame);
+    // Pre-warm the parallel axial solver worker shortly after boot so both
+    // WCA parallel shuffles and parallel resets start without table-build lag.
+    if (this.puzzle.is3x3) {
+      window.setTimeout(() => { if (this.puzzle.is3x3) prepareResetSolver(); }, 300);
+    }
   }
 
   get puzzle(): Puzzle { return this.#puzzle; }
@@ -813,12 +816,13 @@ export class GhostCube extends EventTarget {
   }
 
   // Play everything backwards to solved using easeInOutCubic, quickened to
-  // take no longer than 24 moves would; over 24 moves it solves via a
-  // shortest Ghost Cube algorithm instead. With `resetView` it is a reset:
-  // each turn plays on its own, timed as a shuffle's (from 12 turns, easing
-  // quicker and speeding up after the 12th), the view and size then glide
-  // home, and nothing interrupts it. With `interrupt`, cancels
-  // queued/in-flight moves first.
+  // take no longer than 24 moves would; over 24 moves it solves via the
+  // parallel axial Ghost Cube solver instead. With `resetView` it is a
+  // Purdubik-style parallel reset: opposite/disjoint layers on the same axis
+  // turn simultaneously (via the 3×3 parallel axial solver or same-axis
+  // history compression for any puzzle size) with zero dead frames between
+  // turns, then the view and size glide home, and nothing interrupts it.
+  // With `interrupt`, cancels queued/in-flight moves first.
   rewind({ resetView = false, interrupt = false } = {}): this {
     if (this.#celebrating || this.#resetting || this.#broken) return this;
     // Back to the view as well: that is a reset, and plays through.
@@ -1009,8 +1013,8 @@ export class GhostCube extends EventTarget {
   // The end of a reset: solved, so all the way back to the view it starts in.
   #home(): void {
     this.#homeView = this.views.cube;
-    this.#glideTo(this.#homeView);
-    this.zoomTo(1);
+    this.#glideTo(this.#homeView, 450);
+    this.zoomTo(1, 450);
   }
 
   // Glide to `target`, the way up it spins about pointing on the screen as it
@@ -1625,18 +1629,39 @@ export class GhostCube extends EventTarget {
     this.#changed(source);
   }
 
-  // Each turn of a shuffle plays on its own, quickly, eased in and out.
-  // A shuffle plays a random-state scramble (see randomStateScramble): the
-  // corners and edges end in a state drawn at random, every one alike
-  // likely, as a WCA competition's scrambles leave a 3x3x3, wherever they
-  // started.
-  #startShuffle(): void {
+  // Prepare a 3×3 Parallel Axial WCA random-state scramble off the main thread
+  // via the shared solver worker before starting the shuffle queue.
+  #prepareShuffle(item: Extract<Queued, { kind: 'shuffle' }>): boolean {
+    if (item.solving) return false;
+    if (item.moves || !this.puzzle.is3x3) return true;
+    const pending = requestParallelScramble(this.puzzle);
+    if (!pending) {
+      item.moves = randomStateScrambleParallel(this.puzzle);
+      return true;
+    }
+    item.solving = true;
+    void pending.then((moves) => {
+      if (this.#queue[0] !== item) return;
+      item.moves = moves;
+      item.solving = false;
+    }, () => {
+      // The worker client disables a failed worker. The next tick uses the local solver.
+      if (this.#queue[0] === item) item.solving = false;
+    });
+    return false;
+  }
+
+  // Each turn of a shuffle plays quickly, eased in and out with zero dead frames.
+  // For 3×3, a shuffle plays a WCA Regulation 4b3 random-state scramble using
+  // Purdubik-style parallel axial turns: corners and edges end in an exact
+  // uniformly random reachable state (>= 2 moves from solved) in ~17 parallel steps.
+  #startShuffle(now: number, precomputed?: Twist[]): void {
     this.#clearShuffle();
     this.#earlier.push(...this.history.splice(0));
     const moves: Twist[] = [];
     if (!this.puzzle.aligned) moves.push(this.#shiftTwist());
     if (this.puzzle.is3x3) {
-      moves.push(...randomStateScramble(this.puzzle));
+      moves.push(...(precomputed ?? randomStateScrambleParallel(this.puzzle)));
     } else if (this.puzzle.isCuboid) {
       const modCuboid = getGhost2x2x3();
       if (modCuboid) moves.push(...modCuboid.scrambleCuboid(this.puzzle));
@@ -1649,19 +1674,35 @@ export class GhostCube extends EventTarget {
     }
     this.#queue.unshift(...moves.map((twist): Queued => ({ kind: 'twist', twist, fast: true, scramble: true })));
     this.#changed('scramble');
+    this.#next(now);
+  }
+
+  // Reverse a recorded twist history for reset and compress consecutive moves
+  // on the same axis into simultaneous parallel multi-layer turns (works on
+  // 3×3 as well as 2×2, 4×4, 5×5, and arbitrary cuboids).
+  #reversedResetMoves(all: readonly Twist[]): Twist[] {
+    const reversed = all
+      .filter((tw) => tw.signs.some(Boolean))
+      .reverse()
+      .map((tw) => ({ ...tw, angle: -tw.angle }));
+    return compressParallelTwists(this.puzzle, reversed);
   }
 
   #prepareRewind(item: Extract<Queued, { kind: 'rewind' }>): boolean {
     if (item.solving) return false;
     if (item.solution || !this.puzzle.is3x3 || this.puzzle.isSolved()) return true;
     const all = [...this.#earlier, ...this.history];
-    if (all.length && all.filter(isLayerTurn).length <= REWIND_SOLVE_AFTER) return true;
+    if (item.resetView) {
+      if (all.length && this.#reversedResetMoves(all).filter(isLayerTurn).length <= RESET_SOLVE_AFTER) return true;
+    } else if (all.length && all.filter(isLayerTurn).length <= REWIND_SOLVE_AFTER) {
+      return true;
+    }
 
-    // Keep this item at the head of the queue until its solution is ready.
+    // Keep this item at the head of the queue until the parallel axial solution is ready.
     // Reset, size changes, and interrupting rewinds can discard the item.
     const pending = requestResetSolution(this.puzzle);
     if (!pending) {
-      item.solution = solveGhostCube(this.puzzle);
+      item.solution = solveGhostCubeParallel(this.puzzle);
       return true;
     }
     item.solving = true;
@@ -1688,25 +1729,41 @@ export class GhostCube extends EventTarget {
       return;
     }
     let moves: Twist[];
+    if (resetView) {
+      const historyMoves = all.length ? this.#reversedResetMoves(all) : null;
+      if (solution) {
+        const solvedMoves: Twist[] = [];
+        if (!this.puzzle.aligned) solvedMoves.push(this.#shiftTwist());
+        solvedMoves.push(...solution);
+        solvedMoves.push({ axis: 1, signs: this.puzzle.outerSigns(-1, -1), viewSign: 1, angle: -this.puzzle.ghost });
+        const solvedCost = twistExecutionCost(solvedMoves);
+        const historyCost = historyMoves ? twistExecutionCost(historyMoves) : Infinity;
+        // Prefer the parallel axial solution whenever it is faster or within 5% of
+        // parallel-compressed history (maximizing simultaneous opposite-face turns).
+        moves = solvedCost <= historyCost * 1.05 ? solvedMoves : historyMoves!;
+      } else {
+        moves = historyMoves ?? [];
+      }
+      // Play each parallel turn starting from `resetStartSpeed`, accelerating
+      // after `resetSteady` steps by `resetRamp` down to `resetFloorRatio` with
+      // zero dead frames between steps, and a crisp mechanical beat for the final ghost lock-in.
+      const steady = Math.round(clamp(this.resetSteady, RESET_STEADY_MIN, RESET_STEADY_MAX));
+      const ramp = clamp(this.resetRamp, RESET_RAMP_MIN, RESET_RAMP_MAX);
+      const floor = clamp(this.resetFloorRatio, RESET_FLOOR_RATIO_MIN, RESET_FLOOR_RATIO_MAX);
+      const pace = (tw: Twist, i: number) =>
+        i === moves.length - 1 && !isLayerTurn(tw) ? RESET_LOCK_PACE : resetShape(i, steady, ramp, floor);
+      this.#queue.unshift(...moves.map((twist, i): Queued => ({ kind: 'back', twist, pace: pace(twist, i) })), { kind: 'home' });
+      this.#changed('reset');
+      this.#next(now);
+      return;
+    }
     if (solution) {
       moves = [];
       if (!this.puzzle.aligned) moves.push(this.#shiftTwist());
       moves.push(...solution);
       moves.push({ axis: 1, signs: this.puzzle.outerSigns(-1, -1), viewSign: 1, angle: -this.puzzle.ghost });
     } else {
-      const relevant = resetView ? all.filter((tw) => tw.signs.some(Boolean)) : all;
-      moves = relevant.reverse().map((tw) => ({ ...tw, angle: -tw.angle }));
-    }
-    if (resetView) {
-      // A reset plays its turns one by one, timed as a shuffle's are (a
-      // long one quicker, and quicker still after the first few: see
-      // resetSteady), then brings the view home.
-      const turns = moves.filter(isLayerTurn).length;
-      const steady = resetSteady(turns);
-      const pace = (i: number) => (turns < RESET_STEADY ? 1 : steady * resetShape(i));
-      this.#queue.unshift(...moves.map((twist, i): Queued => ({ kind: 'back', twist, pace: pace(i) })), { kind: 'home' });
-      this.#changed('undo');
-      return;
+      moves = all.reverse().map((tw) => ({ ...tw, angle: -tw.angle }));
     }
     this.#startBatch(now, moves, null, 'undo', false, true);
   }
@@ -1714,24 +1771,28 @@ export class GhostCube extends EventTarget {
   // Start playing the next thing in the queue.
   #next(now: number): void {
     const item = this.#queue[0];
-    if (!item || (item.kind === 'rewind' && !this.#prepareRewind(item))) return;
+    if (
+      !item
+      || (item.kind === 'shuffle' && !this.#prepareShuffle(item))
+      || (item.kind === 'rewind' && !this.#prepareRewind(item))
+    ) return;
     this.#queue.shift();
-    let twist: Twist, fast = false, scramble = false, undo = false, pace = 1;
+    let twist: Twist, fast = false, scramble = false, undo = false, isReset = false, pace = 1;
     switch (item.kind) {
       case 'shuffle':
-        this.#startShuffle();
+        this.#startShuffle(now, item.moves);
         return;
       case 'rewind':
         this.#startRewind(now, item.resetView, item.solution);
         return;
       case 'back':
         twist = item.twist;
-        fast = undo = true;
+        fast = undo = isReset = true;
         pace = item.pace;
         break;
       case 'home':
         this.#home();
-        this.#changed('undo');
+        this.#changed('reset');
         return;
       case 'undo': {
         const last = this.history.pop();
@@ -1762,13 +1823,18 @@ export class GhostCube extends EventTarget {
     }
     const quarters = Math.max(0.5, Math.abs(twist.angle) / QUARTER);
     const express = this.flair && !fast;
+    const baseMs = isReset
+      ? clamp(this.resetStartSpeed, TURN_SPEED_MIN, TURN_SPEED_MAX) * pace
+      : scramble
+        ? clamp(this.shuffleSpeed, TURN_SPEED_MIN, TURN_SPEED_MAX)
+        : (fast ? 0.44 : 1) * pace * this.speed;
     this.#active = { ...twist, angle: 0 };
     this.#motion = {
       from: 0, to: twist.angle, start: now, easing: express ? ease.whip : ease.inOut,
       record: undo ? null : scramble ? this.#earlier : this.history,
-      duration: (fast ? 0.44 : 1) * pace * this.speed * quarters ** 0.7,
+      duration: baseMs * quarters ** 0.7,
       flair: express,
-      source: undo ? 'undo' : scramble ? 'scramble' : 'player',
+      source: isReset ? 'reset' : undo ? 'undo' : scramble ? 'scramble' : 'player',
     };
   }
 
@@ -1977,13 +2043,28 @@ export class GhostCube extends EventTarget {
         if (this.puzzle.aligned !== wasAligned) this.#changed(batch.source);
       }
       this.#dirty = true;
-    } else if (this.#motion && this.#active) {
+    } else while (this.#motion && this.#active) {
       const { from, to, start, duration, easing, record, flair, source } = this.#motion;
-      const t = clamp((now - start) / duration, 0, 1);
+      const t = duration > 0 ? clamp((now - start) / duration, 0, 1) : 1;
       this.#active.angle = t >= 1 ? to : from + (to - from) * easing(t);
       this.#dirty = true;
       if (flair) parted = 0.045 * Math.sin(Math.PI * t) ** 2;
-      if (t >= 1) this.#finish(this.#active, record, source);
+      if (t < 1) break;
+      const endedAt = Math.min(now, start + duration);
+      const wasReset = source === 'reset';
+      const wasScramble = source === 'scramble';
+      this.#finish(this.#active, record, source);
+      // Chain consecutive reset or scramble turns with zero dead frames
+      // (sub-frame carryover) like a synchronized axial motion controller.
+      const next = this.#queue[0];
+      if (
+        (wasReset && next && (next.kind === 'back' || next.kind === 'home'))
+        || (wasScramble && next && next.kind === 'twist' && next.scramble)
+      ) {
+        this.#next(endedAt);
+        continue;
+      }
+      break;
     }
     // A reset is over once its moves are played and the view is home, at its first size.
     if (this.#resetting && !this.#batch && !this.#active && !this.#queue.length && !this.#viewMotion && !this.#zooming) this.#resetting = false;

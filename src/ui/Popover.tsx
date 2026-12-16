@@ -33,19 +33,23 @@ export const Popover: ParentComponent<PopoverProps> = (props) => {
     if (isMobile && currentMobilePlacement === 'bottom') {
       el.style.left = `${margin}px`;
       el.style.top = '';
-      el.style.bottom = `${margin}px`;
+      el.style.bottom = `calc(${margin}px + var(--kb-inset, 0px))`;
     } else {
       el.style.bottom = '';
       const anchorRect = anchor.getBoundingClientRect();
       const navRect = anchor.closest('nav')?.getBoundingClientRect();
       const popWidth = el.offsetWidth;
       const popHeight = el.offsetHeight;
+      const vv = window.visualViewport;
+      const notZoomed = !vv || vv.scale <= 1.01;
+      const visTop = vv && notZoomed ? Math.max(0, vv.offsetTop) : 0;
+      const visBottom = vv && notZoomed ? Math.min(window.innerHeight, vv.offsetTop + vv.height) : window.innerHeight;
 
       // Sit cleanly above the entire nav bar (never overlapping its upper saved-colors row).
       const topEdge = navRect ? Math.min(anchorRect.top, navRect.top) : anchorRect.top;
       let top = topEdge - popHeight - gap;
-      if (top < margin) {
-        top = Math.min(window.innerHeight - popHeight - margin, (navRect?.bottom ?? anchorRect.bottom) + gap);
+      if (top < visTop + margin) {
+        top = Math.min(visBottom - popHeight - margin, (navRect?.bottom ?? anchorRect.bottom) + gap);
       }
       const desiredLeft = anchorRect.left + anchorRect.width / 2 - popWidth / 2;
       const left = clamp(desiredLeft, margin, Math.max(margin, window.innerWidth - popWidth - margin));
@@ -92,9 +96,12 @@ export const Popover: ParentComponent<PopoverProps> = (props) => {
     const ro = new ResizeObserver(position);
     if (hostEl) ro.observe(hostEl);
 
+    const vv = window.visualViewport;
     document.addEventListener('pointerdown', onOutsidePointerDown, true);
     window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('resize', position);
+    vv?.addEventListener('resize', position);
+    vv?.addEventListener('scroll', position);
 
     return () => {
       cancelAnimationFrame(raf);
@@ -102,6 +109,8 @@ export const Popover: ParentComponent<PopoverProps> = (props) => {
       document.removeEventListener('pointerdown', onOutsidePointerDown, true);
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('resize', position);
+      vv?.removeEventListener('resize', position);
+      vv?.removeEventListener('scroll', position);
       requestAnimationFrame(() => window.dispatchEvent(new Event('ghost-overlay-layout')));
     };
   });

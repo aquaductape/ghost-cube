@@ -6,6 +6,23 @@ import type { VoidComponent } from 'solid-js';
 import { Portal } from '@solidjs/web';
 import { ORBIT_MODES, PICK_MODES } from '../controls';
 import type { ControlSettings } from '../controls';
+import {
+  DEFAULT_RESET_FLOOR_RATIO,
+  DEFAULT_RESET_RAMP,
+  DEFAULT_RESET_START_SPEED,
+  DEFAULT_RESET_STEADY,
+  DEFAULT_SHUFFLE_SPEED,
+  RESET_FLOOR_RATIO_MAX,
+  RESET_FLOOR_RATIO_MIN,
+  RESET_LOCK_PACE,
+  RESET_RAMP_MAX,
+  RESET_RAMP_MIN,
+  RESET_STEADY_MAX,
+  RESET_STEADY_MIN,
+  TURN_SPEED_MAX,
+  TURN_SPEED_MIN,
+  resetShape,
+} from '../cube';
 import type { GhostCube } from '../cube';
 import { add, mat3, scale, sub } from '../math';
 import type { Vec2, Vec3 } from '../math';
@@ -19,9 +36,28 @@ const PICK_KEY = 'ghost-cube-dev-pick';
 const AXES_KEY = 'ghost-cube-dev-axes';
 const PAINT_KEY = 'ghost-cube-dev-paint';
 const CUBIE_IDS_KEY = 'ghost-cube-dev-cubie-ids';
+const SHUFFLE_SPEED_KEY = 'ghost-cube-dev-shuffle-speed';
+const RESET_START_SPEED_KEY = 'ghost-cube-dev-reset-start-speed';
+const RESET_STEADY_KEY = 'ghost-cube-dev-reset-steady';
+const RESET_RAMP_KEY = 'ghost-cube-dev-reset-ramp';
+const RESET_FLOOR_KEY = 'ghost-cube-dev-reset-floor';
 const INPUT_LOG_MAX = 200;
 const AXIS_REACH = 2.7;
 const NS = 'http://www.w3.org/2000/svg';
+
+// Empirical 3×3 averages for live turn-duration estimates in the Dev panel.
+const SHUFFLE_EST_STEPS = 17.0;       // avg parallel axial steps for WCA random-state scramble
+const SHUFFLE_EST_WEIGHT = 1.28;      // avg quarters^0.7 across parallel axial scramble steps
+const SHUFFLE_EST_SOLVE_MS = 25;      // avg off-thread worker scramble solve time
+const RESET_EST_SINGLE_STEPS = 17.0;  // avg parallel steps after 1 parallel shuffle
+const RESET_EST_FULL_STEPS = 24.5;    // avg parallel steps from a full multi-shuffle scramble
+const RESET_EST_WEIGHT = 1.28;        // avg quarters^0.7 across parallel axial steps
+const GHOST_SHIFT_WEIGHT = 0.5 ** 0.7;
+const RESET_EST_SOLVE_MS = 66;
+
+function formatEstMs(ms: number): string {
+  return ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)} s`;
+}
 
 const CUBIE_FILTER_OPTIONS: readonly {
   readonly value: PieceKind | null;
@@ -104,8 +140,29 @@ function readFlag(key: string): boolean {
   try { return localStorage.getItem(key) === 'on'; } catch { return false; }
 }
 
+function clampStep(value: number, min: number, max: number, decimals: number): number {
+  const clamped = Math.min(max, Math.max(min, value));
+  const scale = 10 ** decimals;
+  return Math.round(clamped * scale) / scale;
+}
+
+function readClampedNum(key: string, min: number, max: number, decimals: number, fallback: number): number {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw !== null && raw !== '') {
+      const n = Number(raw);
+      if (Number.isFinite(n)) return clampStep(n, min, max, decimals);
+    }
+  } catch { /* ignore */ }
+  return fallback;
+}
+
 function writeStore(key: string, value: string): void {
   try { localStorage.setItem(key, value); } catch { /* ignore */ }
+}
+
+function removeStore(key: string): void {
+  try { localStorage.removeItem(key); } catch { /* ignore */ }
 }
 
 interface ModePickerProps<K extends string> {
@@ -149,15 +206,30 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
   const app = useContext(AppContext);
   const initOrbit = readMode(ORBIT_KEY, ORBIT_MODES, props.settings.orbitMode);
   const initPick = readMode(PICK_KEY, PICK_MODES, props.settings.pickMode);
+  const initShuffleSpeed = readClampedNum(SHUFFLE_SPEED_KEY, TURN_SPEED_MIN, TURN_SPEED_MAX, 0, props.cube.shuffleSpeed);
+  const initResetStartSpeed = readClampedNum(RESET_START_SPEED_KEY, TURN_SPEED_MIN, TURN_SPEED_MAX, 0, props.cube.resetStartSpeed);
+  const initResetSteady = readClampedNum(RESET_STEADY_KEY, RESET_STEADY_MIN, RESET_STEADY_MAX, 0, props.cube.resetSteady);
+  const initResetRamp = readClampedNum(RESET_RAMP_KEY, RESET_RAMP_MIN, RESET_RAMP_MAX, 2, props.cube.resetRamp);
+  const initResetFloor = readClampedNum(RESET_FLOOR_KEY, RESET_FLOOR_RATIO_MIN, RESET_FLOOR_RATIO_MAX, 2, props.cube.resetFloorRatio);
 
   // Sync persisted dev modes synchronously before first user interaction.
   props.settings.orbitMode = initOrbit;
   if (initOrbit === 'reset') props.cube.resetSpinUp();
   props.settings.pickMode = initPick;
+  props.cube.shuffleSpeed = initShuffleSpeed;
+  props.cube.resetStartSpeed = initResetStartSpeed;
+  props.cube.resetSteady = initResetSteady;
+  props.cube.resetRamp = initResetRamp;
+  props.cube.resetFloorRatio = initResetFloor;
 
   const [open, setOpen] = createSignal(false);
   const [orbitMode, setOrbitMode] = createSignal(initOrbit);
   const [pickMode, setPickMode] = createSignal(initPick);
+  const [shuffleSpeed, setShuffleSpeed] = createSignal(initShuffleSpeed);
+  const [resetStartSpeed, setResetStartSpeed] = createSignal(initResetStartSpeed);
+  const [resetSteady, setResetSteady] = createSignal(initResetSteady);
+  const [resetRamp, setResetRamp] = createSignal(initResetRamp);
+  const [resetFloor, setResetFloor] = createSignal(initResetFloor);
   const [showAxes, setShowAxes] = createSignal(readFlag(AXES_KEY));
   const [showPaint, setShowPaint] = createSignal(readFlag(PAINT_KEY));
   const [showCubieIds, setShowCubieIds] = createSignal(readFlag(CUBIE_IDS_KEY));
@@ -192,6 +264,75 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
     writeStore(PICK_KEY, mode);
     setPickMode(mode);
   };
+  const applyShuffleSpeed = (ms: number): void => {
+    const next = clampStep(ms, TURN_SPEED_MIN, TURN_SPEED_MAX, 0);
+    props.cube.shuffleSpeed = next;
+    if (next === DEFAULT_SHUFFLE_SPEED) removeStore(SHUFFLE_SPEED_KEY);
+    else writeStore(SHUFFLE_SPEED_KEY, String(next));
+    setShuffleSpeed(next);
+  };
+  const applyResetStartSpeed = (ms: number): void => {
+    const next = clampStep(ms, TURN_SPEED_MIN, TURN_SPEED_MAX, 0);
+    props.cube.resetStartSpeed = next;
+    if (next === DEFAULT_RESET_START_SPEED) removeStore(RESET_START_SPEED_KEY);
+    else writeStore(RESET_START_SPEED_KEY, String(next));
+    setResetStartSpeed(next);
+  };
+  const applyResetSteady = (turns: number): void => {
+    const next = clampStep(turns, RESET_STEADY_MIN, RESET_STEADY_MAX, 0);
+    props.cube.resetSteady = next;
+    if (next === DEFAULT_RESET_STEADY) removeStore(RESET_STEADY_KEY);
+    else writeStore(RESET_STEADY_KEY, String(next));
+    setResetSteady(next);
+  };
+  const applyResetRamp = (factor: number): void => {
+    const next = clampStep(factor, RESET_RAMP_MIN, RESET_RAMP_MAX, 2);
+    props.cube.resetRamp = next;
+    if (next === DEFAULT_RESET_RAMP) removeStore(RESET_RAMP_KEY);
+    else writeStore(RESET_RAMP_KEY, next.toFixed(2));
+    setResetRamp(next);
+  };
+  const applyResetFloor = (ratio: number): void => {
+    const next = clampStep(ratio, RESET_FLOOR_RATIO_MIN, RESET_FLOOR_RATIO_MAX, 2);
+    props.cube.resetFloorRatio = next;
+    if (next === DEFAULT_RESET_FLOOR_RATIO) removeStore(RESET_FLOOR_KEY);
+    else writeStore(RESET_FLOOR_KEY, next.toFixed(2));
+    setResetFloor(next);
+  };
+  const resetTurnSpeeds = (): void => {
+    applyShuffleSpeed(DEFAULT_SHUFFLE_SPEED);
+    applyResetStartSpeed(DEFAULT_RESET_START_SPEED);
+    applyResetSteady(DEFAULT_RESET_STEADY);
+    applyResetRamp(DEFAULT_RESET_RAMP);
+    applyResetFloor(DEFAULT_RESET_FLOOR_RATIO);
+  };
+  const effectiveResetFloorMs = (): number =>
+    Math.round(resetStartSpeed() * (resetRamp() >= 1 ? 1 : resetFloor()));
+  const estShuffleMs = (): number =>
+    Math.round(shuffleSpeed() * (SHUFFLE_EST_STEPS * SHUFFLE_EST_WEIGHT + GHOST_SHIFT_WEIGHT) + SHUFFLE_EST_SOLVE_MS);
+  const estResetMs = (steps: number): number => {
+    const start = resetStartSpeed();
+    const steady = resetSteady();
+    const ramp = resetRamp();
+    const floor = resetFloor();
+    const whole = Math.floor(steps);
+    const frac = steps - whole;
+    let mult = 0;
+    for (let i = 0; i < whole; i++) {
+      mult += resetShape(i, steady, ramp, floor) * RESET_EST_WEIGHT;
+    }
+    if (frac > 0) {
+      mult += frac * resetShape(whole, steady, ramp, floor) * RESET_EST_WEIGHT;
+    }
+    mult += RESET_LOCK_PACE * GHOST_SHIFT_WEIGHT;
+    return Math.round(start * mult + RESET_EST_SOLVE_MS);
+  };
+  const turnSpeedsAtDefaults = (): boolean =>
+    shuffleSpeed() === DEFAULT_SHUFFLE_SPEED
+    && resetStartSpeed() === DEFAULT_RESET_START_SPEED
+    && resetSteady() === DEFAULT_RESET_STEADY
+    && resetRamp() === DEFAULT_RESET_RAMP
+    && resetFloor() === DEFAULT_RESET_FLOOR_RATIO;
 
   let axesSvgEl: SVGSVGElement | undefined;
   let idsSvgEl: SVGSVGElement | undefined;
@@ -211,12 +352,46 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
       props.settings.pickMode = nextPick;
       setPickMode(nextPick);
 
+      const nextShuffleSpeed = readClampedNum(SHUFFLE_SPEED_KEY, TURN_SPEED_MIN, TURN_SPEED_MAX, 0, DEFAULT_SHUFFLE_SPEED);
+      props.cube.shuffleSpeed = nextShuffleSpeed;
+      setShuffleSpeed(nextShuffleSpeed);
+
+      const nextResetStartSpeed = readClampedNum(RESET_START_SPEED_KEY, TURN_SPEED_MIN, TURN_SPEED_MAX, 0, DEFAULT_RESET_START_SPEED);
+      props.cube.resetStartSpeed = nextResetStartSpeed;
+      setResetStartSpeed(nextResetStartSpeed);
+
+      const nextResetSteady = readClampedNum(RESET_STEADY_KEY, RESET_STEADY_MIN, RESET_STEADY_MAX, 0, DEFAULT_RESET_STEADY);
+      props.cube.resetSteady = nextResetSteady;
+      setResetSteady(nextResetSteady);
+
+      const nextResetRamp = readClampedNum(RESET_RAMP_KEY, RESET_RAMP_MIN, RESET_RAMP_MAX, 2, DEFAULT_RESET_RAMP);
+      props.cube.resetRamp = nextResetRamp;
+      setResetRamp(nextResetRamp);
+
+      const nextResetFloor = readClampedNum(RESET_FLOOR_KEY, RESET_FLOOR_RATIO_MIN, RESET_FLOOR_RATIO_MAX, 2, DEFAULT_RESET_FLOOR_RATIO);
+      props.cube.resetFloorRatio = nextResetFloor;
+      setResetFloor(nextResetFloor);
+
       setShowAxes(readFlag(AXES_KEY));
       setShowPaint(readFlag(PAINT_KEY));
       setShowCubieIds(readFlag(CUBIE_IDS_KEY));
     };
     const onStorage = (event: StorageEvent): void => {
-      if (!event.key || [ORBIT_KEY, PICK_KEY, AXES_KEY, PAINT_KEY, CUBIE_IDS_KEY].includes(event.key)) {
+      if (
+        !event.key
+        || [
+          ORBIT_KEY,
+          PICK_KEY,
+          AXES_KEY,
+          PAINT_KEY,
+          CUBIE_IDS_KEY,
+          SHUFFLE_SPEED_KEY,
+          RESET_START_SPEED_KEY,
+          RESET_STEADY_KEY,
+          RESET_RAMP_KEY,
+          RESET_FLOOR_KEY,
+        ].includes(event.key)
+      ) {
         syncFromStorage();
       }
     };
@@ -843,6 +1018,160 @@ export const DevPanel: VoidComponent<DevPanelProps> = (props) => {
                 </div>
               )}
             </Show>
+          </details>
+
+          <details class="group/sec mt-[8px] pt-[7px] border-t border-dashed border-line">
+            <summary class={summaryCls}>Turn speeds</summary>
+            <div class="grid gap-[8px]">
+              <label class="grid gap-[3px]">
+                <div class="flex items-center justify-between gap-[8px]">
+                  <span class="text-muted">Shuffle turn</span>
+                  <span class="font-mono tabular-nums">{shuffleSpeed()} ms</span>
+                </div>
+                <input
+                  id="dev-shuffle-speed"
+                  type="range"
+                  min={TURN_SPEED_MIN}
+                  max={TURN_SPEED_MAX}
+                  step={1}
+                  value={shuffleSpeed()}
+                  class="w-full m-0 accent-[#d9822b] cursor-pointer"
+                  onInput={(e) => applyShuffleSpeed(Number(e.currentTarget.value))}
+                />
+              </label>
+
+              <label class="grid gap-[3px]">
+                <div class="flex items-center justify-between gap-[8px]">
+                  <span class="text-muted">Reset start turn</span>
+                  <span class="font-mono tabular-nums">
+                    {resetStartSpeed()} ms
+                    <span class="text-muted">
+                      {resetRamp() >= 1 || resetFloor() >= 1 ? ' (flat)' : ` → ${effectiveResetFloorMs()} ms`}
+                    </span>
+                  </span>
+                </div>
+                <input
+                  id="dev-reset-start-speed"
+                  type="range"
+                  min={TURN_SPEED_MIN}
+                  max={TURN_SPEED_MAX}
+                  step={1}
+                  value={resetStartSpeed()}
+                  class="w-full m-0 accent-[#d9822b] cursor-pointer"
+                  onInput={(e) => applyResetStartSpeed(Number(e.currentTarget.value))}
+                />
+              </label>
+
+              <div class="grid gap-[8px] pt-[6px] border-t border-dashed border-line">
+                <label
+                  class="grid gap-[3px]"
+                  title="Opening parallel turns held at reset start speed before accelerating"
+                >
+                  <div class="flex items-center justify-between gap-[8px]">
+                    <span class="text-muted">Ramp delay</span>
+                    <span class="font-mono tabular-nums">
+                      {resetSteady()} {resetSteady() === 1 ? 'turn' : 'turns'}
+                    </span>
+                  </div>
+                  <input
+                    id="dev-reset-steady"
+                    type="range"
+                    min={RESET_STEADY_MIN}
+                    max={RESET_STEADY_MAX}
+                    step={1}
+                    value={resetSteady()}
+                    class="w-full m-0 accent-[#d9822b] cursor-pointer"
+                    onInput={(e) => applyResetSteady(Number(e.currentTarget.value))}
+                  />
+                </label>
+
+                <label
+                  class="grid gap-[3px]"
+                  title="Per-turn speed multiplier after ramp delay (lower ramps faster, 1.00 = flat)"
+                >
+                  <div class="flex items-center justify-between gap-[8px]">
+                    <span class="text-muted">Ramp decay</span>
+                    <span class="font-mono tabular-nums">
+                      {resetRamp() >= 1 ? 'flat (×1.00)' : `×${resetRamp().toFixed(2)} / turn`}
+                    </span>
+                  </div>
+                  <input
+                    id="dev-reset-ramp"
+                    type="range"
+                    min={RESET_RAMP_MIN}
+                    max={RESET_RAMP_MAX}
+                    step={0.01}
+                    value={resetRamp()}
+                    class="w-full m-0 accent-[#d9822b] cursor-pointer"
+                    onInput={(e) => applyResetRamp(Number(e.currentTarget.value))}
+                  />
+                </label>
+
+                <label
+                  class="grid gap-[3px]"
+                  title="Minimum fraction of reset start speed reached by the ramp"
+                >
+                  <div class="flex items-center justify-between gap-[8px]">
+                    <span class="text-muted">Ramp floor</span>
+                    <span class="font-mono tabular-nums">
+                      {Math.round(resetFloor() * 100)}%
+                      <span class="text-muted"> ({Math.round(resetStartSpeed() * resetFloor())} ms)</span>
+                    </span>
+                  </div>
+                  <input
+                    id="dev-reset-floor"
+                    type="range"
+                    min={RESET_FLOOR_RATIO_MIN}
+                    max={RESET_FLOOR_RATIO_MAX}
+                    step={0.01}
+                    value={resetFloor()}
+                    class="w-full m-0 accent-[#d9822b] cursor-pointer"
+                    onInput={(e) => applyResetFloor(Number(e.currentTarget.value))}
+                  />
+                </label>
+              </div>
+
+              <div class="grid gap-[3px] pt-[6px] border-t border-dashed border-line text-[0.72rem]">
+                <div
+                  class="flex items-center justify-between gap-[8px]"
+                  title="Estimated 3×3 Parallel Axial WCA scramble (~17.0 steps + align shift + ~25 ms solve)"
+                >
+                  <span class="text-muted">Est. shuffle</span>
+                  <span id="dev-est-shuffle" class="font-mono tabular-nums">{formatEstMs(estShuffleMs())}</span>
+                </div>
+                <div
+                  class="flex items-center justify-between gap-[8px]"
+                  title="Estimated parallel reset after 1 shuffle (~17.0 steps + lock-in + ~66 ms solve)"
+                >
+                  <span class="text-muted">Est. reset (1×)</span>
+                  <span id="dev-est-reset-single" class="font-mono tabular-nums">
+                    {formatEstMs(estResetMs(RESET_EST_SINGLE_STEPS))}
+                  </span>
+                </div>
+                <div
+                  class="flex items-center justify-between gap-[8px]"
+                  title="Estimated parallel reset from a full scramble (~24.5 steps + lock-in + ~66 ms solve)"
+                >
+                  <span class="text-muted">Est. reset (full)</span>
+                  <span id="dev-est-reset-full" class="font-mono tabular-nums">
+                    {formatEstMs(estResetMs(RESET_EST_FULL_STEPS))}
+                  </span>
+                </div>
+              </div>
+
+              <div class="flex items-center justify-between gap-[8px]">
+                <span class="text-[0.7rem] text-muted">Per 90° turn (lower = faster)</span>
+                <button
+                  type="button"
+                  id="dev-reset-turn-speeds"
+                  class="px-[8px] py-[3px] border border-line rounded-full bg-transparent text-inherit text-[inherit] cursor-pointer hover:border-line-strong disabled:opacity-40"
+                  disabled={turnSpeedsAtDefaults()}
+                  onClick={resetTurnSpeeds}
+                >
+                  Defaults
+                </button>
+              </div>
+            </div>
           </details>
 
           <details class="group/sec mt-[8px] pt-[7px] border-t border-dashed border-line">

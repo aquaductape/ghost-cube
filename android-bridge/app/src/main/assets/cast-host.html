@@ -1,0 +1,456 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Ghost Cube Bridge Cast Host</title>
+  <style>
+    html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; }
+  </style>
+</head>
+<body>
+  <canvas id="stage" width="900" height="900"></canvas>
+  <script src="/__cast-host/cast-bundle.js"></script>
+  <script>
+    (() => {
+      const DEFAULT_APP_URL = 'https://aquaductape.github.io/ghost-cube/';
+      const port = Number(new URLSearchParams(location.search).get('port') || location.port || 17420);
+      const wsUrl = `ws://127.0.0.1:${port}/__remote-browser`;
+
+      const canvas = document.getElementById('stage');
+      const ctx = canvas.getContext('2d', { alpha: false });
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      let castHost = null;
+      let bridgeWs = null;
+      let bridgeOpen = false;
+      let bridgeStreaming = false;
+      let wsReconnectTimer = 0;
+      let keepaliveTimer = 0;
+      const keyframeTimers = [];
+
+      let stream = null;
+      let videoTrack = null;
+      let lastBitmap = null;
+      let queuedBuf = null;
+      let decoding = false;
+      let lastDrawAt = 0;
+      let lastCastState = 'idle';
+      let currentAppUrl = DEFAULT_APP_URL;
+
+      let meta = {
+        label: 'Android Bridge',
+        squareViewport: true,
+        squareSize: 900,
+        canInput: true,
+        canSquare: true,
+      };
+      let lastEditableRects = [];
+
+      function nativeBridge() {
+        return window.__ghostCastNative || null;
+      }
+
+      function resolveShareUrl(status) {
+        if (!status) return '';
+        if (status.creds && window.GhostCast && typeof window.GhostCast.buildCastUrl === 'function') {
+          try {
+            return window.GhostCast.buildCastUrl(currentAppUrl || DEFAULT_APP_URL, status.creds);
+          } catch (_) { /* fallback */ }
+        }
+        return status.url || '';
+      }
+
+      function reportStatus(status) {
+        const nb = nativeBridge();
+        if (!nb || typeof nb.onCastStatus !== 'function') return;
+        const shareUrl = resolveShareUrl(status);
+        let qrViewSize = 0;
+        let qrPath = '';
+        if (shareUrl && window.GhostCast && typeof window.GhostCast.encodeQrSvg === 'function') {
+          try {
+            const qr = window.GhostCast.encodeQrSvg(shareUrl);
+            qrViewSize = qr.viewSize || 0;
+            qrPath = qr.path || '';
+          } catch (_) { /* ignore */ }
+        }
+        try {
+          nb.onCastStatus(JSON.stringify({
+            state: status ? status.state : 'idle',
+            url: shareUrl,
+            relays: status ? (status.relays || 0) : 0,
+            relayNames: status && Array.isArray(status.relayNames) ? status.relayNames : [],
+            error: status && status.error ? status.error : '',
+            errorDetails: status && status.errorDetails ? status.errorDetails : '',
+            qrViewSize,
+            qrPath,
+          }));
+        } catch (_) { /* ignore */ }
+      }
+
+      function clearKeyframeTimers() {
+        while (keyframeTimers.length) clearTimeout(keyframeTimers.pop());
+      }
+
+      function sendBridge(payload) {
+        if (!bridgeWs || bridgeWs.readyState !== WebSocket.OPEN) return false;
+        try {
+          bridgeWs.send(JSON.stringify(payload));
+          return true;
+        } catch (_) {
+          return false;
+        }
+      }
+
+      function drawCurrentBitmap() {
+        if (!lastBitmap || !ctx) return;
+        try {
+          const bw = lastBitmap.width;
+          const bh = lastBitmap.height;
+          if (bw > 0 && bh > 0) {
+            if (canvas.width !== bw || canvas.height !== bh) {
+              canvas.width = bw;
+              canvas.height = bh;
+            }
+            ctx.drawImage(lastBitmap, 0, 0, bw, bh);
+            lastDrawAt = performance.now();
+            if (videoTrack && typeof videoTrack.requestFrame === 'function') {
+              try { videoTrack.requestFrame(); } catch (_) { /* ignore */ }
+            }
+          }
+        } catch (_) { /* ignore */ }
+      }
+
+      function scheduleKeyframeNudges() {
+        clearKeyframeTimers();
+        for (const delay of [0, 180, 520, 1100]) {
+          keyframeTimers.push(setTimeout(() => {
+            if (castHost && lastBitmap) drawCurrentBitmap();
+          }, delay));
+        }
+      }
+
+      function decodeNext() {
+        if (decoding || !queuedBuf) return;
+        const buf = queuedBuf;
+        queuedBuf = null;
+        decoding = true;
+        const blob = new Blob([buf], { type: 'image/jpeg' });
+        createImageBitmap(blob).then(
+          (bitmap) => {
+            decoding = false;
+            if (!castHost) {
+              bitmap.close();
+              return;
+            }
+            if (lastBitmap) {
+              try { lastBitmap.close(); } catch (_) { /* ignore */ }
+            }
+            lastBitmap = bitmap;
+            drawCurrentBitmap();
+            if (queuedBuf) decodeNext();
+          },
+          () => {
+            decoding = false;
+            if (queuedBuf) decodeNext();
+          },
+        );
+      }
+
+      function ensureBridgeSocket() {
+        if (bridgeWs && (bridgeWs.readyState === WebSocket.OPEN || bridgeWs.readyState === WebSocket.CONNECTING)) {
+          return;
+        }
+        clearTimeout(wsReconnectTimer);
+        wsReconnectTimer = 0;
+        let ws;
+        try {
+          ws = new WebSocket(wsUrl);
+        } catch (_) {
+          return;
+        }
+        ws.binaryType = 'arraybuffer';
+        bridgeWs = ws;
+
+        ws.addEventListener('open', () => {
+          if (bridgeWs !== ws) return;
+          bridgeOpen = true;
+          if (bridgeStreaming) {
+            sendBridge({ type: 'start', square: meta.squareViewport, size: meta.squareSize });
+          }
+        });
+
+        ws.addEventListener('message', (ev) => {
+          if (bridgeWs !== ws || !castHost) return;
+          if (ev.data instanceof ArrayBuffer) {
+            queuedBuf = ev.data;
+            decodeNext();
+            return;
+          }
+          if (typeof ev.data === 'string') {
+            try {
+              const msg = JSON.parse(ev.data);
+              if (msg.type === 'state') {
+                const nextLabel = typeof msg.title === 'string' && msg.title.trim()
+                  ? msg.title.trim()
+                  : meta.label;
+                const nextSquare = typeof msg.squareViewport === 'boolean'
+                  ? msg.squareViewport
+                  : meta.squareViewport;
+                const nextSize = typeof msg.squareSize === 'number' && msg.squareSize > 0
+                  ? msg.squareSize
+                  : meta.squareSize;
+                meta = {
+                  label: nextLabel,
+                  squareViewport: nextSquare,
+                  squareSize: nextSize,
+                  canInput: true,
+                  canSquare: true,
+                };
+                castHost.sendMeta(meta);
+              } else if (msg.type === 'input-focus') {
+                castHost.sendInputFocus({
+                  editable: Boolean(msg.editable),
+                  inputType: typeof msg.inputType === 'string' ? msg.inputType : '',
+                  inputMode: typeof msg.inputMode === 'string' ? msg.inputMode : '',
+                  enterKeyHint: typeof msg.enterKeyHint === 'string' ? msg.enterKeyHint : '',
+                  multiline: Boolean(msg.multiline),
+                  seq: typeof msg.seq === 'number' ? msg.seq : 0,
+                  rect: msg.rect && typeof msg.rect === 'object' ? msg.rect : null,
+                });
+              } else if (msg.type === 'editable-rects' && Array.isArray(msg.rects)) {
+                lastEditableRects = msg.rects;
+                castHost.sendEditableRects(lastEditableRects);
+              }
+            } catch (_) { /* ignore */ }
+          }
+        });
+
+        ws.addEventListener('close', () => {
+          if (bridgeWs !== ws) return;
+          bridgeOpen = false;
+          bridgeWs = null;
+          if (castHost) {
+            wsReconnectTimer = setTimeout(ensureBridgeSocket, 1000);
+          }
+        });
+
+        ws.addEventListener('error', () => { /* handled on close */ });
+      }
+
+      function recreateCanvasStream() {
+        if (stream) {
+          for (const t of stream.getTracks()) {
+            try { t.stop(); } catch (_) { /* ignore */ }
+          }
+        }
+        stream = canvas.captureStream(60);
+        videoTrack = stream.getVideoTracks()[0] || null;
+        return stream;
+      }
+
+      function setBridgeStreaming(active) {
+        bridgeStreaming = active;
+        if (active) {
+          ensureBridgeSocket();
+          if (bridgeOpen) {
+            sendBridge({ type: 'start', square: meta.squareViewport, size: meta.squareSize });
+          }
+          if (!keepaliveTimer) {
+            keepaliveTimer = setInterval(() => {
+              if (!castHost || !bridgeStreaming) return;
+              if (lastBitmap && performance.now() - lastDrawAt > 2000) {
+                drawCurrentBitmap();
+              }
+            }, 1500);
+          }
+        } else {
+          if (keepaliveTimer) {
+            clearInterval(keepaliveTimer);
+            keepaliveTimer = 0;
+          }
+          clearKeyframeTimers();
+          if (bridgeOpen) {
+            sendBridge({ type: 'pause' });
+          }
+        }
+      }
+
+      function stopCastInternal(emitIdle) {
+        clearTimeout(wsReconnectTimer);
+        wsReconnectTimer = 0;
+        clearKeyframeTimers();
+        if (keepaliveTimer) {
+          clearInterval(keepaliveTimer);
+          keepaliveTimer = 0;
+        }
+        bridgeStreaming = false;
+        queuedBuf = null;
+        lastCastState = 'idle';
+
+        if (castHost) {
+          const h = castHost;
+          castHost = null;
+          try { h.close(); } catch (_) { /* ignore */ }
+        }
+        if (bridgeWs) {
+          const ws = bridgeWs;
+          bridgeWs = null;
+          bridgeOpen = false;
+          try {
+            if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'stop' }));
+            ws.close();
+          } catch (_) { /* ignore */ }
+        }
+        if (stream) {
+          for (const t of stream.getTracks()) {
+            try { t.stop(); } catch (_) { /* ignore */ }
+          }
+          stream = null;
+          videoTrack = null;
+        }
+        if (lastBitmap) {
+          try { lastBitmap.close(); } catch (_) { /* ignore */ }
+          lastBitmap = null;
+        }
+        if (emitIdle) {
+          reportStatus({ state: 'idle', url: '', relays: 0, relayNames: [], error: '', errorDetails: '' });
+        }
+      }
+
+      window.__gcCastStart = async function (appUrl) {
+        if (!window.GhostCast || typeof window.GhostCast.createCastHost !== 'function') {
+          reportStatus({
+            state: 'error',
+            url: '',
+            relays: 0,
+            error: 'Cast bundle failed to load.',
+            errorDetails: 'GhostCast.createCastHost missing',
+          });
+          return;
+        }
+        const targetAppUrl = (typeof appUrl === 'string' && appUrl.trim()) ? appUrl.trim() : DEFAULT_APP_URL;
+        currentAppUrl = targetAppUrl;
+        if (castHost) {
+          reportStatus(castHost.getStatus());
+          return;
+        }
+        ensureBridgeSocket();
+
+        try {
+          const host = await window.GhostCast.createCastHost({
+            appUrl: targetAppUrl,
+            getStream: async () => {
+              setBridgeStreaming(true);
+              const s = recreateCanvasStream();
+              // Paint initial frame immediately so offer SDP / encoder starts cleanly.
+              if (lastBitmap) {
+                drawCurrentBitmap();
+              } else {
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+              }
+              return s;
+            },
+            getMeta: () => ({ ...meta }),
+            onRemoteInput: (ev) => {
+              if (!ev || typeof ev !== 'object') return;
+              sendBridge({ type: 'input', ...ev });
+            },
+            onRemoteNavigate: (action, url) => {
+              sendBridge({ type: 'navigate', action, ...(url ? { url } : {}) });
+            },
+            onRemoteSquare: (enabled, size) => {
+              meta = {
+                ...meta,
+                squareViewport: Boolean(enabled),
+                squareSize: typeof size === 'number' && size > 0 ? size : meta.squareSize,
+              };
+              sendBridge({
+                type: 'set-viewport',
+                square: Boolean(enabled),
+                ...(typeof size === 'number' && Number.isFinite(size) ? { size } : {}),
+              });
+            },
+            onDataChannelOpen: () => {
+              if (!castHost) return;
+              castHost.sendMeta({ ...meta });
+              if (lastEditableRects.length > 0) {
+                castHost.sendEditableRects(lastEditableRects);
+              }
+              scheduleKeyframeNudges();
+            },
+            onStatusChange: (st) => {
+              const prev = lastCastState;
+              lastCastState = st.state;
+              if (st.state === 'connected') {
+                setBridgeStreaming(true);
+                scheduleKeyframeNudges();
+              } else if (st.state === 'waiting' && (prev === 'connected' || prev === 'connecting')) {
+                setBridgeStreaming(false);
+              }
+              reportStatus(st);
+            },
+          });
+          castHost = host;
+          reportStatus(host.getStatus());
+        } catch (err) {
+          reportStatus({
+            state: 'error',
+            url: '',
+            relays: 0,
+            error: err && err.message ? err.message : String(err),
+            errorDetails: err && err.stack ? String(err.stack) : String(err),
+          });
+        }
+      };
+
+      window.__gcCastSetAppUrl = function (appUrl) {
+        const nextUrl = (typeof appUrl === 'string' && appUrl.trim()) ? appUrl.trim() : '';
+        if (!nextUrl || !/^https?:\/\//i.test(nextUrl)) return;
+        currentAppUrl = nextUrl;
+        if (castHost) {
+          reportStatus(castHost.getStatus());
+        }
+      };
+
+      window.__gcCastStop = function () {
+        stopCastInternal(true);
+      };
+
+      window.__gcCastManualOffer = async function () {
+        const nb = nativeBridge();
+        if (!castHost) {
+          if (nb && nb.onManualOffer) nb.onManualOffer('', 'Start Cast first.');
+          return;
+        }
+        try {
+          const code = await castHost.createManualOffer();
+          if (nb && nb.onManualOffer) nb.onManualOffer(code || '', '');
+        } catch (err) {
+          if (nb && nb.onManualOffer) nb.onManualOffer('', err && err.message ? err.message : String(err));
+        }
+      };
+
+      window.__gcCastManualAnswer = async function (code) {
+        const nb = nativeBridge();
+        if (!castHost) {
+          if (nb && nb.onManualAnswer) nb.onManualAnswer(false, 'Start Cast first.');
+          return;
+        }
+        try {
+          const ok = await castHost.acceptManualAnswer(String(code || ''));
+          if (nb && nb.onManualAnswer) nb.onManualAnswer(Boolean(ok), ok ? '' : 'Invalid answer code.');
+        } catch (err) {
+          if (nb && nb.onManualAnswer) nb.onManualAnswer(false, err && err.message ? err.message : String(err));
+        }
+      };
+
+      const nb = nativeBridge();
+      if (nb && typeof nb.onHostReady === 'function') {
+        nb.onHostReady();
+      }
+    })();
+  </script>
+</body>
+</html>

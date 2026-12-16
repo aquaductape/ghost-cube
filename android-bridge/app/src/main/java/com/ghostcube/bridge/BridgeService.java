@@ -15,9 +15,12 @@ import android.service.quicksettings.TileService;
 import android.util.Log;
 import android.widget.FrameLayout;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 
 /**
  * Foreground Service hosting the local 127.0.0.1 WebSocket server and the
@@ -31,12 +34,18 @@ public final class BridgeService extends Service implements LocalBridgeServer.Se
 
     public static final String ACTION_START = "com.ghostcube.bridge.ACTION_START";
     public static final String ACTION_STOP = "com.ghostcube.bridge.ACTION_STOP";
+    public static final String ACTION_START_CAST = "com.ghostcube.bridge.ACTION_START_CAST";
+    public static final String ACTION_STOP_CAST = "com.ghostcube.bridge.ACTION_STOP_CAST";
     public static final String EXTRA_PORT = "port";
     public static final String EXTRA_URL = "url";
+    public static final String EXTRA_CAST_APP_URL = "cast_app_url";
 
     private static volatile BridgeService activeInstance;
 
+    private final Object notifLock = new Object();
+    private volatile boolean stopping = false;
     private VirtualWebViewHost webViewHost;
+    private CastHostManager castHostManager;
     private LocalBridgeServer server;
     private int activePort = BridgeState.DEFAULT_PORT;
 
@@ -59,8 +68,47 @@ public final class BridgeService extends Service implements LocalBridgeServer.Se
     }
 
     public static void stopBridge(Context context) {
+        cancelNotificationStatic(context);
         Intent intent = new Intent(context, BridgeService.class);
         intent.setAction(ACTION_STOP);
+        try {
+            context.startService(intent);
+        } catch (Throwable ignored) {
+            // Service is already stopped (or background-start restricted); notification was already canceled.
+        }
+    }
+
+    public static void cancelNotificationStatic(Context context) {
+        if (context == null) return;
+        try {
+            NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.cancel(NOTIFICATION_ID);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static void startCastService(Context context, int port, String appUrl, String initialUrl) {
+        Intent intent = new Intent(context, BridgeService.class);
+        intent.setAction(ACTION_START_CAST);
+        intent.putExtra(EXTRA_PORT, port);
+        if (appUrl != null && !appUrl.isEmpty()) {
+            intent.putExtra(EXTRA_CAST_APP_URL, appUrl);
+        }
+        if (initialUrl != null && !initialUrl.isEmpty()) {
+            intent.putExtra(EXTRA_URL, initialUrl);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            context.startForegroundService(intent);
+        } else {
+            context.startService(intent);
+        }
+    }
+
+    public static void stopCastService(Context context) {
+        Intent intent = new Intent(context, BridgeService.class);
+        intent.setAction(ACTION_STOP_CAST);
         context.startService(intent);
     }
 
@@ -68,6 +116,11 @@ public final class BridgeService extends Service implements LocalBridgeServer.Se
     public void onCreate() {
         super.onCreate();
         activeInstance = this;
+        String savedAppUrl = getSharedPreferences(BridgeState.PREFS_NAME, MODE_PRIVATE)
+                .getString(BridgeState.PREF_CAST_APP_URL, null);
+        if (savedAppUrl != null) {
+            BridgeState.setCastAppUrl(savedAppUrl);
+        }
         ensureNotificationChannel();
     }
 
@@ -78,6 +131,11 @@ public final class BridgeService extends Service implements LocalBridgeServer.Se
             shutdownAndStop();
             return START_NOT_STICKY;
         }
+        if (ACTION_STOP_CAST.equals(action)) {
+            stopCast();
+            return START_STICKY;
+        }
+        stopping = false;
 
         int requestedPort = intent != null
                 ? intent.getIntExtra(EXTRA_PORT, BridgeState.DEFAULT_PORT)
@@ -119,6 +177,10 @@ public final class BridgeService extends Service implements LocalBridgeServer.Se
 
         if (initialUrl != null && !initialUrl.isEmpty() && webViewHost != null) {
             webViewHost.navigate("goto", initialUrl);
+        }
+        if (ACTION_START_CAST.equals(action)) {
+            String castAppUrl = intent != null ? intent.getStringExtra(EXTRA_CAST_APP_URL) : null;
+            startCast(castAppUrl);
         }
         return START_STICKY;
     }
@@ -171,7 +233,8 @@ public final class BridgeService extends Service implements LocalBridgeServer.Se
                     String inputMode,
                     String enterKeyHint,
                     boolean multiline,
-                    int seq
+                    int seq,
+                    JSONObject rect
             ) {
                 LocalBridgeServer srv = server;
                 if (srv == null) return;
@@ -184,12 +247,67 @@ public final class BridgeService extends Service implements LocalBridgeServer.Se
                     obj.put("enterKeyHint", enterKeyHint != null ? enterKeyHint : "");
                     obj.put("multiline", multiline);
                     obj.put("seq", seq);
+                    if (rect != null) {
+                        obj.put("rect", rect);
+                    }
+                    srv.broadcastJson(obj);
+                } catch (Throwable ignored) {
+                }
+            }
+
+            @Override
+            public void onEditableRectsChanged(JSONArray rects) {
+                LocalBridgeServer srv = server;
+                if (srv == null || rects == null) return;
+                try {
+                    JSONObject obj = new JSONObject();
+                    obj.put("type", "editable-rects");
+                    obj.put("rects", rects);
                     srv.broadcastJson(obj);
                 } catch (Throwable ignored) {
                 }
             }
         });
         webViewHost.ensureInitialized();
+        if (castHostManager == null) {
+            castHostManager = new CastHostManager(webViewHost, snap -> updateNotification());
+        }
+    }
+
+    public void startCast(String appUrl) {
+        ensureHost();
+        String norm = BridgeState.normalizeCastAppUrl(appUrl);
+        if (norm != null) {
+            getSharedPreferences(BridgeState.PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putString(BridgeState.PREF_CAST_APP_URL, norm)
+                    .apply();
+            BridgeState.setCastAppUrl(norm);
+        } else {
+            norm = BridgeState.get().castAppUrl;
+        }
+        if (castHostManager != null) {
+            castHostManager.startCast(activePort, norm);
+        }
+    }
+
+    public void setCastAppUrl(String appUrl) {
+        String norm = BridgeState.normalizeCastAppUrl(appUrl);
+        if (norm == null) return;
+        getSharedPreferences(BridgeState.PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putString(BridgeState.PREF_CAST_APP_URL, norm)
+                .apply();
+        BridgeState.setCastAppUrl(norm);
+        if (castHostManager != null) {
+            castHostManager.setAppUrl(norm);
+        }
+    }
+
+    public void stopCast() {
+        if (castHostManager != null) {
+            castHostManager.stopCast();
+        }
     }
 
     public void attachWebViewToActivity(Activity activity, FrameLayout hostContainer) {
@@ -221,39 +339,68 @@ public final class BridgeService extends Service implements LocalBridgeServer.Se
     }
 
     private void shutdownAndStop() {
-        stopServerOnly();
-        VirtualWebViewHost host = webViewHost;
-        webViewHost = null;
-        if (host != null) {
-            host.release();
+        synchronized (notifLock) {
+            stopping = true;
+            if (activeInstance == this) {
+                activeInstance = null;
+            }
         }
         BridgeState.update(
                 false, activePort, 0, false, false,
                 null, null, null, null, null, null, 0,
                 null, false
         );
+        BridgeState.updateCast("idle", "", 0, 0, "", null, null);
+
+        CastHostManager cm = castHostManager;
+        castHostManager = null;
+        if (cm != null) {
+            cm.release();
+        }
+        stopServerOnly();
+        VirtualWebViewHost host = webViewHost;
+        webViewHost = null;
+        if (host != null) {
+            host.release();
+        }
         requestTileRefresh();
-        stopForeground(true);
+        synchronized (notifLock) {
+            stopForeground(true);
+            cancelNotificationStatic(this);
+        }
         stopSelf();
     }
 
     @Override
     public void onDestroy() {
+        synchronized (notifLock) {
+            stopping = true;
+            if (activeInstance == this) {
+                activeInstance = null;
+            }
+        }
+        CastHostManager cm = castHostManager;
+        castHostManager = null;
+        if (cm != null) {
+            cm.release();
+        }
         stopServerOnly();
         VirtualWebViewHost host = webViewHost;
         webViewHost = null;
         if (host != null) {
             host.release();
         }
-        if (activeInstance == this) {
-            activeInstance = null;
-        }
         BridgeState.update(
                 false, activePort, 0, false, false,
                 null, null, null, null, null, null, 0,
                 null, false
         );
+        BridgeState.updateCast("idle", "", 0, 0, "", null, null);
         requestTileRefresh();
+        synchronized (notifLock) {
+            stopForeground(true);
+            cancelNotificationStatic(this);
+        }
         super.onDestroy();
     }
 
@@ -297,6 +444,79 @@ public final class BridgeService extends Service implements LocalBridgeServer.Se
     }
 
     @Override
+    public byte[] loadAssetBytes(String assetPath) {
+        if (assetPath == null || assetPath.isEmpty()) return null;
+        try (InputStream is = getAssets().open(assetPath)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream(16384);
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = is.read(buf)) != -1) {
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        } catch (IOException e) {
+            Log.w(TAG, "Missing asset " + assetPath + ": " + e.getMessage());
+            return null;
+        }
+    }
+
+    @Override
+    public JSONObject getCastStatusJson() {
+        return snapshotToCastJson(BridgeState.get());
+    }
+
+    @Override
+    public JSONObject startCastFromHttp(String appUrl) {
+        CastHostManager cm = castHostManager;
+        if (cm == null) {
+            ensureHost();
+            cm = castHostManager;
+        }
+        BridgeState.Snapshot snap = cm != null
+                ? cm.startCastAndAwaitUrl(activePort, appUrl, 2500L)
+                : BridgeState.get();
+        return snapshotToCastJson(snap);
+    }
+
+    @Override
+    public void stopCastFromHttp() {
+        stopCast();
+    }
+
+    @Override
+    public String createCastManualOfferFromHttp(String appUrl) {
+        CastHostManager cm = castHostManager;
+        if (cm == null) {
+            ensureHost();
+            cm = castHostManager;
+        }
+        return cm != null ? cm.createManualOffer(activePort, appUrl) : "";
+    }
+
+    @Override
+    public boolean acceptCastManualAnswerFromHttp(String answerCode) {
+        CastHostManager cm = castHostManager;
+        return cm != null && cm.acceptManualAnswer(answerCode);
+    }
+
+    private static JSONObject snapshotToCastJson(BridgeState.Snapshot snap) {
+        JSONObject obj = new JSONObject();
+        try {
+            obj.put("state", snap.castState);
+            obj.put("url", snap.castUrl);
+            obj.put("relays", snap.castRelays);
+            if (snap.castError != null && !snap.castError.isEmpty()) {
+                obj.put("error", snap.castError);
+            }
+            if (snap.castErrorDetails != null && !snap.castErrorDetails.isEmpty()) {
+                obj.put("errorDetails", snap.castErrorDetails);
+            }
+        } catch (Throwable ignored) {
+        }
+        return obj;
+    }
+
+    @Override
     public void onClientStart(LocalBridgeServer.WsClient client, JSONObject msg) {
         ensureHost();
         if (webViewHost == null) return;
@@ -304,6 +524,17 @@ public final class BridgeService extends Service implements LocalBridgeServer.Se
         Boolean square = msg.has("square") ? msg.optBoolean("square", true) : null;
         Integer size = msg.has("size") ? msg.optInt("size", 0) : null;
         webViewHost.startSession(url, square, size);
+        JSONArray cachedRects = webViewHost.getLastEditableRects();
+        if (cachedRects != null && cachedRects.length() > 0) {
+            try {
+                JSONObject rectMsg = new JSONObject();
+                rectMsg.put("type", "editable-rects");
+                rectMsg.put("rects", cachedRects);
+                client.enqueueText(rectMsg.toString());
+            } catch (Throwable ignored) {
+            }
+        }
+        webViewHost.scheduleEditableRectsScan(250L, true);
     }
 
     @Override
@@ -379,17 +610,24 @@ public final class BridgeService extends Service implements LocalBridgeServer.Se
     }
 
     private void updateNotification() {
-        BridgeState.Snapshot snap = BridgeState.get();
-        if (!snap.running) return;
-        String text;
-        if (snap.clientCount > 0 && snap.streaming) {
-            text = "Streaming " + snap.title + " • 127.0.0.1:" + snap.port;
-        } else {
-            text = "Ready on ws://127.0.0.1:" + snap.port + "/__remote-browser";
-        }
-        NotificationManager nm = getSystemService(NotificationManager.class);
-        if (nm != null) {
-            nm.notify(NOTIFICATION_ID, buildNotification(text));
+        synchronized (notifLock) {
+            if (stopping || activeInstance != this) return;
+            BridgeState.Snapshot snap = BridgeState.get();
+            if (!snap.running) return;
+            String text;
+            if ("connected".equals(snap.castState)) {
+                text = "Casting " + snap.title + " • P2P WebRTC";
+            } else if ("waiting".equals(snap.castState) || "connecting".equals(snap.castState)) {
+                text = "Cast ready — scan QR on iOS / another device";
+            } else if (snap.clientCount > 0 && snap.streaming) {
+                text = "Streaming " + snap.title + " • 127.0.0.1:" + snap.port;
+            } else {
+                text = "Ready on ws://127.0.0.1:" + snap.port + "/__remote-browser";
+            }
+            NotificationManager nm = getSystemService(NotificationManager.class);
+            if (nm != null) {
+                nm.notify(NOTIFICATION_ID, buildNotification(text));
+            }
         }
     }
 

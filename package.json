@@ -5,6 +5,8 @@
   "scripts": {
     "dev": "vite",
     "dev:lan": "vite --host",
+    "dev:remote": "GHOST_REMOTE_BROWSER=1 vite",
+    "dev:lan:remote": "GHOST_REMOTE_BROWSER=1 vite --host",
     "remote-browser": "node scripts/remote-browser-server.mjs",
     "build:extension": "node scripts/build-extension-cast.mjs",
     "build": "tsc && vite build",

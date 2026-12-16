@@ -3,6 +3,22 @@
 @source not "../src/dev/PatternEditor.tsx";
 @source not "../src/dev/GradientLab.tsx";
 
+@layer base {
+  /* Lock the main puzzle app viewport so iOS Safari cannot overscroll past the
+     document edge into a blank void when focusing bottom-anchored inputs. */
+  html {
+    overflow: hidden;
+  }
+
+  body {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+  }
+}
+
 @layer components {
   /* ───── Animated chrome states, pseudo-element swatches, & SVG popover helpers ───── */
 

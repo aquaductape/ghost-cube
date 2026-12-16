@@ -14,6 +14,7 @@ import android.os.Bundle;
  * - ghostcube-bridge://start[?port=17420&url=https://...]
  * - ghostcube-bridge://stop
  * - ghostcube-bridge://signin[?url=https://...]
+ * - ghostcube-bridge://cast[?appUrl=https://...&url=https://...]
  * - ghostcube-bridge://open
  */
 public final class DeepLinkActivity extends Activity {
@@ -24,6 +25,7 @@ public final class DeepLinkActivity extends Activity {
         Uri data = getIntent() != null ? getIntent().getData() : null;
         String host = data != null && data.getHost() != null ? data.getHost().toLowerCase() : "start";
         String urlParam = data != null ? data.getQueryParameter("url") : null;
+        String appUrlParam = data != null ? data.getQueryParameter("appUrl") : null;
         int port = BridgeState.DEFAULT_PORT;
         if (data != null) {
             String portStr = data.getQueryParameter("port");
@@ -38,6 +40,18 @@ public final class DeepLinkActivity extends Activity {
 
         if ("stop".equals(host)) {
             BridgeService.stopBridge(this);
+        } else if ("cast".equals(host)) {
+            BridgeService.startCastService(this, port, appUrlParam, urlParam);
+            Intent open = new Intent(this, MainActivity.class);
+            open.putExtra(MainActivity.EXTRA_START_CAST, true);
+            if (appUrlParam != null && !appUrlParam.isEmpty()) {
+                open.putExtra(BridgeService.EXTRA_CAST_APP_URL, appUrlParam);
+            }
+            if (urlParam != null && !urlParam.isEmpty()) {
+                open.putExtra(BridgeService.EXTRA_URL, urlParam);
+            }
+            open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            startActivity(open);
         } else if ("signin".equals(host) || "open".equals(host)) {
             BridgeService.startBridge(this, port, urlParam);
             Intent open = new Intent(this, MainActivity.class);

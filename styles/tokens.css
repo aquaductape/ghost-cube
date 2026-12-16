@@ -42,6 +42,7 @@
   --danger: light-dark(#c92a2a, #ff7b7b);
   --danger-line: light-dark(rgb(201 42 42 / 0.35), rgb(255 123 123 / 0.4));
   --backdrop: light-dark(rgb(20 24 32 / 0.35), rgb(0 0 0 / 0.55));
+  --stage-bg: light-dark(#cfd3da, #121418);
   --stage: radial-gradient(120% 90% at 50% 38%,
     light-dark(#fbfbfc, #3c404a) 0%,
     light-dark(#e9ebef, #24272e) 55%,
@@ -75,6 +76,7 @@
     --danger: #c92a2a;
     --danger-line: rgba(201, 42, 42, 0.35);
     --backdrop: rgba(20, 24, 32, 0.35);
+    --stage-bg: #cfd3da;
     --stage: radial-gradient(120% 90% at 50% 38%, #fbfbfc 0%, #e9ebef 55%, #cfd3da 100%);
   }
   @media (prefers-color-scheme: dark) {
@@ -98,6 +100,7 @@
       --danger: #ff7b7b;
       --danger-line: rgba(255, 123, 123, 0.4);
       --backdrop: rgba(0, 0, 0, 0.55);
+      --stage-bg: #121418;
       --stage: radial-gradient(120% 90% at 50% 38%, #3c404a 0%, #24272e 55%, #121418 100%);
     }
   }
@@ -121,6 +124,7 @@
     --danger: #ff7b7b;
     --danger-line: rgba(255, 123, 123, 0.4);
     --backdrop: rgba(0, 0, 0, 0.55);
+    --stage-bg: #121418;
     --stage: radial-gradient(120% 90% at 50% 38%, #3c404a 0%, #24272e 55%, #121418 100%);
   }
 }
@@ -135,9 +139,14 @@
     overscroll-behavior: none;
   }
 
+  html {
+    background-color: var(--stage-bg);
+  }
+
   body {
     overflow: hidden;
-    background: var(--stage);
+    background-color: var(--stage-bg);
+    background-image: var(--stage);
   }
 
   /* Used with the mouse or a finger since the last key, the focus stays where

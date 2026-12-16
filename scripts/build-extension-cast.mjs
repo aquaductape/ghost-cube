@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { copyFileSync, mkdirSync } from 'node:fs';
 import { build } from 'vite';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,3 +23,12 @@ await build({
     },
   },
 });
+
+// Keep the Android Bridge companion app synced with the exact same Cast WebRTC/QR bundle.
+const androidAssetsDir = resolve(root, 'android-bridge/app/src/main/assets');
+mkdirSync(androidAssetsDir, { recursive: true });
+copyFileSync(
+  resolve(root, 'extension/cast-bundle.js'),
+  resolve(androidAssetsDir, 'cast-bundle.js'),
+);
+

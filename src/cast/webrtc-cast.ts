@@ -658,7 +658,7 @@ export function createCastReceiver(
       }
     } else if (msg.t === 'error') {
       stopTimers();
-      const errText = msg.error || 'Desktop cast failed.';
+      const errText = msg.error || 'Live cast failed.';
       const detailsText = msg.errorDetails || errText;
       setState('error', errText, detailsText);
       callbacks.onEnded(errText, detailsText);
@@ -679,14 +679,14 @@ export function createCastReceiver(
     if (!closed && state !== 'connected') {
       const relays = signal?.getStatus().relays ?? [];
       const details = [
-        'Timed out after 25s waiting for desktop WebRTC offer.',
+        'Timed out after 25s waiting for host WebRTC offer.',
         `room=${roomId}`,
         `relaysConnected=${relays.length > 0 ? relays.join(', ') : 'none'}`,
         `receivedOffer=${receivedOffer}`,
         `pcState=${nextPc.connectionState} iceState=${nextPc.iceConnectionState}`,
       ].join('\n');
-      setState('error', 'Could not reach desktop cast. Make sure Cast is open on desktop and try again.', details);
-      callbacks.onEnded('Timed out waiting for desktop cast.', details);
+      setState('error', 'Could not reach live cast. Make sure Cast is open on the host device and try again.', details);
+      callbacks.onEnded('Timed out waiting for live cast.', details);
     }
   }, 25_000);
 

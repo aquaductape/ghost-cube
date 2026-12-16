@@ -9,6 +9,7 @@ import { AXES, DEG, QUARTER, clamp, length, mat3, sub } from '../math';
 import type { Mat3, Vec3 } from '../math';
 import { clipPolygon } from './geometry';
 import type { GhostConfig } from './geometry';
+import { composeParallelAxisTwist } from './parallel-scramble';
 import type { Puzzle } from './puzzle';
 import type { Twist } from '../cube';
 
@@ -395,12 +396,18 @@ function masksForAxis(dim: number, slots: number): number[][] {
   return masks;
 }
 
-// Cuboid-legal random scramble for any [a]×[b]×[c] cuboid: 90°/180° turns on
-// square-section axes (`axisStep === 1`), 180° half-turns on non-square axes
-// (`axisStep === 2`), skipping single-layer axes (`dims === 1`).
+// Cuboid-legal Parallel Axial random scramble for any [a]×[b]×[c] cuboid:
+// 90°/180° turns on square-section axes (`axisStep === 1`), 180° half-turns on
+// non-square axes (`axisStep === 2`), skipping single-layer axes (`dims === 1`),
+// and turning multiple disjoint layers simultaneously on any axis with ≥ 3 layers.
 export function scrambleCuboid(puzzle: Puzzle, count?: number): Twist[] {
   const { dims, axisNonCenter, axisStep } = puzzle;
-  const total = count ?? clamp(Math.round((dims[0] + dims[1] + dims[2]) * 3) - 1, 10, 64);
+  const hasParallelAxis = dims.some((d) => d >= 3);
+  const total = count ?? (
+    hasParallelAxis
+      ? clamp(Math.round((dims[0] + dims[1] + dims[2]) * 2.2), 10, 46)
+      : clamp(Math.round((dims[0] + dims[1] + dims[2]) * 3) - 1, 10, 64)
+  );
   const axisMasks = [0, 1, 2].map((a) => masksForAxis(dims[a], axisNonCenter[a].length));
   const turnable = [0, 1, 2].filter((a) => axisMasks[a].length > 0);
   if (!turnable.length) return [];
@@ -433,39 +440,29 @@ export function scrambleCuboid(puzzle: Puzzle, count?: number): Twist[] {
   const hasSquareY = axisMasks[1].length > 0 && axisStep[1] === 1;
   const otherAxes = turnable.filter((a) => a !== 1);
   let prevAxis = -1;
-  let prevKey = '';
 
   while (moves.length < total) {
     let axis: number;
     if (hasSquareY && otherAxes.length) {
-      axis = prevAxis === 1
-        ? otherAxes[Math.floor(Math.random() * otherAxes.length)]
-        : (Math.random() < 0.62 ? 1 : otherAxes[Math.floor(Math.random() * otherAxes.length)]);
+      if (prevAxis === 1) {
+        axis = otherAxes[Math.floor(Math.random() * otherAxes.length)];
+      } else {
+        const altOthers = otherAxes.filter((a) => a !== prevAxis);
+        axis = !altOthers.length || Math.random() < 0.65
+          ? 1
+          : altOthers[Math.floor(Math.random() * altOthers.length)];
+      }
     } else {
-      axis = turnable[Math.floor(Math.random() * turnable.length)];
+      const pool = turnable.filter((a) => a !== prevAxis);
+      axis = pool[Math.floor(Math.random() * pool.length)];
     }
 
-    const masks = axisMasks[axis];
-    const maskIdx = Math.floor(Math.random() * masks.length);
-    const key = `${axis}:${maskIdx}`;
-    const isTwoLayerHalf = dims[axis] === 2 && axisStep[axis] === 2;
-    if (axis === prevAxis && (key === prevKey || isTwoLayerHalf || Math.random() < 0.72)) continue;
-
-    const turns = axisStep[axis] === 1
-      ? quarterPool[Math.floor(Math.random() * quarterPool.length)]
-      : 2;
-    moves.push({
-      axis,
-      signs: [...masks[maskIdx]],
-      viewSign: 0,
-      angle: turns * QUARTER,
-    });
+    moves.push(composeParallelAxisTwist(axis, dims[axis], axisNonCenter[axis].length, axisStep[axis], axisMasks[axis]));
     prevAxis = axis;
-    prevKey = key;
   }
   return moves;
 }
 
-export function scramble2x2x3(puzzle: Puzzle, count = 20): Twist[] {
+export function scramble2x2x3(puzzle: Puzzle, count?: number): Twist[] {
   return scrambleCuboid(puzzle, count);
 }

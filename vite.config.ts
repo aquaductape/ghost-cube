@@ -37,9 +37,16 @@ function iosKbDebugPlugin(): Plugin {
   };
 }
 
+const enableRemoteBrowser = process.env.GHOST_REMOTE_BROWSER === '1';
+
 export default defineConfig({
   base: './',   // relative URLs, so the built site works from any folder
-  plugins: [solid(), tailwindcss(), remoteBrowserVitePlugin(), iosKbDebugPlugin()],
+  plugins: [
+    solid(),
+    tailwindcss(),
+    remoteBrowserVitePlugin({ enableRemoteBrowser }),
+    iosKbDebugPlugin(),
+  ],
   build: {
     rolldownOptions: {
       output: {

@@ -6,6 +6,7 @@
 import { DEG, QUARTER, clamp } from '../math';
 import type { Mat3 } from '../math';
 import type { GhostConfig } from './geometry';
+import { composeParallelAxisTwist } from './parallel-scramble';
 import type { Puzzle } from './puzzle';
 import type { Twist } from '../cube';
 
@@ -130,8 +131,9 @@ export function ghostOddConfig(size: number): GhostConfig {
   };
 }
 
-// WCA-style random move scramble across all 3 axes and outer/inner/wide slices
-// for any odd-order N×N Ghost Cube (1×1 tumbles in place, 5×5, 7×7, 9×9, ...).
+// Parallel Axial random scramble across all 3 axes and outer/inner/wide slices
+// for any odd-order N×N Ghost Cube (1×1 tumbles in place; 5×5, 7×7, 9×9, ...
+// turn multiple disjoint non-center layers simultaneously per step).
 export function scrambleOdd(puzzle: Puzzle, count?: number): Twist[] {
   const n = puzzle.size;
   if (n === 1) {
@@ -151,7 +153,7 @@ export function scrambleOdd(puzzle: Puzzle, count?: number): Twist[] {
   }
   const slots = n - 1; // non-center layers
   const half = slots / 2;
-  const total = count ?? Math.min(100, 13 + n * 5);
+  const total = count ?? Math.min(58, Math.ceil((13 + n * 5) / 1.7));
 
   const masks: number[][] = [];
   // Every individual non-center slice
@@ -173,28 +175,17 @@ export function scrambleOdd(puzzle: Puzzle, count?: number): Twist[] {
 
   const moves: Twist[] = [];
   let prevAxis = -1;
-  let prevKey = '';
-  const turnsPool = [1, -1, 2];
 
   while (moves.length < total) {
-    const axis = Math.floor(Math.random() * 3);
-    const maskIdx = Math.floor(Math.random() * masks.length);
-    const key = `${axis}:${maskIdx}`;
-    // Avoid immediate same-axis duplicate or cancelling slice choices.
-    if (axis === prevAxis && (key === prevKey || Math.random() < 0.72)) continue;
-    const turns = turnsPool[Math.floor(Math.random() * turnsPool.length)];
-    moves.push({
-      axis,
-      signs: [...masks[maskIdx]],
-      viewSign: 0,
-      angle: turns * QUARTER,
-    });
+    const axis = prevAxis < 0
+      ? Math.floor(Math.random() * 3)
+      : (prevAxis + 1 + Math.floor(Math.random() * 2)) % 3;
+    moves.push(composeParallelAxisTwist(axis, n, slots, 1, masks));
     prevAxis = axis;
-    prevKey = key;
   }
   return moves;
 }
 
-export function scramble5x5(puzzle: Puzzle, count = 38): Twist[] {
+export function scramble5x5(puzzle: Puzzle, count?: number): Twist[] {
   return scrambleOdd(puzzle, count);
 }
